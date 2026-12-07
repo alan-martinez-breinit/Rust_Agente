@@ -1,0 +1,6 @@
+target/
+
+# Variables de entorno (credenciales) — NUNCA versionar
+.env
+.env.*
+!.env.example
