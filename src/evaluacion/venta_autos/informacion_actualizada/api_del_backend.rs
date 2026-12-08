@@ -231,6 +231,162 @@ fn texto_de_la_columna(columnas: &BTreeMap<String, serde_json::Value>, nombre: &
         .map(str::to_string)
 }
 
+/// Catálogo del backend: ERP -> nombre de DMS, para resolver casos donde la
+/// ejecución no trae `dms_nombre`/`erp_nombre`.
+#[derive(Clone, Default)]
+pub(crate) struct CatalogoDeErp {
+    /// (nombre ERP normalizado, nombre ERP original, nombre DMS)
+    erps: Vec<(String, String, String)>,
+    /// nombres de DMS conocidos (normalizado, original)
+    nombres_dms: Vec<(String, String)>,
+}
+
+impl CatalogoDeErp {
+    /// Busca el DMS por nombre de ERP (coincidencia exacta normalizada).
+    pub(crate) fn dms_por_erp(&self, nombre_erp: &str) -> Option<String> {
+        let buscado = normalizar(nombre_erp);
+        self.erps
+            .iter()
+            .find(|(erp_norm, _, _)| *erp_norm == buscado)
+            .map(|(_, _, dms)| dms.clone())
+    }
+
+    /// Busca el ERP y DMS cuyo nombre aparece dentro del texto (p. ej. nombre de tarea).
+    /// Elige la coincidencia más larga para evitar falsos positivos.
+    pub(crate) fn resolver_por_texto(&self, texto: &str) -> Option<(String, String)> {
+        let texto_norm = normalizar(texto);
+        self.erps
+            .iter()
+            .filter(|(erp_norm, _, _)| !erp_norm.is_empty() && texto_norm.contains(erp_norm))
+            .max_by_key(|(erp_norm, _, _)| erp_norm.len())
+            .map(|(_, erp, dms)| (dms.clone(), erp.clone()))
+    }
+
+    /// Busca un DMS conocido cuyo nombre aparezca en el texto (último recurso, basado en catálogo real).
+    pub(crate) fn dms_por_texto(&self, texto: &str) -> Option<String> {
+        let texto_norm = normalizar(texto);
+        self.nombres_dms
+            .iter()
+            .filter(|(dms_norm, _)| dms_norm.len() >= 3 && texto_norm.contains(dms_norm))
+            .max_by_key(|(dms_norm, _)| dms_norm.len())
+            .map(|(_, dms)| dms.clone())
+    }
+}
+
+#[derive(Deserialize)]
+struct RespuestaDeDms {
+    #[serde(default)]
+    items: Vec<ItemDms>,
+}
+
+#[derive(Deserialize)]
+struct ItemDms {
+    #[serde(default)]
+    identifier: i64,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RespuestaDeErp {
+    #[serde(default)]
+    items: Vec<ItemErp>,
+    #[serde(default)]
+    total: usize,
+}
+
+#[derive(Deserialize)]
+struct ItemErp {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "dms_identifier")]
+    identificador_dms: i64,
+}
+
+/// Carga el catálogo ERP->DMS desde el backend.
+pub(crate) async fn consultar_catalogo_de_erp(
+    cliente_http: &Client,
+    direccion_del_backend: &str,
+    token_de_sesion: &str,
+) -> Result<CatalogoDeErp, String> {
+    let cookie = cookie_de_sesion(token_de_sesion);
+
+    // DMS: id -> nombre
+    let direccion_dms = format!("{direccion_del_backend}/api/dms");
+    let respuesta = cliente_http
+        .get(&direccion_dms)
+        .header(USER_AGENT, AGENTE_DE_USUARIO_DEL_NAVEGADOR)
+        .header(ACCEPT, "application/json")
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .map_err(|error| format!("Error de red al leer DMS ({direccion_dms}): {error}"))?;
+    let estado = respuesta.status();
+    if !estado.is_success() {
+        let cuerpo = respuesta.text().await.unwrap_or_default();
+        return Err(format!("El backend respondió {estado} al leer DMS: {}", recortar(&cuerpo)));
+    }
+    let dms: RespuestaDeDms = respuesta.json().await
+        .map_err(|error| format!("Respuesta de DMS con formato inesperado: {error}"))?;
+    let mut nombre_dms: BTreeMap<i64, String> = BTreeMap::new();
+    let mut nombres_dms: Vec<(String, String)> = Vec::new();
+    for item in dms.items {
+        nombres_dms.push((normalizar(&item.name), item.name.clone()));
+        nombre_dms.insert(item.identifier, item.name);
+    }
+
+    // ERPs (paginado)
+    let mut erps: Vec<(String, String, String)> = Vec::new();
+    let mut offset: usize = 0;
+    loop {
+        let direccion_erp = format!("{direccion_del_backend}/api/erp?limit=50&offset={offset}");
+        let respuesta = cliente_http
+            .get(&direccion_erp)
+            .header(USER_AGENT, AGENTE_DE_USUARIO_DEL_NAVEGADOR)
+            .header(ACCEPT, "application/json")
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .map_err(|error| format!("Error de red al leer ERP ({direccion_erp}): {error}"))?;
+        let estado = respuesta.status();
+        if !estado.is_success() {
+            let cuerpo = respuesta.text().await.unwrap_or_default();
+            return Err(format!("El backend respondió {estado} al leer ERP: {}", recortar(&cuerpo)));
+        }
+        let pagina: RespuestaDeErp = respuesta.json().await
+            .map_err(|error| format!("Respuesta de ERP con formato inesperado: {error}"))?;
+        let recibidos = pagina.items.len();
+        let total = pagina.total;
+        for item in pagina.items {
+            if let Some(dms) = nombre_dms.get(&item.identificador_dms) {
+                erps.push((normalizar(&item.name), item.name, dms.clone()));
+            }
+        }
+        offset += recibidos;
+        if recibidos == 0 || offset >= total {
+            break;
+        }
+    }
+
+    Ok(CatalogoDeErp { erps, nombres_dms })
+}
+
+fn normalizar(texto: &str) -> String {
+    texto
+        .chars()
+        .filter_map(|caracter| match caracter {
+            'a'..='z' | 'A'..='Z' | '0'..='9' => Some(caracter.to_ascii_uppercase()),
+            'á' | 'Á' => Some('A'),
+            'é' | 'É' => Some('E'),
+            'í' | 'Í' => Some('I'),
+            'ó' | 'Ó' => Some('O'),
+            'ú' | 'Ú' | 'ü' | 'Ü' => Some('U'),
+            'ñ' | 'Ñ' => Some('N'),
+            _ => None,
+        })
+        .collect()
+}
+
 fn recortar(texto: &str) -> String {
     let limpio = texto.trim();
     if limpio.chars().count() > 200 {

@@ -19,3 +19,5 @@ Dockerfile
 .vscode/
 .idea/
 *~
+
+muestras/

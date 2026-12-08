@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use reqwest::Client;
 
-use super::api_del_backend::consultar_cuentas_del_backend;
+use super::api_del_backend::{consultar_catalogo_de_erp, consultar_cuentas_del_backend, CatalogoDeErp};
 use crate::autenticacion::AutenticacionDelBackend;
 
 /// Sesión abierta contra el backend: token de la cookie y catálogo de cuentas.
@@ -16,6 +16,7 @@ pub struct SesionDelBackend {
     pub token_de_sesion: String,
     pub cuentas_del_backend: Vec<String>,
     cubos_por_cuenta: BTreeMap<String, Vec<String>>,
+    pub catalogo_de_erp: CatalogoDeErp,
 }
 
 impl SesionDelBackend {
@@ -36,11 +37,21 @@ impl SesionDelBackend {
                 }
             };
 
+        let catalogo_de_erp =
+            match consultar_catalogo_de_erp(cliente_http, &autenticacion.direccion, &token_de_sesion).await {
+                Ok(catalogo) => catalogo,
+                Err(error) => {
+                    eprintln!("Backend DCA: no se pudo leer el catálogo ERP/DMS: {error}");
+                    CatalogoDeErp::default()
+                }
+            };
+
         Ok(Self {
             autenticacion,
             token_de_sesion,
             cuentas_del_backend,
             cubos_por_cuenta,
+            catalogo_de_erp,
         })
     }
 

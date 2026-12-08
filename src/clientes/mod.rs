@@ -2,8 +2,9 @@
 //!
 //! Recorre las credenciales `CLIENTE_<IDENTIFICADOR>_*` del archivo `.env`
 //! (todas excepto las que empiezan con `BACKEND_`), inicia sesión mediante
-//! OAuth2 `client_credentials`, descarga el catálogo de cubos y lo exporta a
-//! `salida_clientes/<IDENTIFICADOR>.json`.
+//! OAuth2 `client_credentials`, descarga el catálogo de cubos, lo exporta a
+//! `salida_clientes/<IDENTIFICADOR>.json` y evalúa el Criterio 1 del cubo
+//! «Venta Autos» con la misma sesión de Artus del cliente.
 
 mod artus;
 
@@ -17,7 +18,6 @@ use reqwest::Client;
 use serde::Serialize;
 
 use artus::CredencialesCliente;
-use crate::evaluacion::SesionDelBackend;
 
 /// Cubos solicitados: (nombre interno en Artus, etiqueta legible, descripción corta).
 /// Solo estos nueve se exportan por cliente, en este orden.
@@ -144,11 +144,11 @@ enum Campo {
     SecretoCliente,
 }
 
-/// Inicia sesión en cada cliente y exporta sus cubos a `salida_clientes/`.
-/// Si hay sesión del backend, evalúa después el Criterio 1 de cada cliente.
+/// Inicia sesión en cada cliente, exporta sus cubos a `salida_clientes/` y,
+/// con esa misma sesión, evalúa el Criterio 1 del cubo «Venta Autos».
 pub async fn exportar_todos(
     cliente_http: &Client,
-    sesion_del_backend: Option<&SesionDelBackend>,
+    sesion_del_backend: Option<&crate::evaluacion::SesionDelBackend>,
 ) -> Result<(), String> {
     let credenciales = credenciales_desde_el_entorno();
     if credenciales.is_empty() {
@@ -174,7 +174,7 @@ pub async fn exportar_todos(
         );
         let _ = std::io::stdout().flush();
 
-        let resultado = procesar(credencial, cliente_http).await;
+        let (resultado, token_de_acceso) = procesar(credencial, cliente_http).await;
         match &resultado.error {
             None => {
                 exitosos += 1;
@@ -198,14 +198,31 @@ pub async fn exportar_todos(
             }
         }
 
-        // Criterio 1: información actualizada. Solo depende del backend, así que
-        // se evalúa aunque el inicio de sesión de Artus del cliente haya fallado.
-        if let Some(sesion) = sesion_del_backend {
+        // Criterio 1: información actualizada. La frescura sale de Artus y la
+        // estructura DMS/servidor/tarea/ejecuciones sale del backend.
+        if let Some(token_de_acceso) = token_de_acceso.as_deref() {
             if let Err(error) = crate::evaluacion::evaluar_cliente(
                 cliente_http,
-                sesion,
+                &credencial.direccion_api,
+                token_de_acceso,
                 &credencial.identificador,
-                &resultado.cubos,
+                resultado.repositorio.as_deref(),
+                sesion_del_backend,
+            )
+            .await
+            {
+                eprintln!(
+                    "  Aviso de información actualizada ({}): {error}",
+                    credencial.identificador
+                );
+            }
+        } else if let Some(error_de_artus) = resultado.error.as_deref() {
+            if let Err(error) = crate::evaluacion::registrar_error_de_artus(
+                cliente_http,
+                &credencial.identificador,
+                &credencial.direccion_api,
+                error_de_artus,
+                sesion_del_backend,
             )
             .await
             {
@@ -234,31 +251,42 @@ pub async fn exportar_todos(
     Ok(())
 }
 
-async fn procesar(credencial: &CredencialesCliente, cliente_http: &Client) -> ResultadoCliente {
+/// Procesa un cliente. Devuelve su resultado (para el JSON de cubos) y el token
+/// de Artus, que reutiliza el Criterio 1 para no iniciar sesión dos veces.
+async fn procesar(
+    credencial: &CredencialesCliente,
+    cliente_http: &Client,
+) -> (ResultadoCliente, Option<String>) {
     match procesar_interno(credencial, cliente_http).await {
-        Ok((repositorio, cubos)) => ResultadoCliente {
-            cliente: credencial.identificador.clone(),
-            repositorio,
-            direccion_api: credencial.direccion_api.clone(),
-            total_cubos: cubos.len(),
-            cubos,
-            error: None,
-        },
-        Err(error) => ResultadoCliente {
-            cliente: credencial.identificador.clone(),
-            repositorio: None,
-            direccion_api: credencial.direccion_api.clone(),
-            total_cubos: 0,
-            cubos: Vec::new(),
-            error: Some(error),
-        },
+        Ok((repositorio, cubos, token_de_acceso)) => (
+            ResultadoCliente {
+                cliente: credencial.identificador.clone(),
+                repositorio,
+                direccion_api: credencial.direccion_api.clone(),
+                total_cubos: cubos.len(),
+                cubos,
+                error: None,
+            },
+            Some(token_de_acceso),
+        ),
+        Err(error) => (
+            ResultadoCliente {
+                cliente: credencial.identificador.clone(),
+                repositorio: None,
+                direccion_api: credencial.direccion_api.clone(),
+                total_cubos: 0,
+                cubos: Vec::new(),
+                error: Some(error),
+            },
+            None,
+        ),
     }
 }
 
 async fn procesar_interno(
     credencial: &CredencialesCliente,
     cliente_http: &Client,
-) -> Result<(Option<String>, Vec<InformacionCubo>), String> {
+) -> Result<(Option<String>, Vec<InformacionCubo>, String), String> {
     let token_de_acceso = credencial.iniciar_sesion(cliente_http).await?;
     let catalogo = credencial.catalogo(cliente_http, &token_de_acceso).await?;
 
@@ -286,5 +314,5 @@ async fn procesar_interno(
         })
         .collect();
 
-    Ok((repositorio, cubos))
+    Ok((repositorio, cubos, token_de_acceso))
 }

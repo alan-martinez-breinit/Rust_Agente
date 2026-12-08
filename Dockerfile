@@ -2,7 +2,7 @@
 
 # Imagen del agente: inicia sesión en Artus por cada CLIENTE_*, exporta su
 # catálogo de cubos y evalúa el Criterio 1 («información actualizada») del cubo
-# «Venta Autos» contra el backend DCA.
+# «Venta Autos» con la API de Artus de ese mismo cliente.
 #
 # Construir:
 #   docker build -t rust-agente .
