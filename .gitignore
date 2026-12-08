@@ -4,3 +4,9 @@ target/
 .env
 .env.*
 !.env.example
+
+# Salida generada (catálogo de cubos por cliente)
+salida_clientes/
+
+# Salida generada (evaluación de cada cliente: criterio 1)
+evaluacion/
