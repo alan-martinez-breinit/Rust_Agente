@@ -34,7 +34,21 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 
 - **Fecha y hora:** 2026-12-09 11:28 (hora de México, UTC−6)
 - **Quién lo hizo:** alan-martinez-breinit (usuario de GitHub conectado)
-- **Descripción:** El resultado de cada cliente se escribe como `evaluaciones/venta autos/informacion actualizada/<CLIENTE>.json` (`src/salida.rs`). Por ahora la salida es solo local: no se inserta nada en el backend de `evaluaciones_carga`. La carpeta `evaluaciones/` queda fuera de git.
+- **Descripción:** El resultado de cada cliente se escribe como `evaluaciones/venta autos/informacion actualizada/<CLIENTE>.json` (`src/salida.rs`). Además se envía al backend (ver el punto 5). La carpeta `evaluaciones/` queda fuera de git.
+
+## 5. Envío de la evaluación al backend DCA
+
+- **Fecha y hora:** 2026-12-09 17:30 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Al terminar cada cliente, además de guardar el JSON, el agente lo manda al backend con `POST /api/load-evaluations/agent` (`src/backend/envio_de_evaluaciones.rs`). Esto reemplaza lo dicho en el punto 4 de que no se inserta nada.
+  - **Sesión:** la misma que ya se abre para saber el DMS (`BACKEND_URL`, `BACKEND_EMAIL`, `BACKEND_PASSWORD`, cookie `dca_sesion`). La ruta exige un usuario **administrador o superadministrador**: con otro rol responde 403 y el agente lo dice.
+  - **Cuerpo:** `{ "cliente": "<identificador del agente>", "cuenta": "<cuenta del backend>", "cubo": { … } }`. `cubo` es exactamente el que se guarda en el JSON (nombre, `dia_evaluado`, `fecha_esperada`, criterios con DMS y servidores). `cuenta` es la que resolvió `resolucion_de_cuenta.rs`; si no se resolvió, no se manda y el backend busca por `cliente`.
+  - **Idempotente:** la llave en el backend es día evaluado + cliente + cubo. Correr el agente dos veces el mismo día **actualiza** la evaluación (`200`), no la duplica (`201` al crearla). Los criterios que llegan reemplazan a los suyos; los que no llegan se conservan.
+  - **Lo que calcula el backend:** la evaluación general es el **promedio simple de las notas que recibió** (hoy 6 criterios implementados de 11 con columna, así que la general se mueve cuando se agreguen los demás). Los motivos van a `detalles_observaciones`; el detalle DMS → servidores va a la tabla `evaluaciones_carga_criterios` (si aún no existe, el backend guarda las notas y avisa).
+  - **Si falla el envío** (red, 403, 404 cliente sin resolver, 422): se imprime el motivo y se sigue con el siguiente cliente; el JSON ya quedó guardado.
+  - **Apagarlo:** `ENVIAR_EVALUACIONES=no` (también `0`, `false`, `off`) deja la evaluación solo en el archivo. Por omisión envía.
+  - **Ojo:** `BACKEND_URL` de este `.env` apunta al backend desplegado; ahí insertará de verdad cuando tenga la ruta nueva.
+- **Verificación:** 4 pruebas nuevas, entre ellas una que levanta un servidor HTTP local y comprueba ruta, cookie, cuerpo y lectura de la respuesta. Además se mandó el JSON real de CONTINENTAL a la API del backend en memoria: 201 al crear, 200 al reenviar sin duplicar, los 6 criterios a su columna (general 7.06).
 
 ## Pruebas
 

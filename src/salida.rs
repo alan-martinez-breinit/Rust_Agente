@@ -1,6 +1,6 @@
 //! Salida de la evaluación: un solo JSON por cliente con la forma
 //! cliente → cubo → criterios → DMS → servidores → (detalle del criterio).
-//! No envía nada a ningún backend.
+//! Este módulo solo arma y guarda el JSON; el envío al backend está en `backend::envio_de_evaluaciones`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -65,6 +65,8 @@ pub struct ServidorDelArchivo {
     pub duplicados: Option<Vec<GrupoDuplicado>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companias: Option<Vec<CompaniaEvaluada>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub campos: Option<Vec<crate::venta_autos::formato_datos::CampoFormato>>,
 }
 
 impl ServidorDelArchivo {
@@ -79,6 +81,7 @@ impl ServidorDelArchivo {
             grupos_evaluados: None,
             duplicados: None,
             companias: None,
+            campos: None,
         }
     }
 }
@@ -222,6 +225,41 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
                     .collect(),
             })
             .collect(),
+    }
+}
+
+/// Criterio «Formato de datos»: cubo → criterio → DMS → servidores → campos.
+pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredicto) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        criterio: "Formato de datos".to_string(),
+        calificacion: veredicto.calificacion,
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.calificacion,
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        campos: Some(servidor.campos.clone()),
+                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Criterio «Prefijos en claves de Clientes»: calificación del cubo; el detalle va en el motivo.
+pub fn criterio_de_prefijos(veredicto: &crate::venta_autos::prefijos_claves::Veredicto) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        criterio: "Prefijos en claves de Clientes".to_string(),
+        calificacion: veredicto.calificacion,
+        motivo: veredicto.motivo.clone(),
+        dms: Vec::new(),
     }
 }
 

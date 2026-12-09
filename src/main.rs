@@ -179,6 +179,20 @@ async fn evaluar_cliente(
         evaluar_duplicados(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
     // Criterio 5: nulls, NA o vacíos.
     let criterio_nulls = evaluar_nulls(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
+    // Criterio 7: prefijos en las claves de Clientes (catálogo del cubo).
+    let criterio_prefijos = evaluar_prefijos(http, &token, &cliente.direccion_api, &cliente.identificador).await?;
+    // Criterio 6: formato de datos.
+    let criterio_formato = evaluar_formato(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &dms_de,
+        &esquema.nombres_de_dimensiones,
+    )
+    .await?;
     // Criterio 4: información negativa o positiva.
     let criterio_negativa =
         evaluar_negativa_o_positiva(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de)
@@ -187,7 +201,7 @@ async fn evaluar_cliente(
         "Venta Autos",
         hoy,
         fecha_esperada,
-        vec![criterio_informacion, criterio_homologacion, criterio_duplicados, criterio_negativa, criterio_nulls],
+        vec![criterio_informacion, criterio_homologacion, criterio_duplicados, criterio_negativa, criterio_nulls, criterio_formato, criterio_prefijos],
     );
     let archivo = salida::ArchivoDelCliente {
         cliente: cliente.identificador.clone(),
@@ -195,10 +209,141 @@ async fn evaluar_cliente(
     };
     let ruta = salida::guardar(&cliente.identificador, &archivo)?;
     println!("  JSON: {}", ruta.display());
+
+    // El JSON ya quedó guardado: un fallo del backend no pierde la evaluación.
+    enviar_al_backend(http, backend, &archivo).await;
     Ok(())
 }
 
+/// Manda el cubo evaluado al backend DCA (`POST /api/load-evaluations/agent`). El backend no
+/// duplica: si ya hay una evaluación de ese día, cliente y cubo, la actualiza.
+/// `ENVIAR_EVALUACIONES=no` lo apaga (el JSON se guarda igual).
+async fn enviar_al_backend(http: &Client, backend: Option<&SesionDelBackend>, archivo: &salida::ArchivoDelCliente) {
+    if !backend::envio_de_evaluaciones::envio_activado() {
+        println!("  Backend: envío apagado (ENVIAR_EVALUACIONES).");
+        return;
+    }
+    let Some(sesion) = backend else {
+        println!("  Backend: sin sesión; la evaluación quedó solo en el JSON.");
+        return;
+    };
+    let cuenta = resolver_cuenta_del_backend(&archivo.cliente, &sesion.cuentas);
+    match sesion
+        .enviar_evaluacion(http, &archivo.cliente, cuenta.as_deref(), &archivo.cubo)
+        .await
+    {
+        Ok(guardada) => {
+            let accion = if guardada.creada { "creada" } else { "actualizada" };
+            let general = guardada
+                .scores
+                .overall
+                .map(|nota| format!("{nota:.2}"))
+                .unwrap_or_else(|| "—".to_string());
+            println!(
+                "  Backend: evaluación {accion} (id {}, cliente «{}», {} criterios con nota, general {general} / 10).",
+                guardada.identificador,
+                guardada.cliente,
+                guardada.criterios_guardados.len()
+            );
+            if !guardada.criterios_sin_columna.is_empty() {
+                println!(
+                    "  Aviso: sin columna de nota en el backend (solo se guardó su detalle): {}.",
+                    guardada.criterios_sin_columna.join(", ")
+                );
+            }
+            if !guardada.detalle_guardado {
+                println!("  Aviso: el backend aún no tiene la tabla del detalle por criterio; solo guardó las notas.");
+            }
+        }
+        Err(error) => println!("  Backend: no se pudo enviar la evaluación: {error}"),
+    }
+}
+
 /// Criterio de homologación: dimensiones sin NA en el mes actual (desde el día 1 hasta hoy).
+/// Criterio de prefijos (regla provisional): claves de Clientes con `S` opcional, números y guion.
+async fn evaluar_prefijos(
+    http: &Client,
+    token: &str,
+    direccion_api: &str,
+    identificador: &str,
+) -> Result<CriterioDelArchivo, String> {
+    let claves = venta_autos::prefijos_claves::datos::claves_de_clientes(http, direccion_api, token, "venta-autos").await?;
+    let formato = venta_autos::prefijos_claves::formato_de_cliente(identificador);
+    let veredicto = venta_autos::prefijos_claves::prefijos(&claves, formato);
+    println!("  Clientes › Prefijos de clave ({} claves en el catálogo):", veredicto.total);
+    println!("    válidas: {} · no válidas: {}", veredicto.validas, veredicto.invalidas);
+    println!("  Calificación de prefijos: {:.2} / 10 (proporcional por clave)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    Ok(salida::criterio_de_prefijos(&veredicto))
+}
+
+/// Criterio de formato de datos: campos FECHA válidos o 1900-01-01; el resto sin nulos, vacíos ni *NA.
+#[allow(clippy::too_many_arguments)]
+async fn evaluar_formato(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+    nombres: &[(String, String)],
+) -> Result<CriterioDelArchivo, String> {
+    use venta_autos::formato_datos::{Campo, datos};
+
+    let campos: Vec<Campo> = nombres
+        .iter()
+        .filter(|(slug, _)| slug != dimension_de_servidor)
+        .map(|(slug, nombre)| Campo {
+            slug: slug.clone(),
+            nombre: nombre.clone(),
+        })
+        .collect();
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (observaciones, incompletos) = datos::observaciones(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        &campos,
+        desde,
+        hoy,
+    )
+    .await?;
+
+    let veredicto = venta_autos::formato_datos::formato_de_datos(&observaciones, dms_de);
+    println!(
+        "  Venta Autos › Formato de datos ({} campos, {} observaciones, desde {}):",
+        campos.len(),
+        observaciones.len(),
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let fallan: Vec<&str> = servidor
+                .campos
+                .iter()
+                .filter(|c| !c.cumple)
+                .map(|c| c.nombre.as_str())
+                .collect();
+            let detalle = if fallan.is_empty() {
+                "cumple".to_string()
+            } else {
+                format!("{} campos con formato incumplido (ej.: {})", fallan.len(), fallan.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+            };
+            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    if !incompletos.is_empty() {
+        println!("  Campos incompletos (tope de 5000 filas): {}", incompletos.join(", "));
+    }
+    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    Ok(salida::criterio_de_formato(&veredicto))
+}
+
 /// Criterio de nulos, NA o vacíos: 8 dimensiones por servidor, mes actual.
 async fn evaluar_nulls(
     http: &Client,

@@ -90,6 +90,8 @@ pub struct EsquemaDelCubo {
     pub clave: i64,
     pub dimensiones: Vec<String>,
     pub indicadores: Vec<String>,
+    /// Slug y nombre de cada dimensión, tal como aparecen en Artus.
+    pub nombres_de_dimensiones: Vec<(String, String)>,
 }
 
 impl EsquemaDelCubo {
@@ -144,7 +146,24 @@ pub async fn esquema_venta_autos(
         clave: cubo.get("key").and_then(Value::as_i64).unwrap_or_default(),
         dimensiones: slugs_de(cubo.get("dimensions")),
         indicadores: slugs_de(cubo.get("indicators")),
+        nombres_de_dimensiones: nombres_de(cubo.get("dimensions")),
     }))
+}
+
+fn nombres_de(lista: Option<&Value>) -> Vec<(String, String)> {
+    lista
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let slug = item.get("slug").and_then(Value::as_str)?;
+                    let nombre = item.get("name").and_then(Value::as_str).unwrap_or(slug);
+                    Some((slug.to_string(), nombre.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn slugs_de(lista: Option<&Value>) -> Vec<String> {
@@ -303,6 +322,7 @@ export const Cubos = {
             clave: 1,
             dimensiones: vec!["dia".into(), "company".into()],
             indicadores: vec![],
+            nombres_de_dimensiones: vec![],
         };
         assert_eq!(esquema.dimension_de_servidor(), Some("company"));
     }

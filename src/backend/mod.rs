@@ -7,6 +7,7 @@
 //! 3. el nombre de la tarea, buscando dentro de él un ERP del catálogo
 //!    (p. ej. «Venta Autos - DCA Continental Allocation» → ERP «DCA Continental Allocation»).
 
+pub mod envio_de_evaluaciones;
 pub mod resolucion_de_cuenta;
 
 use std::collections::BTreeMap;

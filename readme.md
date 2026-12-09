@@ -6,7 +6,8 @@ Evaluador de tareas en Rust. Por ahora evalúa el criterio **«Información actu
 
 Copia `.env.example` a `.env` y completa los valores. El `.env` no se versiona.
 
-- `BACKEND_URL`, `BACKEND_EMAIL`, `BACKEND_PASSWORD`: acceso al backend DCA (solo para saber el DMS de cada servidor).
+- `BACKEND_URL`, `BACKEND_EMAIL`, `BACKEND_PASSWORD`: acceso al backend DCA, para saber el DMS de cada servidor y para **enviar las evaluaciones** (`POST /api/load-evaluations/agent`). El usuario debe ser administrador o superadministrador.
+- `ENVIAR_EVALUACIONES=no` (opcional): no envía al backend, solo guarda el JSON. Por omisión envía.
 - `CLIENTE_<ID>_API_URL`, `CLIENTE_<ID>_CLIENT_ID`, `CLIENTE_<ID>_CLIENT_SECRET`: un bloque por cliente de Artus.
 
 ## Ejecutar
