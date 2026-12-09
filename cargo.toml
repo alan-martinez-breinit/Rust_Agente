@@ -4,13 +4,3 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-chrono = { version = "0.4.45", features = ["serde"] }
-dotenvy = "0.15"
-
-# native-tls (SChannel en Windows, OpenSSL en Linux) y no rustls:
-# kpionline10.bitam.com solo ofrece cifrados DHE-RSA y rustls no implementa
-# Diffie-Hellman de campo finito, así que no puede negociar con ese host.
-reqwest = { version = "0.12", features = ["json"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
