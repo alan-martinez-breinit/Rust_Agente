@@ -31,3 +31,11 @@ Cada cliente genera un archivo JSON en `evaluaciones/venta autos/informacion act
 La calificación es proporcional: cada servidor vale 10 si está al día y 0 si no. El DMS es el promedio de sus servidores y el cubo es el promedio de sus DMS.
 
 Más detalle de los procesos en [documentation.md](documentation.md).
+
+## Rendimiento
+
+Para no saturar los servidores cuando corra con todos los clientes:
+
+- Hay una pausa entre peticiones seguidas (`PAUSA_ENTRE_PETICIONES_MS`, por omisión 150 ms).
+- El DMS de cada servidor se guarda en `cache/` por 7 días y las claves de Clientes por 24 horas. `SIN_CACHE=si` los ignora. La carpeta `cache/` no se versiona.
+- Los criterios leen el mes completo y solo parten por día si Artus corta la consulta en 5000 filas. Homologación y nulos comparten una lectura.

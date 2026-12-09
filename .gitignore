@@ -7,3 +7,6 @@ evaluaciones/
 .env
 .env.*
 !.env.example
+
+# Caché en disco (DMS por servidor, claves de Clientes). No versionar.
+cache/

@@ -207,6 +207,7 @@ pub async fn dias_por_servidor(
             "currentPage": pagina,
         });
 
+        crate::red::pausa().await;
         let respuesta = http
             .post(&direccion)
             .bearer_auth(token)

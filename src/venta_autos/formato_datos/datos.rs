@@ -1,6 +1,11 @@
 //! Lectura de valores para formato de datos: por cada campo del cubo, los pares
 //! servidor–valor del periodo. Artus corta cada consulta en 5000 filas; los campos
 //! que llegan a ese tope se devuelven como incompletos.
+//!
+//! Se lee un campo por consulta (servidor + campo). Se probó agrupar varios campos
+//! en una consulta: los valores salen iguales, pero las combinaciones se multiplican
+//! y cuesta más páginas que leerlos sueltos (33 contra 22 peticiones en 12 campos
+//! de CONTINENTAL), así que no se agrupa.
 
 use chrono::NaiveDate;
 use reqwest::Client;
@@ -17,7 +22,8 @@ const MAXIMO_DE_PAGINAS: u32 = 5;
 const PERIODO_DIA: u8 = 1;
 const REINTENTOS: u32 = 5;
 
-/// Observaciones de todos los campos dados, y los campos que quedaron incompletos.
+/// Observaciones de todos los campos dados, los campos que quedaron incompletos y
+/// cuántas peticiones costó.
 pub async fn observaciones(
     http: &Client,
     direccion_api: &str,
@@ -27,11 +33,12 @@ pub async fn observaciones(
     campos: &[Campo],
     desde: NaiveDate,
     hasta: NaiveDate,
-) -> Result<(Vec<Observacion>, Vec<String>), String> {
+) -> Result<(Vec<Observacion>, Vec<String>, usize), String> {
     let mut resultado = Vec::new();
     let mut incompletos = Vec::new();
+    let mut peticiones = 0usize;
     for campo in campos {
-        let (pares, exacto) = pares_de_campo(
+        let (pares, exacto, paginas) = pares_de_campo(
             http,
             direccion_api,
             token,
@@ -42,6 +49,7 @@ pub async fn observaciones(
             hasta,
         )
         .await?;
+        peticiones += paginas;
         if !exacto {
             incompletos.push(campo.slug.clone());
         }
@@ -53,7 +61,7 @@ pub async fn observaciones(
             });
         }
     }
-    Ok((resultado, incompletos))
+    Ok((resultado, incompletos, peticiones))
 }
 
 async fn pares_de_campo(
@@ -65,12 +73,13 @@ async fn pares_de_campo(
     slug: &str,
     desde: NaiveDate,
     hasta: NaiveDate,
-) -> Result<(Vec<(String, Option<String>)>, bool), String> {
+) -> Result<(Vec<(String, Option<String>)>, bool, usize), String> {
     let direccion = format!("{}/query.php", direccion_api.trim_end_matches('/'));
     let inicio = formato_iso(desde);
     let fin = formato_iso(hasta);
     let mut resultado = Vec::new();
     let mut pagina = 1u32;
+    let mut paginas = 0usize;
     let mut exacto = true;
 
     loop {
@@ -83,6 +92,7 @@ async fn pares_de_campo(
             "currentPage": pagina,
         });
         let carga = pedir(http, &direccion, token, &cuerpo).await?;
+        paginas += 1;
 
         let columnas: Vec<&str> = carga
             .pointer("/payload/columns")
@@ -129,12 +139,13 @@ async fn pares_de_campo(
         pagina += 1;
     }
 
-    Ok((resultado, exacto))
+    Ok((resultado, exacto, paginas))
 }
 
 /// POST con reintentos ante 429 (demasiadas peticiones).
 async fn pedir(http: &Client, direccion: &str, token: &str, cuerpo: &Value) -> Result<Value, String> {
     for intento in 1..=REINTENTOS {
+        crate::red::pausa().await;
         let respuesta = http
             .post(direccion)
             .bearer_auth(token)

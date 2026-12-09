@@ -137,6 +137,7 @@ impl SesionDelBackend {
 
         loop {
             let numero = pagina.to_string();
+            crate::red::pausa().await;
             let respuesta = http
                 .get(&direccion)
                 .header(ACCEPT, "application/json")
@@ -246,6 +247,7 @@ async fn catalogo_de_erp(http: &Client, direccion: &str, cookie: &str) -> Result
 
 /// GET con la cookie de sesión que devuelve JSON.
 async fn leer_json(http: &Client, direccion: &str, cookie: &str) -> Result<Value, String> {
+    crate::red::pausa().await;
     let respuesta = http
         .get(direccion)
         .header(ACCEPT, "application/json")

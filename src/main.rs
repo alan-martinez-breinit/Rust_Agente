@@ -1,7 +1,10 @@
 mod artus;
 mod auth;
 mod backend;
+mod cache;
 mod calendario;
+mod lectura;
+mod red;
 mod salida;
 mod venta_autos;
 
@@ -23,6 +26,11 @@ use venta_autos::informacion_actualizada::{ServidorObservado, informacion_actual
 /// Agente de usuario de navegador: algunos servidores rechazan peticiones sin él.
 const AGENTE_DE_USUARIO: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+/// Vigencia del caché del DMS por servidor: casi no cambia.
+const VIGENCIA_DE_DMS: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+/// Vigencia del caché de claves de Clientes.
+const VIGENCIA_DE_CLAVES: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// Días hacia atrás que se consultan desde el día hábil anterior.
 const DIAS_HACIA_ATRAS: u64 = 31;
@@ -89,6 +97,7 @@ async fn evaluar_cliente(
     hoy: NaiveDate,
     fecha_esperada: NaiveDate,
 ) -> Result<(), String> {
+    let peticiones_al_inicio = red::peticiones();
     let token = cliente.iniciar_sesion(http).await?;
     println!("  Sesión iniciada.");
 
@@ -161,24 +170,14 @@ async fn evaluar_cliente(
     println!("  {}", veredicto.motivo);
     let criterio_informacion = salida::criterio_de_informacion(&veredicto);
 
-    // Criterio 2: homologación.
-    let criterio_homologacion = evaluar_homologacion(
-        http,
-        &token,
-        esquema.clave,
-        &cliente.direccion_api,
-        hoy,
-        &dimension,
-        &dms_de,
-    )
-    .await?;
-
     // Un solo archivo: cliente → cubo → criterios.
     // Criterio 3: información duplicada.
     let criterio_duplicados =
         evaluar_duplicados(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
     // Criterio 5: nulls, NA o vacíos.
-    let criterio_nulls = evaluar_nulls(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
+    // Criterios 2 y 5: homologación y nulos salen de una sola lectura.
+    let (criterio_homologacion, criterio_nulls) =
+        evaluar_homologacion_y_nulls(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
     // Criterio 7: prefijos en las claves de Clientes (catálogo del cubo).
     let criterio_prefijos = evaluar_prefijos(http, &token, &cliente.direccion_api, &cliente.identificador).await?;
     // Criterio 6: formato de datos.
@@ -207,6 +206,10 @@ async fn evaluar_cliente(
         cliente: cliente.identificador.clone(),
         cubo,
     };
+    println!(
+        "  Peticiones de lectura en este cliente: {}",
+        red::peticiones() - peticiones_al_inicio
+    );
     let ruta = salida::guardar(&cliente.identificador, &archivo)?;
     println!("  JSON: {}", ruta.display());
 
@@ -293,7 +296,26 @@ async fn evaluar_prefijos(
     direccion_api: &str,
     identificador: &str,
 ) -> Result<CriterioDelArchivo, String> {
-    let claves = venta_autos::prefijos_claves::datos::claves_de_clientes(http, direccion_api, token, "venta-autos").await?;
+    // Las claves de Clientes cambian poco en un día: se reutilizan 24 horas (unas 10 peticiones por cliente).
+    let nombre_de_cache = format!("claves_{identificador}");
+    let guardadas: Option<Vec<String>> =
+        cache::leer(&nombre_de_cache, VIGENCIA_DE_CLAVES).and_then(|texto| serde_json::from_str(&texto).ok());
+    let claves = match guardadas {
+        Some(claves) => {
+            println!("  Claves de Clientes: tomadas del caché (vigencia de 24 horas).");
+            claves
+        }
+        None => {
+            let nuevas =
+                venta_autos::prefijos_claves::datos::claves_de_clientes(http, direccion_api, token, "venta-autos").await?;
+            if !nuevas.is_empty() {
+                if let Ok(texto) = serde_json::to_string(&nuevas) {
+                    cache::guardar(&nombre_de_cache, &texto);
+                }
+            }
+            nuevas
+        }
+    };
     let formato = venta_autos::prefijos_claves::formato_de_cliente(identificador);
     let veredicto = venta_autos::prefijos_claves::prefijos(&claves, formato);
     println!("  Clientes › Prefijos de clave ({} claves en el catálogo):", veredicto.total);
@@ -326,7 +348,7 @@ async fn evaluar_formato(
         })
         .collect();
     let desde = homologacion::datos::primer_dia_del_mes(hoy);
-    let (observaciones, incompletos) = datos::observaciones(
+    let (observaciones, incompletos, peticiones) = datos::observaciones(
         http,
         direccion_api,
         token,
@@ -340,9 +362,10 @@ async fn evaluar_formato(
 
     let veredicto = venta_autos::formato_datos::formato_de_datos(&observaciones, dms_de);
     println!(
-        "  Venta Autos › Formato de datos ({} campos, {} observaciones, desde {}):",
+        "  Venta Autos › Formato de datos ({} campos, {} observaciones, {} peticiones, desde {}):",
         campos.len(),
         observaciones.len(),
+        peticiones,
         desde
     );
     for dms in &veredicto.dms {
@@ -370,8 +393,10 @@ async fn evaluar_formato(
     Ok(salida::criterio_de_formato(&veredicto))
 }
 
-/// Criterio de nulos, NA o vacíos: 8 dimensiones por servidor, mes actual.
-async fn evaluar_nulls(
+/// Homologación y nulos. Cada uno lee lo suyo: la lectura de nulos (9 dimensiones) es
+/// la que más se corta en Artus, y compartirla hacía que homologación perdiera filas.
+/// Si una lectura queda incompleta, se avisa.
+async fn evaluar_homologacion_y_nulls(
     http: &Client,
     token: &str,
     clave_del_cubo: i64,
@@ -379,13 +404,41 @@ async fn evaluar_nulls(
     hoy: NaiveDate,
     dimension_de_servidor: &str,
     dms_de: &BTreeMap<String, String>,
-) -> Result<CriterioDelArchivo, String> {
-    let mut slugs: Vec<&str> = vec![dimension_de_servidor];
-    slugs.extend(venta_autos::nulls_na_vacios::DIMENSIONES.iter().map(|(slug, _)| *slug));
+) -> Result<(CriterioDelArchivo, CriterioDelArchivo), String> {
     let desde = homologacion::datos::primer_dia_del_mes(hoy);
-    let filas = homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs, desde, hoy).await?;
 
-    let veredicto = venta_autos::nulls_na_vacios::nulls_na_vacios(&filas, dms_de);
+    let mut slugs_de_homologacion: Vec<&str> = vec![dimension_de_servidor];
+    slugs_de_homologacion.extend(homologacion::DIMENSIONES.iter().map(|(slug, _)| *slug));
+    let (filas_de_homologacion, homologacion_completa) =
+        homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_homologacion, desde, hoy).await?;
+    avisar_si_incompleta("homologación", homologacion_completa);
+    let criterio_homologacion = imprimir_homologacion(&filas_de_homologacion, desde, dms_de);
+
+    let mut slugs_de_nulls: Vec<&str> = vec![dimension_de_servidor];
+    slugs_de_nulls.extend(venta_autos::nulls_na_vacios::DIMENSIONES.iter().map(|(slug, _)| *slug));
+    let (filas_de_nulls, nulls_completa) =
+        homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_nulls, desde, hoy).await?;
+    avisar_si_incompleta("nulos", nulls_completa);
+    let criterio_nulls = imprimir_nulls(&filas_de_nulls, desde, dms_de);
+
+    Ok((criterio_homologacion, criterio_nulls))
+}
+
+/// Avisa cuando Artus cortó una lectura y no se pudo completar: el resultado de ese
+/// criterio puede no incluir todas las fallas.
+fn avisar_si_incompleta(criterio: &str, completa: bool) {
+    if !completa {
+        println!("  Aviso: la lectura de {criterio} quedó incompleta (Artus corta en 5000 filas); pueden faltar datos.");
+    }
+}
+
+/// Imprime y arma el criterio de nulos, NA o vacíos a partir de filas ya leídas.
+fn imprimir_nulls(
+    filas: &[Vec<Option<String>>],
+    desde: NaiveDate,
+    dms_de: &BTreeMap<String, String>,
+) -> CriterioDelArchivo {
+    let veredicto = venta_autos::nulls_na_vacios::nulls_na_vacios(filas, dms_de);
     println!("  Venta Autos › Nulls, NA o vacíos ({} filas, desde {}):", filas.len(), desde);
     for dms in &veredicto.dms {
         println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
@@ -402,7 +455,7 @@ async fn evaluar_nulls(
     }
     println!("  Calificación de nulls, NA o vacíos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
     println!("  {}", veredicto.motivo);
-    Ok(salida::criterio_de_nulls(&veredicto))
+    salida::criterio_de_nulls(&veredicto)
 }
 
 /// Criterio de información negativa o positiva: cancelaciones ≤ 10 % por compañía, mes actual.
@@ -416,7 +469,7 @@ async fn evaluar_negativa_o_positiva(
     dms_de: &BTreeMap<String, String>,
 ) -> Result<CriterioDelArchivo, String> {
     let desde = homologacion::datos::primer_dia_del_mes(hoy);
-    let filas = venta_autos::informacion_negativa_positiva::datos::filas(
+    let (filas, completa) = venta_autos::informacion_negativa_positiva::datos::filas(
         http,
         direccion_api,
         token,
@@ -426,6 +479,7 @@ async fn evaluar_negativa_o_positiva(
         hoy,
     )
     .await?;
+    avisar_si_incompleta("negativa o positiva", completa);
 
     let veredicto = venta_autos::informacion_negativa_positiva::negativa_o_positiva(&filas, dms_de);
     println!(
@@ -462,7 +516,7 @@ async fn evaluar_duplicados(
     dms_de: &BTreeMap<String, String>,
 ) -> Result<CriterioDelArchivo, String> {
     let desde = homologacion::datos::primer_dia_del_mes(hoy);
-    let filas = venta_autos::informacion_duplicada::datos::filas(
+    let (filas, completa) = venta_autos::informacion_duplicada::datos::filas(
         http,
         direccion_api,
         token,
@@ -472,6 +526,7 @@ async fn evaluar_duplicados(
         hoy,
     )
     .await?;
+    avisar_si_incompleta("duplicados", completa);
 
     let veredicto = venta_autos::informacion_duplicada::duplicados(&filas, dms_de);
     println!(
@@ -496,22 +551,13 @@ async fn evaluar_duplicados(
     Ok(salida::criterio_de_duplicados(&veredicto))
 }
 
-async fn evaluar_homologacion(
-    http: &Client,
-    token: &str,
-    clave_del_cubo: i64,
-    direccion_api: &str,
-    hoy: NaiveDate,
-    dimension_de_servidor: &str,
+/// Imprime y arma el criterio de homologación a partir de filas ya leídas.
+fn imprimir_homologacion(
+    filas: &[Vec<Option<String>>],
+    desde: NaiveDate,
     dms_de: &BTreeMap<String, String>,
-) -> Result<CriterioDelArchivo, String> {
-    // Primero el servidor, luego las dimensiones de homologación.
-    let mut slugs: Vec<&str> = vec![dimension_de_servidor];
-    slugs.extend(homologacion::DIMENSIONES.iter().map(|(slug, _)| *slug));
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
-    let filas = homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs, desde, hoy).await?;
-
-    let veredicto = homologacion::homologacion(&filas, dms_de);
+) -> CriterioDelArchivo {
+    let veredicto = homologacion::homologacion(filas, dms_de);
     println!("  Venta Autos › Homologación ({} filas, desde {}):", veredicto.filas_evaluadas, desde);
     for dms in &veredicto.dms {
         println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
@@ -528,7 +574,7 @@ async fn evaluar_homologacion(
     }
     println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
     println!("  {}", veredicto.motivo);
-    Ok(salida::criterio_de_homologacion(&veredicto))
+    salida::criterio_de_homologacion(&veredicto)
 }
 
 /// Servidor → DMS según el backend. Si la cuenta no se resuelve o el backend no
@@ -547,8 +593,26 @@ async fn dms_de_cada_servidor(
     };
     println!("  Cuenta backend: {cuenta}");
 
+    // El DMS de cada servidor casi no cambia: se reutiliza hasta 7 días y se evita
+    // leer el monitor y el detalle de cada ejecución (unas 26 peticiones por cliente).
+    let nombre_de_cache = format!("dms_{cuenta}");
+    if let Some(guardado) = cache::leer(&nombre_de_cache, VIGENCIA_DE_DMS) {
+        if let Ok(mapa) = serde_json::from_str::<BTreeMap<String, String>>(&guardado) {
+            println!("  DMS: tomados del caché (vigencia de 7 días).");
+            return mapa;
+        }
+    }
+
     match sesion.dms_de_los_servidores(http, &cuenta).await {
-        Ok(mapa) => mapa,
+        Ok(mapa) => {
+            // Un mapa vacío no se guarda: puede ser un fallo pasajero.
+            if !mapa.is_empty() {
+                if let Ok(texto) = serde_json::to_string(&mapa) {
+                    cache::guardar(&nombre_de_cache, &texto);
+                }
+            }
+            mapa
+        }
         Err(error) => {
             println!("  Aviso: no se pudieron leer los DMS de los servidores: {error}");
             BTreeMap::new()

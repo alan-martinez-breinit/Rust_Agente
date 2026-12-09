@@ -22,6 +22,7 @@ pub async fn claves_de_clientes(
     let mut pagina = 1u32;
 
     loop {
+        crate::red::pausa().await;
         let respuesta = http
             .get(&direccion)
             .bearer_auth(token)
