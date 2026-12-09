@@ -55,3 +55,13 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 
 - `cargo test`: 19 pruebas unitarias sobre la rúbrica, las fechas, la búsqueda de cuenta y de DMS, y la lectura del catálogo.
 - Corrida real con `SOLO_CLIENTES=CONTINENTAL`: resultado 5.94 / 10 (DMS BPRO 7.83, INCADEA 10.00, TXT 0.00).
+
+## 6. Servidores sin registros cuentan como 0
+
+- **Fecha y hora:** 2026-12-09 23:45 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Los servidores del DMS que el agente conoce (ejecuciones de la cuenta de los últimos 120 días) y que un criterio no trajo —sin registros en el mes, o, en «Información actualizada», sin unidades en la ventana de revisión— se agregan a ese criterio **con calificación 0**. Así cuentan en la calificación de su DMS y del criterio, igual que en el total de la columna.
+  - `salida::completar_servidores_sin_registros` agrega cada servidor con `calificacion: 0` y `sin_registros: true`; si el DMS no estaba en el criterio, lo agrega con todos sus servidores en 0.
+  - Después recalcula cada DMS tocado (promedio de sus servidores, a dos decimales) y el criterio (promedio de sus DMS). El motivo del criterio nombra a los servidores agregados.
+  - Un criterio de cubo, sin DMS (prefijos), no cambia. Si no hay sesión de backend (sin servidores por DMS), no se agrega nada.
+- **Pruebas:** 5 nuevas en `salida.rs` (servidor en cero y recálculo, DMS completo en cero, criterio de cubo intacto, sin nada que agregar, informacion actualizada atrasada). `cargo test`: 90 pasan.

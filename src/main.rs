@@ -196,12 +196,25 @@ async fn evaluar_cliente(
     let criterio_negativa =
         evaluar_negativa_o_positiva(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de)
             .await?;
-    let cubo = salida::cubo(
-        "Venta Autos",
-        hoy,
-        fecha_esperada,
-        vec![criterio_informacion, criterio_homologacion, criterio_duplicados, criterio_negativa, criterio_nulls, criterio_formato, criterio_prefijos],
-    );
+    let mut criterios = vec![
+        criterio_informacion,
+        criterio_homologacion,
+        criterio_duplicados,
+        criterio_negativa,
+        criterio_nulls,
+        criterio_formato,
+        criterio_prefijos,
+    ];
+    // Los servidores del DMS que el agente conoce y que un criterio no trajo (sin registros en el mes) cuentan como 0.
+    let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (servidor, dms) in &dms_de {
+        universo.entry(dms.clone()).or_default().push(servidor.clone());
+    }
+    let sin_registros = salida::completar_servidores_sin_registros(&mut criterios, &universo);
+    if sin_registros > 0 {
+        println!("  Sin registros en el mes: {sin_registros} servidor(es) cuentan como 0 en sus criterios.");
+    }
+    let cubo = salida::cubo("Venta Autos", hoy, fecha_esperada, criterios);
     let archivo = salida::ArchivoDelCliente {
         cliente: cliente.identificador.clone(),
         cubo,
