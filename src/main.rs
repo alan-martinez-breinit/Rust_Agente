@@ -177,11 +177,17 @@ async fn evaluar_cliente(
     // Criterio 3: información duplicada.
     let criterio_duplicados =
         evaluar_duplicados(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
+    // Criterio 5: nulls, NA o vacíos.
+    let criterio_nulls = evaluar_nulls(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
+    // Criterio 4: información negativa o positiva.
+    let criterio_negativa =
+        evaluar_negativa_o_positiva(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de)
+            .await?;
     let cubo = salida::cubo(
         "Venta Autos",
         hoy,
         fecha_esperada,
-        vec![criterio_informacion, criterio_homologacion, criterio_duplicados],
+        vec![criterio_informacion, criterio_homologacion, criterio_duplicados, criterio_negativa, criterio_nulls],
     );
     let archivo = salida::ArchivoDelCliente {
         cliente: cliente.identificador.clone(),
@@ -193,6 +199,87 @@ async fn evaluar_cliente(
 }
 
 /// Criterio de homologación: dimensiones sin NA en el mes actual (desde el día 1 hasta hoy).
+/// Criterio de nulos, NA o vacíos: 8 dimensiones por servidor, mes actual.
+async fn evaluar_nulls(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    let mut slugs: Vec<&str> = vec![dimension_de_servidor];
+    slugs.extend(venta_autos::nulls_na_vacios::DIMENSIONES.iter().map(|(slug, _)| *slug));
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let filas = homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs, desde, hoy).await?;
+
+    let veredicto = venta_autos::nulls_na_vacios::nulls_na_vacios(&filas, dms_de);
+    println!("  Venta Autos › Nulls, NA o vacíos ({} filas, desde {}):", filas.len(), desde);
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let fallas: Vec<&str> = servidor
+                .items
+                .iter()
+                .filter(|item| !item.cumple)
+                .map(|item| item.dimension.as_str())
+                .collect();
+            let detalle = if fallas.is_empty() { "cumple".to_string() } else { format!("falla en: {}", fallas.join(", ")) };
+            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    println!("  Calificación de nulls, NA o vacíos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    Ok(salida::criterio_de_nulls(&veredicto))
+}
+
+/// Criterio de información negativa o positiva: cancelaciones ≤ 10 % por compañía, mes actual.
+async fn evaluar_negativa_o_positiva(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let filas = venta_autos::informacion_negativa_positiva::datos::filas(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        desde,
+        hoy,
+    )
+    .await?;
+
+    let veredicto = venta_autos::informacion_negativa_positiva::negativa_o_positiva(&filas, dms_de);
+    println!(
+        "  Venta Autos › Información negativa o positiva ({} filas, desde {}):",
+        filas.len(),
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let fallan: Vec<&str> = servidor
+                .companias
+                .iter()
+                .filter(|c| !c.cumple)
+                .map(|c| c.compania.as_str())
+                .collect();
+            let detalle = if fallan.is_empty() { "cumple".to_string() } else { format!("fuera de 10%: {}", fallan.join(", ")) };
+            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    Ok(salida::criterio_de_negativa_o_positiva(&veredicto))
+}
+
 /// Criterio de información duplicada: VIN + sucursal + compañía sin Intercambio, mes actual.
 async fn evaluar_duplicados(
     http: &Client,

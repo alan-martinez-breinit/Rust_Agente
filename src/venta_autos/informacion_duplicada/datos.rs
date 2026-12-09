@@ -28,7 +28,7 @@ pub fn dimensiones(dimension_de_servidor: &str) -> [String; 5] {
 }
 
 /// Filas con sus unidades vendidas netas en [`desde`, `hasta`], paginadas.
-pub async fn filas(
+async fn filas_del_periodo(
     http: &Client,
     direccion_api: &str,
     token: &str,
@@ -124,6 +124,28 @@ pub async fn filas(
         pagina += 1;
     }
 
+    Ok(resultado)
+}
+
+/// Filas del periodo, día por día. Artus corta cada consulta en 5000 filas; un día
+/// cabe completo. Las sumas por grupo se acumulan en el criterio.
+pub async fn filas(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Vec<FilaDeUnidades>, String> {
+    let mut resultado = Vec::new();
+    let mut dia = desde;
+    while dia <= hasta {
+        resultado.extend(
+            filas_del_periodo(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, dia, dia).await?,
+        );
+        dia = dia.succ_opt().ok_or("fecha fuera de rango")?;
+    }
     Ok(resultado)
 }
 

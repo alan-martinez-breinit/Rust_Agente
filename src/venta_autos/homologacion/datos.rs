@@ -21,7 +21,7 @@ pub fn primer_dia_del_mes(hoy: NaiveDate) -> NaiveDate {
 
 /// Filas de la consulta, en el mismo orden que `dimensiones`. Un valor vacío o
 /// nulo llega como `None`; cualquier otro valor llega como texto.
-pub async fn filas(
+async fn filas_del_periodo(
     http: &Client,
     direccion_api: &str,
     token: &str,
@@ -111,6 +111,28 @@ pub async fn filas(
         pagina += 1;
     }
 
+    Ok(resultado)
+}
+
+/// Filas del periodo, día por día. Artus corta cada consulta en 5000 filas, así que
+/// un mes entero puede llegar incompleto; un día cabe completo.
+pub async fn filas(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimensiones: &[&str],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Vec<Vec<Option<String>>>, String> {
+    let mut resultado = Vec::new();
+    let mut dia = desde;
+    while dia <= hasta {
+        resultado.extend(
+            filas_del_periodo(http, direccion_api, token, clave_del_cubo, dimensiones, dia, dia).await?,
+        );
+        dia = dia.succ_opt().ok_or("fecha fuera de rango")?;
+    }
     Ok(resultado)
 }
 

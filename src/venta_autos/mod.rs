@@ -3,3 +3,5 @@
 pub mod homologacion;
 pub mod informacion_actualizada;
 pub mod informacion_duplicada;
+pub mod informacion_negativa_positiva;
+pub mod nulls_na_vacios;

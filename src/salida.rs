@@ -12,6 +12,9 @@ use crate::calendario::formato_dia;
 use crate::venta_autos::homologacion::{ItemDeHomologacion, Veredicto as VeredictoHomologacion};
 use crate::venta_autos::informacion_actualizada::Veredicto as VeredictoInformacion;
 use crate::venta_autos::informacion_duplicada::{GrupoDuplicado, Veredicto as VeredictoDuplicados};
+use crate::venta_autos::informacion_negativa_positiva::{
+    CompaniaEvaluada, Veredicto as VeredictoNegativaPositiva,
+};
 
 /// Carpeta de salida, relativa al directorio de trabajo.
 const CARPETA_DE_SALIDA: [&str; 2] = ["evaluaciones", "venta autos"];
@@ -60,6 +63,24 @@ pub struct ServidorDelArchivo {
     pub grupos_evaluados: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicados: Option<Vec<GrupoDuplicado>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companias: Option<Vec<CompaniaEvaluada>>,
+}
+
+impl ServidorDelArchivo {
+    /// Servidor con solo servidor y calificación; cada criterio completa lo suyo.
+    fn basico(servidor: &str, calificacion: f64) -> Self {
+        Self {
+            servidor: servidor.to_string(),
+            calificacion,
+            ultimo_dia: None,
+            al_dia: None,
+            items: None,
+            grupos_evaluados: None,
+            duplicados: None,
+            companias: None,
+        }
+    }
 }
 
 /// Arma el bloque del cubo con sus criterios.
@@ -93,13 +114,9 @@ pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelA
                     .servidores
                     .iter()
                     .map(|servidor| ServidorDelArchivo {
-                        servidor: servidor.servidor.clone(),
-                        calificacion: servidor.calificacion,
                         ultimo_dia: servidor.ultimo_dia.map(formato_dia),
                         al_dia: Some(servidor.al_dia),
-                        items: None,
-                        grupos_evaluados: None,
-                        duplicados: None,
+                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
             })
@@ -123,13 +140,8 @@ pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDe
                     .servidores
                     .iter()
                     .map(|servidor| ServidorDelArchivo {
-                        servidor: servidor.servidor.clone(),
-                        calificacion: servidor.calificacion,
-                        ultimo_dia: None,
-                        al_dia: None,
                         items: Some(servidor.items.clone()),
-                        grupos_evaluados: None,
-                        duplicados: None,
+                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
             })
@@ -153,13 +165,59 @@ pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArc
                     .servidores
                     .iter()
                     .map(|servidor| ServidorDelArchivo {
-                        servidor: servidor.servidor.clone(),
-                        calificacion: servidor.calificacion,
-                        ultimo_dia: None,
-                        al_dia: None,
-                        items: None,
                         grupos_evaluados: Some(servidor.grupos_evaluados),
                         duplicados: Some(servidor.duplicados.clone()),
+                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Criterio «Información negativa o positiva»: cubo → criterio → DMS → servidores → compañías.
+pub fn criterio_de_negativa_o_positiva(veredicto: &VeredictoNegativaPositiva) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        criterio: "Información negativa o positiva".to_string(),
+        calificacion: veredicto.calificacion,
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.calificacion,
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        companias: Some(servidor.companias.clone()),
+                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Criterio «Nulls, NA o vacíos»: cubo → criterio → DMS → servidores → ítems.
+pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredicto) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        criterio: "Nulls, NA o vacíos".to_string(),
+        calificacion: veredicto.calificacion,
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.calificacion,
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        items: Some(servidor.items.clone()),
+                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
             })
