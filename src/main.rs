@@ -1,3 +1,189 @@
-fn main() {
-    println!("Hola, mundo!");
+mod artus;
+mod auth;
+mod backend;
+mod calendario;
+mod salida;
+mod venta_autos;
+
+use std::collections::BTreeMap;
+use std::env;
+
+use chrono::{Days, NaiveDate};
+use dotenvy::dotenv;
+use reqwest::Client;
+
+use artus::NOMBRE_DEL_CUBO;
+use auth::Credenciales;
+use backend::SesionDelBackend;
+use backend::resolucion_de_cuenta::resolver_cuenta_del_backend;
+use venta_autos::informacion_actualizada::{ServidorObservado, informacion_actualizada};
+
+/// Agente de usuario de navegador: algunos servidores rechazan peticiones sin él.
+const AGENTE_DE_USUARIO: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+/// Días hacia atrás que se consultan desde el día hábil anterior.
+const DIAS_HACIA_ATRAS: u64 = 31;
+
+#[tokio::main]
+async fn main() {
+    dotenv().ok();
+
+    let http = Client::builder()
+        .user_agent(AGENTE_DE_USUARIO)
+        .build()
+        .expect("no se pudo construir el cliente HTTP");
+
+    let clientes = seleccionar_clientes(auth::credenciales_desde_el_entorno());
+    if clientes.is_empty() {
+        eprintln!("No hay clientes CLIENTE_* completos en el .env (ni coinciden con SOLO_CLIENTES).");
+        std::process::exit(1);
+    }
+
+    let backend = match SesionDelBackend::abrir(&http).await {
+        Ok(sesion) => {
+            println!("Backend DCA: inicio de sesión correcto ({} cuentas).", sesion.cuentas.len());
+            Some(sesion)
+        }
+        Err(error) => {
+            println!("Backend DCA: {error}. Los DMS quedarán sin identificar.");
+            None
+        }
+    };
+
+    let hoy = calendario::hoy_en_mexico();
+    let fecha_esperada = calendario::dia_habil_anterior(hoy);
+    println!("Hoy: {hoy} · día hábil anterior (esperado): {fecha_esperada}\n");
+
+    for cliente in &clientes {
+        println!("== {} ==", cliente.identificador);
+        if let Err(error) = evaluar_cliente(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
+            println!("  ERROR: {error}");
+        }
+        println!();
+    }
+}
+
+/// `SOLO_CLIENTES=CONTINENTAL,ACASA` limita la corrida a esos clientes (pruebas).
+fn seleccionar_clientes(todos: Vec<Credenciales>) -> Vec<Credenciales> {
+    let Ok(lista) = env::var("SOLO_CLIENTES") else {
+        return todos;
+    };
+    let pedidos: Vec<String> = lista
+        .split(',')
+        .map(|id| id.trim().to_uppercase())
+        .filter(|id| !id.is_empty())
+        .collect();
+    todos
+        .into_iter()
+        .filter(|cliente| pedidos.contains(&cliente.identificador.to_uppercase()))
+        .collect()
+}
+
+async fn evaluar_cliente(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    let token = cliente.iniciar_sesion(http).await?;
+    println!("  Sesión iniciada.");
+
+    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
+    let cubos = artus::extraer_cubos(&catalogo);
+    println!("  Cubos ({}):", cubos.len());
+    for cubo in &cubos {
+        println!("    - {} (clave {}, slug {})", cubo.nombre, cubo.clave, cubo.slug);
+    }
+
+    if !cubos.iter().any(|cubo| cubo.nombre == NOMBRE_DEL_CUBO) {
+        println!("  No tiene el cubo «Venta Autos»; no hay nada que evaluar.");
+        return Ok(());
+    }
+
+    let Some(esquema) = artus::esquema_venta_autos(http, &cliente.direccion_api, &token).await?
+    else {
+        return Err("el catálogo trae «Venta Autos» pero el esquema no responde con el cubo".into());
+    };
+    let dimension = esquema
+        .dimension_de_servidor()
+        .ok_or("el cubo no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .to_string();
+    for requerido in [artus::DIMENSION_DEL_DIA, artus::INDICADOR_DE_UNIDADES] {
+        let existe = esquema.dimensiones.iter().any(|d| d == requerido)
+            || esquema.indicadores.iter().any(|i| i == requerido);
+        if !existe {
+            return Err(format!("al cubo le falta «{requerido}»"));
+        }
+    }
+
+    let desde = fecha_esperada - Days::new(DIAS_HACIA_ATRAS);
+    let hasta = hoy + Days::new(1);
+    let por_servidor = artus::dias_por_servidor(
+        http,
+        &cliente.direccion_api,
+        &token,
+        esquema.clave,
+        &dimension,
+        desde,
+        hasta,
+    )
+    .await?;
+
+    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+
+    let observados: Vec<ServidorObservado> = por_servidor
+        .into_iter()
+        .map(|(servidor, dias)| {
+            let dms = dms_de.get(&servidor).cloned().unwrap_or_else(|| "(sin DMS)".to_string());
+            ServidorObservado { servidor, dias, dms }
+        })
+        .collect();
+    let veredicto = informacion_actualizada(&observados, fecha_esperada);
+
+    println!("  Venta Autos › Información actualizada (dimensión «{dimension}»):");
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let ultimo = servidor
+                .ultimo_dia
+                .map(|dia| dia.format("%Y/%m/%d").to_string())
+                .unwrap_or_else(|| "sin fecha válida".to_string());
+            let estado = if servidor.al_dia { "al día" } else { "ATRASADO" };
+            println!("      - {}: último día {ultimo} · {estado} · {:.0}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    println!("  Calificación del cubo: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+
+    let resultado = salida::desde_veredicto(&cliente.identificador, hoy, fecha_esperada, &veredicto);
+    let ruta = salida::guardar(&cliente.identificador, &resultado)?;
+    println!("  JSON: {}", ruta.display());
+    Ok(())
+}
+
+/// Servidor → DMS según el backend. Si la cuenta no se resuelve o el backend no
+/// responde, el DMS queda como «(sin DMS)» en lugar de inventarlo.
+async fn dms_de_cada_servidor(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    identificador: &str,
+) -> BTreeMap<String, String> {
+    let Some(sesion) = backend else {
+        return BTreeMap::new();
+    };
+    let Some(cuenta) = resolver_cuenta_del_backend(identificador, &sesion.cuentas) else {
+        println!("  Cuenta backend: no encontrada para «{identificador}».");
+        return BTreeMap::new();
+    };
+    println!("  Cuenta backend: {cuenta}");
+
+    match sesion.dms_de_los_servidores(http, &cuenta).await {
+        Ok(mapa) => mapa,
+        Err(error) => {
+            println!("  Aviso: no se pudieron leer los DMS de los servidores: {error}");
+            BTreeMap::new()
+        }
+    }
 }

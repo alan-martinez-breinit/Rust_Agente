@@ -1,5 +1,8 @@
 target/
 
+# Salida generada por la evaluación (JSON por cliente). No versionar.
+evaluaciones/
+
 # Variables de entorno (credenciales) — NUNCA versionar
 .env
 .env.*
