@@ -1,6 +1,12 @@
 target/
 
+# Salida generada por la evaluación (JSON por cliente). No versionar.
+evaluaciones/
+
 # Variables de entorno (credenciales) — NUNCA versionar
 .env
 .env.*
 !.env.example
+
+# Caché en disco (DMS por servidor, claves de Clientes). No versionar.
+cache/

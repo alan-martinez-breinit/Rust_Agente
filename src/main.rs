@@ -1,3 +1,634 @@
-fn main() {
-    println!("Hola, mundo!");
+mod artus;
+mod auth;
+mod backend;
+mod cache;
+mod calendario;
+mod lectura;
+mod red;
+mod salida;
+mod venta_autos;
+
+use std::collections::BTreeMap;
+use std::env;
+
+use chrono::{Days, NaiveDate};
+use dotenvy::dotenv;
+use reqwest::Client;
+
+use artus::NOMBRE_DEL_CUBO;
+use auth::Credenciales;
+use backend::SesionDelBackend;
+use backend::resolucion_de_cuenta::resolver_cuenta_del_backend;
+use salida::CriterioDelArchivo;
+use venta_autos::homologacion;
+use venta_autos::informacion_actualizada::{ServidorObservado, informacion_actualizada};
+
+/// Agente de usuario de navegador: algunos servidores rechazan peticiones sin él.
+const AGENTE_DE_USUARIO: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+/// Vigencia del caché del DMS por servidor: casi no cambia.
+const VIGENCIA_DE_DMS: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+/// Vigencia del caché de claves de Clientes.
+const VIGENCIA_DE_CLAVES: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Días hacia atrás que se consultan desde el día hábil anterior.
+const DIAS_HACIA_ATRAS: u64 = 31;
+
+#[tokio::main]
+async fn main() {
+    dotenv().ok();
+
+    let http = Client::builder()
+        .user_agent(AGENTE_DE_USUARIO)
+        .build()
+        .expect("no se pudo construir el cliente HTTP");
+
+    let clientes = seleccionar_clientes(auth::credenciales_desde_el_entorno());
+    if clientes.is_empty() {
+        eprintln!("No hay clientes CLIENTE_* completos en el .env (ni coinciden con SOLO_CLIENTES).");
+        std::process::exit(1);
+    }
+
+    let backend = match SesionDelBackend::abrir(&http).await {
+        Ok(sesion) => {
+            println!("Backend DCA: inicio de sesión correcto ({} cuentas).", sesion.cuentas.len());
+            Some(sesion)
+        }
+        Err(error) => {
+            println!("Backend DCA: {error}. Los DMS quedarán sin identificar.");
+            None
+        }
+    };
+
+    let hoy = calendario::hoy_en_mexico();
+    let fecha_esperada = calendario::dia_habil_anterior(hoy);
+    println!("Hoy: {hoy} · día hábil anterior (esperado): {fecha_esperada}\n");
+
+    for cliente in &clientes {
+        println!("== {} ==", cliente.identificador);
+        if let Err(error) = evaluar_cliente(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
+            println!("  ERROR: {error}");
+        }
+        println!();
+    }
+}
+
+/// `SOLO_CLIENTES=CONTINENTAL,ACASA` limita la corrida a esos clientes (pruebas).
+fn seleccionar_clientes(todos: Vec<Credenciales>) -> Vec<Credenciales> {
+    let Ok(lista) = env::var("SOLO_CLIENTES") else {
+        return todos;
+    };
+    let pedidos: Vec<String> = lista
+        .split(',')
+        .map(|id| id.trim().to_uppercase())
+        .filter(|id| !id.is_empty())
+        .collect();
+    todos
+        .into_iter()
+        .filter(|cliente| pedidos.contains(&cliente.identificador.to_uppercase()))
+        .collect()
+}
+
+async fn evaluar_cliente(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    let peticiones_al_inicio = red::peticiones();
+    let token = cliente.iniciar_sesion(http).await?;
+    println!("  Sesión iniciada.");
+
+    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
+    let cubos = artus::extraer_cubos(&catalogo);
+    println!("  Cubos ({}):", cubos.len());
+    for cubo in &cubos {
+        println!("    - {} (clave {}, slug {})", cubo.nombre, cubo.clave, cubo.slug);
+    }
+
+    if !cubos.iter().any(|cubo| cubo.nombre == NOMBRE_DEL_CUBO) {
+        println!("  No tiene el cubo «Venta Autos»; no hay nada que evaluar.");
+        return Ok(());
+    }
+
+    let Some(esquema) = artus::esquema_venta_autos(http, &cliente.direccion_api, &token).await?
+    else {
+        return Err("el catálogo trae «Venta Autos» pero el esquema no responde con el cubo".into());
+    };
+    let dimension = esquema
+        .dimension_de_servidor()
+        .ok_or("el cubo no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .to_string();
+    for requerido in [artus::DIMENSION_DEL_DIA, artus::INDICADOR_DE_UNIDADES] {
+        let existe = esquema.dimensiones.iter().any(|d| d == requerido)
+            || esquema.indicadores.iter().any(|i| i == requerido);
+        if !existe {
+            return Err(format!("al cubo le falta «{requerido}»"));
+        }
+    }
+
+    // Criterio 1: información actualizada.
+    let desde = fecha_esperada - Days::new(DIAS_HACIA_ATRAS);
+    let hasta = hoy + Days::new(1);
+    let por_servidor = artus::dias_por_servidor(
+        http,
+        &cliente.direccion_api,
+        &token,
+        esquema.clave,
+        &dimension,
+        desde,
+        hasta,
+    )
+    .await?;
+
+    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+
+    let observados: Vec<ServidorObservado> = por_servidor
+        .into_iter()
+        .map(|(servidor, dias)| {
+            let dms = dms_de.get(&servidor).cloned().unwrap_or_else(|| "(sin DMS)".to_string());
+            ServidorObservado { servidor, dias, dms }
+        })
+        .collect();
+    let veredicto = informacion_actualizada(&observados, fecha_esperada);
+
+    println!("  Venta Autos › Información actualizada (dimensión «{dimension}»):");
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let ultimo = servidor
+                .ultimo_dia
+                .map(|dia| dia.format("%Y/%m/%d").to_string())
+                .unwrap_or_else(|| "sin fecha válida".to_string());
+            let estado = if servidor.al_dia { "al día" } else { "ATRASADO" };
+            println!("      - {}: último día {ultimo} · {estado} · {:.0}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    println!("  Calificación del criterio: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    let criterio_informacion = salida::criterio_de_informacion(&veredicto);
+
+    // Un solo archivo: cliente → cubo → criterios.
+    // Criterio 3: información duplicada.
+    let criterio_duplicados =
+        evaluar_duplicados(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
+    // Criterio 5: nulls, NA o vacíos.
+    // Criterios 2 y 5: homologación y nulos salen de una sola lectura.
+    let (criterio_homologacion, criterio_nulls) =
+        evaluar_homologacion_y_nulls(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
+    // Criterio 7: prefijos en las claves de Clientes (catálogo del cubo).
+    let criterio_prefijos = evaluar_prefijos(http, &token, &cliente.direccion_api, &cliente.identificador).await?;
+    // Criterio 6: formato de datos.
+    let criterio_formato = evaluar_formato(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &dms_de,
+        &esquema.nombres_de_dimensiones,
+    )
+    .await?;
+    // Criterio 4: información negativa o positiva.
+    let criterio_negativa =
+        evaluar_negativa_o_positiva(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de)
+            .await?;
+    let mut criterios = vec![
+        criterio_informacion,
+        criterio_homologacion,
+        criterio_duplicados,
+        criterio_negativa,
+        criterio_nulls,
+        criterio_formato,
+        criterio_prefijos,
+    ];
+    // Los servidores del DMS que el agente conoce y que un criterio no trajo (sin registros en el mes) cuentan como 0.
+    let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (servidor, dms) in &dms_de {
+        universo.entry(dms.clone()).or_default().push(servidor.clone());
+    }
+    let sin_registros = salida::completar_servidores_sin_registros(&mut criterios, &universo);
+    if sin_registros > 0 {
+        println!("  Sin registros en el mes: {sin_registros} servidor(es) cuentan como 0 en sus criterios.");
+    }
+    let cubo = salida::cubo("Venta Autos", hoy, fecha_esperada, criterios);
+    let archivo = salida::ArchivoDelCliente {
+        cliente: cliente.identificador.clone(),
+        cubo,
+    };
+    println!(
+        "  Peticiones de lectura en este cliente: {}",
+        red::peticiones() - peticiones_al_inicio
+    );
+    let ruta = salida::guardar(&cliente.identificador, &archivo)?;
+    println!("  JSON: {}", ruta.display());
+
+    // El JSON ya quedó guardado: un fallo del backend no pierde la evaluación.
+    enviar_al_backend(http, backend, &archivo).await;
+    Ok(())
+}
+
+/// Manda el cubo evaluado al backend DCA (`POST /api/load-evaluations/agent`). El backend no
+/// duplica: si ya hay una evaluación de ese día, cliente y cubo, la actualiza.
+/// `ENVIAR_EVALUACIONES=no` lo apaga (el JSON se guarda igual).
+async fn enviar_al_backend(http: &Client, backend: Option<&SesionDelBackend>, archivo: &salida::ArchivoDelCliente) {
+    if !backend::envio_de_evaluaciones::envio_activado() {
+        println!("  Backend: envío apagado (ENVIAR_EVALUACIONES).");
+        return;
+    }
+    let Some(sesion) = backend else {
+        println!("  Backend: sin sesión; la evaluación quedó solo en el JSON.");
+        return;
+    };
+    let cuenta = resolver_cuenta_del_backend(&archivo.cliente, &sesion.cuentas);
+    match sesion
+        .enviar_evaluacion(http, &archivo.cliente, cuenta.as_deref(), &archivo.cubo)
+        .await
+    {
+        Ok(guardada) => {
+            println!(
+                "  Backend: {} evaluaciones guardadas (una por DMS) del cliente «{}», {} criterios con nota:",
+                guardada.evaluaciones.len(),
+                guardada.cliente,
+                guardada.criterios_guardados.len()
+            );
+            for evaluacion in &guardada.evaluaciones {
+                let accion = if evaluacion.creada { "creada" } else { "actualizada" };
+                let general = evaluacion
+                    .scores
+                    .overall
+                    .map(|nota| format!("{nota:.2}"))
+                    .unwrap_or_else(|| "—".to_string());
+                println!(
+                    "    - DMS {} · {accion} (id {}) · general {general} / 10",
+                    evaluacion.dms.as_deref().unwrap_or("(sin DMS)"),
+                    evaluacion.identificador
+                );
+            }
+            // Lo que no coincidió letra por letra con un DMS del cliente: así se audita a qué DMS lo mandó el backend.
+            for ubicacion in guardada
+                .ubicacion_de_dms
+                .iter()
+                .filter(|u| u.dms.is_some() && u.method.as_deref() != Some("exact"))
+            {
+                println!(
+                    "  DMS «{}» ubicado en «{}» (por {}).",
+                    ubicacion.nombre_del_agente,
+                    ubicacion.dms.as_deref().unwrap_or("?"),
+                    backend::envio_de_evaluaciones::descripcion_del_metodo(ubicacion.method.as_deref())
+                );
+            }
+            if !guardada.dms_sin_ubicar.is_empty() {
+                println!(
+                    "  Aviso: no se pudo ubicar en ningún DMS del cliente (quedó sin DMS): {}.",
+                    guardada.dms_sin_ubicar.join(", ")
+                );
+            }
+            if !guardada.criterios_sin_columna.is_empty() {
+                println!(
+                    "  Aviso: sin columna de nota en el backend (solo se guardó su detalle): {}.",
+                    guardada.criterios_sin_columna.join(", ")
+                );
+            }
+            if !guardada.detalle_guardado {
+                println!("  Aviso: el backend aún no tiene la tabla del detalle por criterio; solo guardó las notas.");
+            }
+        }
+        Err(error) => println!("  Backend: no se pudo enviar la evaluación: {error}"),
+    }
+}
+
+/// Criterio de homologación: dimensiones sin NA en el mes actual (desde el día 1 hasta hoy).
+/// Criterio de prefijos (regla provisional): claves de Clientes con `S` opcional, números y guion.
+async fn evaluar_prefijos(
+    http: &Client,
+    token: &str,
+    direccion_api: &str,
+    identificador: &str,
+) -> Result<CriterioDelArchivo, String> {
+    // Las claves de Clientes cambian poco en un día: se reutilizan 24 horas (unas 10 peticiones por cliente).
+    let nombre_de_cache = format!("claves_{identificador}");
+    let guardadas: Option<Vec<String>> =
+        cache::leer(&nombre_de_cache, VIGENCIA_DE_CLAVES).and_then(|texto| serde_json::from_str(&texto).ok());
+    let claves = match guardadas {
+        Some(claves) => {
+            println!("  Claves de Clientes: tomadas del caché (vigencia de 24 horas).");
+            claves
+        }
+        None => {
+            let nuevas =
+                venta_autos::prefijos_claves::datos::claves_de_clientes(http, direccion_api, token, "venta-autos").await?;
+            if !nuevas.is_empty() {
+                if let Ok(texto) = serde_json::to_string(&nuevas) {
+                    cache::guardar(&nombre_de_cache, &texto);
+                }
+            }
+            nuevas
+        }
+    };
+    let formato = venta_autos::prefijos_claves::formato_de_cliente(identificador);
+    let veredicto = venta_autos::prefijos_claves::prefijos(&claves, formato);
+    println!("  Clientes › Prefijos de clave ({} claves en el catálogo):", veredicto.total);
+    println!("    válidas: {} · no válidas: {}", veredicto.validas, veredicto.invalidas);
+    println!("  Calificación de prefijos: {:.2} / 10 (proporcional por clave)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    Ok(salida::criterio_de_prefijos(&veredicto))
+}
+
+/// Criterio de formato de datos: campos FECHA válidos o 1900-01-01; el resto sin nulos, vacíos ni *NA.
+#[allow(clippy::too_many_arguments)]
+async fn evaluar_formato(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+    nombres: &[(String, String)],
+) -> Result<CriterioDelArchivo, String> {
+    use venta_autos::formato_datos::{Campo, datos};
+
+    let campos: Vec<Campo> = nombres
+        .iter()
+        .filter(|(slug, _)| slug != dimension_de_servidor)
+        .map(|(slug, nombre)| Campo {
+            slug: slug.clone(),
+            nombre: nombre.clone(),
+        })
+        .collect();
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (observaciones, incompletos, peticiones) = datos::observaciones(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        &campos,
+        desde,
+        hoy,
+    )
+    .await?;
+
+    let veredicto = venta_autos::formato_datos::formato_de_datos(&observaciones, dms_de);
+    println!(
+        "  Venta Autos › Formato de datos ({} campos, {} observaciones, {} peticiones, desde {}):",
+        campos.len(),
+        observaciones.len(),
+        peticiones,
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let fallan: Vec<&str> = servidor
+                .campos
+                .iter()
+                .filter(|c| !c.cumple)
+                .map(|c| c.nombre.as_str())
+                .collect();
+            let detalle = if fallan.is_empty() {
+                "cumple".to_string()
+            } else {
+                format!("{} campos con formato incumplido (ej.: {})", fallan.len(), fallan.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+            };
+            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    if !incompletos.is_empty() {
+        println!("  Campos incompletos (tope de 5000 filas): {}", incompletos.join(", "));
+    }
+    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    Ok(salida::criterio_de_formato(&veredicto))
+}
+
+/// Homologación y nulos. Cada uno lee lo suyo: la lectura de nulos (9 dimensiones) es
+/// la que más se corta en Artus, y compartirla hacía que homologación perdiera filas.
+/// Si una lectura queda incompleta, se avisa.
+async fn evaluar_homologacion_y_nulls(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+) -> Result<(CriterioDelArchivo, CriterioDelArchivo), String> {
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+
+    let mut slugs_de_homologacion: Vec<&str> = vec![dimension_de_servidor];
+    slugs_de_homologacion.extend(homologacion::DIMENSIONES.iter().map(|(slug, _)| *slug));
+    let (filas_de_homologacion, homologacion_completa) =
+        homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_homologacion, desde, hoy).await?;
+    avisar_si_incompleta("homologación", homologacion_completa);
+    let criterio_homologacion = imprimir_homologacion(&filas_de_homologacion, desde, dms_de);
+
+    let mut slugs_de_nulls: Vec<&str> = vec![dimension_de_servidor];
+    slugs_de_nulls.extend(venta_autos::nulls_na_vacios::DIMENSIONES.iter().map(|(slug, _)| *slug));
+    let (filas_de_nulls, nulls_completa) =
+        homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_nulls, desde, hoy).await?;
+    avisar_si_incompleta("nulos", nulls_completa);
+    let criterio_nulls = imprimir_nulls(&filas_de_nulls, desde, dms_de);
+
+    Ok((criterio_homologacion, criterio_nulls))
+}
+
+/// Avisa cuando Artus cortó una lectura y no se pudo completar: el resultado de ese
+/// criterio puede no incluir todas las fallas.
+fn avisar_si_incompleta(criterio: &str, completa: bool) {
+    if !completa {
+        println!("  Aviso: la lectura de {criterio} quedó incompleta (Artus corta en 5000 filas); pueden faltar datos.");
+    }
+}
+
+/// Imprime y arma el criterio de nulos, NA o vacíos a partir de filas ya leídas.
+fn imprimir_nulls(
+    filas: &[Vec<Option<String>>],
+    desde: NaiveDate,
+    dms_de: &BTreeMap<String, String>,
+) -> CriterioDelArchivo {
+    let veredicto = venta_autos::nulls_na_vacios::nulls_na_vacios(filas, dms_de);
+    println!("  Venta Autos › Nulls, NA o vacíos ({} filas, desde {}):", filas.len(), desde);
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let fallas: Vec<&str> = servidor
+                .items
+                .iter()
+                .filter(|item| !item.cumple)
+                .map(|item| item.dimension.as_str())
+                .collect();
+            let detalle = if fallas.is_empty() { "cumple".to_string() } else { format!("falla en: {}", fallas.join(", ")) };
+            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    println!("  Calificación de nulls, NA o vacíos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    salida::criterio_de_nulls(&veredicto)
+}
+
+/// Criterio de información negativa o positiva: cancelaciones ≤ 10 % por compañía, mes actual.
+async fn evaluar_negativa_o_positiva(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (filas, completa) = venta_autos::informacion_negativa_positiva::datos::filas(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        desde,
+        hoy,
+    )
+    .await?;
+    avisar_si_incompleta("negativa o positiva", completa);
+
+    let veredicto = venta_autos::informacion_negativa_positiva::negativa_o_positiva(&filas, dms_de);
+    println!(
+        "  Venta Autos › Información negativa o positiva ({} filas, desde {}):",
+        filas.len(),
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let fallan: Vec<&str> = servidor
+                .companias
+                .iter()
+                .filter(|c| !c.cumple)
+                .map(|c| c.compania.as_str())
+                .collect();
+            let detalle = if fallan.is_empty() { "cumple".to_string() } else { format!("fuera de 10%: {}", fallan.join(", ")) };
+            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    Ok(salida::criterio_de_negativa_o_positiva(&veredicto))
+}
+
+/// Criterio de información duplicada: VIN + sucursal + compañía sin Intercambio, mes actual.
+async fn evaluar_duplicados(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (filas, completa) = venta_autos::informacion_duplicada::datos::filas(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        desde,
+        hoy,
+    )
+    .await?;
+    avisar_si_incompleta("duplicados", completa);
+
+    let veredicto = venta_autos::informacion_duplicada::duplicados(&filas, dms_de);
+    println!(
+        "  Venta Autos › Información duplicada ({} filas, desde {}):",
+        filas.len(),
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!(
+                "      - {}: {:.2} · {} de {} grupos duplicados",
+                servidor.servidor,
+                servidor.calificacion,
+                servidor.duplicados.len(),
+                servidor.grupos_evaluados
+            );
+        }
+    }
+    println!("  Calificación de duplicados: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    Ok(salida::criterio_de_duplicados(&veredicto))
+}
+
+/// Imprime y arma el criterio de homologación a partir de filas ya leídas.
+fn imprimir_homologacion(
+    filas: &[Vec<Option<String>>],
+    desde: NaiveDate,
+    dms_de: &BTreeMap<String, String>,
+) -> CriterioDelArchivo {
+    let veredicto = homologacion::homologacion(filas, dms_de);
+    println!("  Venta Autos › Homologación ({} filas, desde {}):", veredicto.filas_evaluadas, desde);
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let fallas: Vec<&str> = servidor
+                .items
+                .iter()
+                .filter(|item| !item.cumple)
+                .map(|item| item.dimension.as_str())
+                .collect();
+            let detalle = if fallas.is_empty() { "cumple".to_string() } else { format!("NA en: {}", fallas.join(", ")) };
+            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    salida::criterio_de_homologacion(&veredicto)
+}
+
+/// Servidor → DMS según el backend. Si la cuenta no se resuelve o el backend no
+/// responde, el mapa queda vacío y el DMS se muestra como «(sin DMS)».
+async fn dms_de_cada_servidor(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    identificador: &str,
+) -> BTreeMap<String, String> {
+    let Some(sesion) = backend else {
+        return BTreeMap::new();
+    };
+    let Some(cuenta) = resolver_cuenta_del_backend(identificador, &sesion.cuentas) else {
+        println!("  Cuenta backend: no encontrada para «{identificador}».");
+        return BTreeMap::new();
+    };
+    println!("  Cuenta backend: {cuenta}");
+
+    // El DMS de cada servidor casi no cambia: se reutiliza hasta 7 días y se evita
+    // leer el monitor y el detalle de cada ejecución (unas 26 peticiones por cliente).
+    let nombre_de_cache = format!("dms_{cuenta}");
+    if let Some(guardado) = cache::leer(&nombre_de_cache, VIGENCIA_DE_DMS) {
+        if let Ok(mapa) = serde_json::from_str::<BTreeMap<String, String>>(&guardado) {
+            println!("  DMS: tomados del caché (vigencia de 7 días).");
+            return mapa;
+        }
+    }
+
+    match sesion.dms_de_los_servidores(http, &cuenta).await {
+        Ok(mapa) => {
+            // Un mapa vacío no se guarda: puede ser un fallo pasajero.
+            if !mapa.is_empty() {
+                if let Ok(texto) = serde_json::to_string(&mapa) {
+                    cache::guardar(&nombre_de_cache, &texto);
+                }
+            }
+            mapa
+        }
+        Err(error) => {
+            println!("  Aviso: no se pudieron leer los DMS de los servidores: {error}");
+            BTreeMap::new()
+        }
+    }
 }
