@@ -16,6 +16,8 @@ use artus::NOMBRE_DEL_CUBO;
 use auth::Credenciales;
 use backend::SesionDelBackend;
 use backend::resolucion_de_cuenta::resolver_cuenta_del_backend;
+use salida::CriterioDelArchivo;
+use venta_autos::homologacion;
 use venta_autos::informacion_actualizada::{ServidorObservado, informacion_actualizada};
 
 /// Agente de usuario de navegador: algunos servidores rechazan peticiones sin él.
@@ -118,6 +120,7 @@ async fn evaluar_cliente(
         }
     }
 
+    // Criterio 1: información actualizada.
     let desde = fecha_esperada - Days::new(DIAS_HACIA_ATRAS);
     let hasta = hoy + Days::new(1);
     let por_servidor = artus::dias_por_servidor(
@@ -154,17 +157,76 @@ async fn evaluar_cliente(
             println!("      - {}: último día {ultimo} · {estado} · {:.0}", servidor.servidor, servidor.calificacion);
         }
     }
-    println!("  Calificación del cubo: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación del criterio: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
     println!("  {}", veredicto.motivo);
+    let criterio_informacion = salida::criterio_de_informacion(&veredicto);
 
-    let resultado = salida::desde_veredicto(&cliente.identificador, hoy, fecha_esperada, &veredicto);
-    let ruta = salida::guardar(&cliente.identificador, &resultado)?;
+    // Criterio 2: homologación.
+    let criterio_homologacion = evaluar_homologacion(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &dms_de,
+    )
+    .await?;
+
+    // Un solo archivo: cliente → cubo → criterios.
+    let cubo = salida::cubo(
+        "Venta Autos",
+        hoy,
+        fecha_esperada,
+        vec![criterio_informacion, criterio_homologacion],
+    );
+    let archivo = salida::ArchivoDelCliente {
+        cliente: cliente.identificador.clone(),
+        cubo,
+    };
+    let ruta = salida::guardar(&cliente.identificador, &archivo)?;
     println!("  JSON: {}", ruta.display());
     Ok(())
 }
 
+/// Criterio de homologación: dimensiones sin NA en el mes actual (desde el día 1 hasta hoy).
+async fn evaluar_homologacion(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    // Primero el servidor, luego las dimensiones de homologación.
+    let mut slugs: Vec<&str> = vec![dimension_de_servidor];
+    slugs.extend(homologacion::DIMENSIONES.iter().map(|(slug, _)| *slug));
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let filas = homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs, desde, hoy).await?;
+
+    let veredicto = homologacion::homologacion(&filas, dms_de);
+    println!("  Venta Autos › Homologación ({} filas, desde {}):", veredicto.filas_evaluadas, desde);
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            let fallas: Vec<&str> = servidor
+                .items
+                .iter()
+                .filter(|item| !item.cumple)
+                .map(|item| item.dimension.as_str())
+                .collect();
+            let detalle = if fallas.is_empty() { "cumple".to_string() } else { format!("NA en: {}", fallas.join(", ")) };
+            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+        }
+    }
+    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    Ok(salida::criterio_de_homologacion(&veredicto))
+}
+
 /// Servidor → DMS según el backend. Si la cuenta no se resuelve o el backend no
-/// responde, el DMS queda como «(sin DMS)» en lugar de inventarlo.
+/// responde, el mapa queda vacío y el DMS se muestra como «(sin DMS)».
 async fn dms_de_cada_servidor(
     http: &Client,
     backend: Option<&SesionDelBackend>,
