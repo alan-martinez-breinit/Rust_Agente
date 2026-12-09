@@ -233,18 +233,44 @@ async fn enviar_al_backend(http: &Client, backend: Option<&SesionDelBackend>, ar
         .await
     {
         Ok(guardada) => {
-            let accion = if guardada.creada { "creada" } else { "actualizada" };
-            let general = guardada
-                .scores
-                .overall
-                .map(|nota| format!("{nota:.2}"))
-                .unwrap_or_else(|| "—".to_string());
             println!(
-                "  Backend: evaluación {accion} (id {}, cliente «{}», {} criterios con nota, general {general} / 10).",
-                guardada.identificador,
+                "  Backend: {} evaluaciones guardadas (una por DMS) del cliente «{}», {} criterios con nota:",
+                guardada.evaluaciones.len(),
                 guardada.cliente,
                 guardada.criterios_guardados.len()
             );
+            for evaluacion in &guardada.evaluaciones {
+                let accion = if evaluacion.creada { "creada" } else { "actualizada" };
+                let general = evaluacion
+                    .scores
+                    .overall
+                    .map(|nota| format!("{nota:.2}"))
+                    .unwrap_or_else(|| "—".to_string());
+                println!(
+                    "    - DMS {} · {accion} (id {}) · general {general} / 10",
+                    evaluacion.dms.as_deref().unwrap_or("(sin DMS)"),
+                    evaluacion.identificador
+                );
+            }
+            // Lo que no coincidió letra por letra con un DMS del cliente: así se audita a qué DMS lo mandó el backend.
+            for ubicacion in guardada
+                .ubicacion_de_dms
+                .iter()
+                .filter(|u| u.dms.is_some() && u.method.as_deref() != Some("exact"))
+            {
+                println!(
+                    "  DMS «{}» ubicado en «{}» (por {}).",
+                    ubicacion.nombre_del_agente,
+                    ubicacion.dms.as_deref().unwrap_or("?"),
+                    backend::envio_de_evaluaciones::descripcion_del_metodo(ubicacion.method.as_deref())
+                );
+            }
+            if !guardada.dms_sin_ubicar.is_empty() {
+                println!(
+                    "  Aviso: no se pudo ubicar en ningún DMS del cliente (quedó sin DMS): {}.",
+                    guardada.dms_sin_ubicar.join(", ")
+                );
+            }
             if !guardada.criterios_sin_columna.is_empty() {
                 println!(
                     "  Aviso: sin columna de nota en el backend (solo se guardó su detalle): {}.",

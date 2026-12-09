@@ -33,16 +33,20 @@ struct Solicitud<'a> {
     cubo: &'a CuboDelArchivo,
 }
 
-/// Lo que responde el backend (`201` si creó la evaluación, `200` si actualizó una existente).
+/// Lo que responde el backend (`201` si creó alguna evaluación, `200` si todas ya existían y las actualizó).
+/// El backend guarda **una evaluación por DMS** del cubo (las columnas de Evaluación de Carga son cubo + DMS).
 #[derive(Debug, Deserialize)]
 pub struct EvaluacionGuardada {
-    #[serde(rename = "identifier")]
-    pub identificador: u64,
-    #[serde(rename = "created")]
-    pub creada: bool,
     #[serde(rename = "client_name")]
     pub cliente: String,
-    pub scores: Calificaciones,
+    #[serde(rename = "evaluations", default)]
+    pub evaluaciones: Vec<EvaluacionDeDms>,
+    /// Cómo ubicó el backend cada nombre de DMS del agente entre los DMS del cliente («Cuenta de clientes»).
+    #[serde(rename = "dms_resolution", default)]
+    pub ubicacion_de_dms: Vec<UbicacionDeDms>,
+    /// DMS que el backend no pudo ubicar en ninguno: sus servidores quedaron juntos en la evaluación sin DMS.
+    #[serde(rename = "dms_unresolved", default)]
+    pub dms_sin_ubicar: Vec<String>,
     /// Criterios que el backend guardó como nota en su columna.
     #[serde(rename = "criteria_saved", default)]
     pub criterios_guardados: Vec<String>,
@@ -54,10 +58,46 @@ pub struct EvaluacionGuardada {
     pub detalle_guardado: bool,
 }
 
+/// A qué DMS del cliente ubicó el backend un nombre de DMS del agente y por qué camino: `exact` (igual a un DMS del cliente o del catálogo), `erp` (era el
+/// nombre de un ERP del cliente), `client` o `similar` (parecido a un DMS del cliente o del catálogo) y `servers` (servidor por servidor con el catálogo de
+/// tareas del cliente).
+#[derive(Debug, Deserialize)]
+pub struct UbicacionDeDms {
+    #[serde(rename = "agent_name")]
+    pub nombre_del_agente: String,
+    pub dms: Option<String>,
+    pub method: Option<String>,
+}
+
+/// La evaluación guardada de un DMS del cubo.
+#[derive(Debug, Deserialize)]
+pub struct EvaluacionDeDms {
+    #[serde(rename = "identifier")]
+    pub identificador: u64,
+    /// `true` si se creó; `false` si ya existía (mismo día, cliente, cubo y DMS) y se actualizó.
+    #[serde(rename = "created")]
+    pub creada: bool,
+    /// El DMS tal como lo mandó el agente; `None` en la evaluación sin DMS.
+    #[serde(rename = "dms")]
+    pub dms: Option<String>,
+    pub scores: Calificaciones,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Calificaciones {
     /// Evaluación general que calculó el backend (promedio de las notas guardadas).
     pub overall: Option<f64>,
+}
+
+/// Cómo se dice en consola el camino por el que el backend ubicó un DMS.
+pub fn descripcion_del_metodo(metodo: Option<&str>) -> &'static str {
+    match metodo {
+        Some("erp") => "el nombre de un ERP del cliente",
+        Some("client") => "parecido a un DMS del cliente",
+        Some("similar") => "parecido a un DMS del catálogo",
+        Some("servers") => "sus servidores, según el catálogo de tareas del cliente",
+        _ => "coincidencia exacta",
+    }
 }
 
 /// ¿Está activo el envío? Sí, salvo que `ENVIAR_EVALUACIONES` diga que no.
@@ -228,10 +268,19 @@ mod pruebas {
     #[tokio::test]
     async fn envia_al_backend_con_la_cookie_y_lee_lo_que_guardo() {
         let respuesta = json!({
-            "identifier": 7, "created": true, "client_identifier": 1, "client_name": "Continental",
+            "client_identifier": 1, "client_name": "Continental",
             "cube": "Venta Autos", "evaluation_date": "2026-12-09",
-            "scores": {"overall": 8.0, "homologation": 8.0},
-            "criteria_saved": ["Homologación"], "criteria_without_column": [], "detail_stored": true
+            "evaluations": [
+                {"identifier": 7, "created": true, "dms": "BPRO", "dms_identifier": 1, "scores": {"overall": 8.0, "homologation": 8.0}},
+                {"identifier": 8, "created": false, "dms": "INCADEA", "dms_identifier": 2, "scores": {"overall": 6.0, "homologation": 6.0}}
+            ],
+            "criteria_saved": ["Homologación"], "criteria_without_column": [],
+            "dms_resolution": [
+                {"agent_name": "BPRO", "dms": "BPRO", "method": "exact"},
+                {"agent_name": "DCA TXT", "dms": "TXT", "method": "erp"},
+                {"agent_name": "(sin DMS)", "dms": null, "method": null}
+            ],
+            "dms_unresolved": ["(sin DMS)"], "detail_stored": true
         });
         let (direccion, recibido) = servidor_de_un_solo_uso("201 Created", respuesta);
 
@@ -247,9 +296,17 @@ mod pruebas {
         assert_eq!(cuerpo["cuenta"], "Continental");
         assert_eq!(cuerpo["cubo"]["criterios"][0]["calificacion"], 8.0);
 
-        assert!(guardada.creada);
-        assert_eq!((guardada.identificador, guardada.cliente.as_str()), (7, "Continental"));
-        assert_eq!(guardada.scores.overall, Some(8.0));
+        assert_eq!(guardada.cliente, "Continental");
+        assert_eq!(guardada.evaluaciones.len(), 2);
+        let bpro = &guardada.evaluaciones[0];
+        assert_eq!((bpro.identificador, bpro.creada, bpro.dms.as_deref()), (7, true, Some("BPRO")));
+        assert_eq!(bpro.scores.overall, Some(8.0));
+        let incadea = &guardada.evaluaciones[1];
+        assert_eq!((incadea.identificador, incadea.creada, incadea.dms.as_deref()), (8, false, Some("INCADEA")));
+        assert_eq!(guardada.dms_sin_ubicar, vec!["(sin DMS)".to_string()]);
+        assert_eq!(guardada.ubicacion_de_dms.len(), 3);
+        let por_erp = &guardada.ubicacion_de_dms[1];
+        assert_eq!((por_erp.nombre_del_agente.as_str(), por_erp.dms.as_deref(), por_erp.method.as_deref()), ("DCA TXT", Some("TXT"), Some("erp")));
         assert_eq!(guardada.criterios_guardados, vec!["Homologación".to_string()]);
         assert!(guardada.detalle_guardado);
     }
