@@ -1,5 +1,5 @@
 //! Salida de la evaluación: un solo JSON por cliente con la forma
-//! cliente → cubo → criterios → DMS → servidores → (ítems, en homologación).
+//! cliente → cubo → criterios → DMS → servidores → (detalle del criterio).
 //! No envía nada a ningún backend.
 
 use std::fs;
@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::calendario::formato_dia;
 use crate::venta_autos::homologacion::{ItemDeHomologacion, Veredicto as VeredictoHomologacion};
 use crate::venta_autos::informacion_actualizada::Veredicto as VeredictoInformacion;
+use crate::venta_autos::informacion_duplicada::{GrupoDuplicado, Veredicto as VeredictoDuplicados};
 
 /// Carpeta de salida, relativa al directorio de trabajo.
 const CARPETA_DE_SALIDA: [&str; 2] = ["evaluaciones", "venta autos"];
@@ -44,7 +45,7 @@ pub struct DmsDelArchivo {
     pub servidores: Vec<ServidorDelArchivo>,
 }
 
-/// Un servidor. Información actualizada trae `ultimo_dia` y `al_dia`; homologación trae `items`.
+/// Un servidor. Cada criterio llena solo los campos que le corresponden.
 #[derive(Serialize)]
 pub struct ServidorDelArchivo {
     pub servidor: String,
@@ -55,6 +56,10 @@ pub struct ServidorDelArchivo {
     pub al_dia: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub items: Option<Vec<ItemDeHomologacion>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grupos_evaluados: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicados: Option<Vec<GrupoDuplicado>>,
 }
 
 /// Arma el bloque del cubo con sus criterios.
@@ -93,6 +98,8 @@ pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelA
                         ultimo_dia: servidor.ultimo_dia.map(formato_dia),
                         al_dia: Some(servidor.al_dia),
                         items: None,
+                        grupos_evaluados: None,
+                        duplicados: None,
                     })
                     .collect(),
             })
@@ -121,6 +128,38 @@ pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDe
                         ultimo_dia: None,
                         al_dia: None,
                         items: Some(servidor.items.clone()),
+                        grupos_evaluados: None,
+                        duplicados: None,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Criterio «Información duplicada»: cubo → criterio → DMS → servidores → grupos duplicados.
+pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        criterio: "Información duplicada".to_string(),
+        calificacion: veredicto.calificacion,
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.calificacion,
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        servidor: servidor.servidor.clone(),
+                        calificacion: servidor.calificacion,
+                        ultimo_dia: None,
+                        al_dia: None,
+                        items: None,
+                        grupos_evaluados: Some(servidor.grupos_evaluados),
+                        duplicados: Some(servidor.duplicados.clone()),
                     })
                     .collect(),
             })
