@@ -175,7 +175,7 @@ mod pruebas {
             fecha_esperada: "2026/12/08".into(),
             criterios: vec![CriterioDelArchivo {
                 criterio: "Homologación".into(),
-                calificacion: 8.0,
+                calificacion: Some(8.0),
                 motivo: "NA en 2 dimensiones.".into(),
                 dms: vec![DmsDelArchivo { dms: "BPRO".into(), calificacion: Some(8.0), servidores: vec![] }],
             }],

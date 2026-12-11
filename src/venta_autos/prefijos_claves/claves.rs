@@ -15,12 +15,11 @@ use crate::venta_autos::prefijos_claves::{FilaDeCliente, Formato, clave_valida};
 pub const CLAVE_SIN_CLIENTE: &str = "*NA";
 
 
-/// Un cliente de un servidor con las unidades del mes, tal como lo devuelve `query.php`: con su nombre.
+/// Un cliente del mes de un servidor, tal como lo devuelve `query.php`: con su nombre.
 #[derive(Debug, Clone)]
 pub struct ClienteDelMes {
     pub servidor: String,
     pub descripcion: String,
-    pub unidades: f64,
 }
 
 /// Mayúsculas, sin comillas de alrededor y con los espacios colapsados: para comparar el nombre de una consulta
@@ -30,23 +29,27 @@ pub fn normalizar(descripcion: &str) -> String {
     sin_comillas.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase()
 }
 
-/// Los clientes con unidades distintas de cero en el mes, uno por servidor y nombre (sumando sus filas).
+/// Los clientes del mes: uno por servidor y nombre, los que tienen **al menos un registro con unidades distintas de
+/// cero**. No se suma ni se resta: un cliente con +1 y −1 en el mes tiene dos registros distintos de cero y cuenta.
 pub fn clientes_del_mes(filas: &[(Option<String>, Option<String>, f64)]) -> Vec<ClienteDelMes> {
-    let mut sumas: BTreeMap<(String, String), f64> = BTreeMap::new();
+    let mut vistos: BTreeSet<(String, String)> = BTreeSet::new();
     for (servidor, descripcion, unidades) in filas {
+        if !unidades_distintas_de_cero(*unidades) {
+            continue;
+        }
         let servidor = servidor.clone().unwrap_or_else(|| "(sin servidor)".to_string());
         let descripcion = descripcion.clone().unwrap_or_else(|| "(sin nombre)".to_string());
-        *sumas.entry((servidor, descripcion)).or_insert(0.0) += unidades;
+        vistos.insert((servidor, descripcion));
     }
-    sumas
+    vistos
         .into_iter()
-        .filter(|(_, unidades)| unidades.abs() > 1e-9)
-        .map(|((servidor, descripcion), unidades)| ClienteDelMes {
-            servidor,
-            descripcion,
-            unidades,
-        })
+        .map(|(servidor, descripcion)| ClienteDelMes { servidor, descripcion })
         .collect()
+}
+
+/// Un registro cuenta cuando sus unidades son distintas de cero (positivas o negativas).
+pub fn unidades_distintas_de_cero(unidades: f64) -> bool {
+    unidades.abs() > 1e-9
 }
 
 /// Las claves del catálogo cuyo nombre es exactamente `descripcion` (sin repetir).
@@ -142,7 +145,6 @@ pub fn asignar_claves(
                 asignadas.filas.push(FilaDeCliente {
                     servidor: Some(cliente.servidor.clone()),
                     clave: Some(clave.clone()),
-                    unidades: cliente.unidades,
                     advertencia: true,
                 });
                 continue;
@@ -152,7 +154,6 @@ pub fn asignar_claves(
             asignadas.filas.push(FilaDeCliente {
                 servidor: Some(cliente.servidor.clone()),
                 clave: Some(clave),
-                unidades: cliente.unidades,
                 advertencia: false,
             });
         }
@@ -164,11 +165,10 @@ pub fn asignar_claves(
 mod pruebas {
     use super::*;
 
-    fn cliente(servidor: &str, descripcion: &str, unidades: f64) -> ClienteDelMes {
+    fn cliente(servidor: &str, descripcion: &str) -> ClienteDelMes {
         ClienteDelMes {
             servidor: servidor.to_string(),
             descripcion: descripcion.to_string(),
-            unidades,
         }
     }
 
@@ -200,16 +200,37 @@ mod pruebas {
             (Some("A".to_string()), Some("UNO".to_string()), 1.0),
             (Some("A".to_string()), Some("UNO".to_string()), 2.0),
             (Some("A".to_string()), Some("DOS".to_string()), 0.0),
-            (Some("A".to_string()), Some("TRES".to_string()), 1.0),
-            (Some("A".to_string()), Some("TRES".to_string()), -1.0),
             (Some("B".to_string()), Some("UNO".to_string()), -1.0),
         ];
 
         let clientes = clientes_del_mes(&filas);
 
-        let nombres: Vec<(&str, &str, f64)> =
-            clientes.iter().map(|c| (c.servidor.as_str(), c.descripcion.as_str(), c.unidades)).collect();
-        assert_eq!(nombres, vec![("A", "UNO", 3.0), ("B", "UNO", -1.0)]);
+        let nombres: Vec<(&str, &str)> = clientes.iter().map(|c| (c.servidor.as_str(), c.descripcion.as_str())).collect();
+        // DOS tiene unidades 0: no es cliente del mes. UNO aparece una sola vez por servidor.
+        assert_eq!(nombres, vec![("A", "UNO"), ("B", "UNO")]);
+    }
+
+    #[test]
+    fn no_se_suma_ni_se_resta_un_registro_distinto_de_cero_basta() {
+        // +1 y −1 son dos registros distintos de cero: el cliente cuenta aunque la suma sea 0.
+        let filas = vec![
+            (Some("A".to_string()), Some("TRES".to_string()), 1.0),
+            (Some("A".to_string()), Some("TRES".to_string()), -1.0),
+            (Some("A".to_string()), Some("CUATRO".to_string()), 0.0),
+            (Some("A".to_string()), Some("CUATRO".to_string()), 0.0),
+        ];
+
+        let clientes = clientes_del_mes(&filas);
+
+        let nombres: Vec<&str> = clientes.iter().map(|c| c.descripcion.as_str()).collect();
+        assert_eq!(nombres, vec!["TRES"]);
+    }
+
+    #[test]
+    fn unidades_distintas_de_cero_incluye_negativas() {
+        assert!(unidades_distintas_de_cero(1.0));
+        assert!(unidades_distintas_de_cero(-1.0));
+        assert!(!unidades_distintas_de_cero(0.0));
     }
 
     #[test]
@@ -228,7 +249,7 @@ mod pruebas {
 
     #[test]
     fn un_nombre_con_clave_con_prefijo_usa_esa_clave() {
-        let clientes = vec![cliente("BYD Interlomas", "CAMARGO DE LA PEÑA PABLO", 1.0)];
+        let clientes = vec![cliente("BYD Interlomas", "CAMARGO DE LA PEÑA PABLO")];
         let asignadas = asignar_claves(
             &clientes,
             &candidatas(&[("CAMARGO DE LA PEÑA PABLO", &["BDI-107426"])]),
@@ -243,7 +264,7 @@ mod pruebas {
     #[test]
     fn la_clave_sin_cliente_cuenta_como_sin_prefijo() {
         // «*NA» es una clave mal homologada: sin prefijo, así que el servidor la cuenta.
-        let clientes = vec![cliente("BYD Interlomas", "*NA", 2.0)];
+        let clientes = vec![cliente("BYD Interlomas", "*NA")];
 
         let asignadas = asignar_claves(&clientes, &BTreeMap::new(), &BTreeMap::new(), Formato::AlInicio);
 
@@ -254,7 +275,7 @@ mod pruebas {
     #[test]
     fn un_cliente_llamado_na_con_clave_con_prefijo_pasa_por_su_prefijo() {
         // «GWT-NA» con cliente «NA»: cumple con el prefijo. El «*NA» del catálogo no cuenta.
-        let clientes = vec![cliente("Hyundai Metepec", "NA", 1.0)];
+        let clientes = vec![cliente("Hyundai Metepec", "NA")];
         let por_nombre = candidatas(&[("NA", &["*NA", "GWT-NA"])]);
 
         let asignadas = asignar_claves(&clientes, &por_nombre, &BTreeMap::new(), Formato::AlInicio);
@@ -265,7 +286,7 @@ mod pruebas {
 
     #[test]
     fn un_nombre_solo_con_claves_sin_prefijo_falla_con_todas() {
-        let clientes = vec![cliente("A", "FILSI ARRENDADORA", 1.0)];
+        let clientes = vec![cliente("A", "FILSI ARRENDADORA")];
 
         let asignadas = asignar_claves(
             &clientes,
@@ -281,8 +302,8 @@ mod pruebas {
     fn un_nombre_con_clave_buena_y_mala_solo_culpa_al_servidor_donde_vendio_la_mala() {
         // Mismo cliente con «343945» (sin prefijo) y «S03-TOS-343945» (con prefijo).
         let clientes = vec![
-            cliente("A", "CENTRO RENACE", 1.0),
-            cliente("B", "CENTRO RENACE", 1.0),
+            cliente("A", "CENTRO RENACE"),
+            cliente("B", "CENTRO RENACE"),
         ];
         let por_nombre = candidatas(&[("CENTRO RENACE", &["343945", "S03-TOS-343945"])]);
         let mut servidores: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -301,7 +322,7 @@ mod pruebas {
 
     #[test]
     fn un_nombre_que_no_esta_en_el_catalogo_se_avisa_y_no_se_evalua() {
-        let clientes = vec![cliente("A", "NOMBRE RARO", 1.0), cliente("B", "NOMBRE RARO", 1.0)];
+        let clientes = vec![cliente("A", "NOMBRE RARO"), cliente("B", "NOMBRE RARO")];
 
         let asignadas = asignar_claves(&clientes, &BTreeMap::new(), &BTreeMap::new(), Formato::AlInicio);
 
@@ -311,7 +332,7 @@ mod pruebas {
 
     #[test]
     fn el_registro_na_con_prefijo_conserva_su_clave() {
-        let clientes = vec![cliente("BMW Interlomas", "NA", 1.0)];
+        let clientes = vec![cliente("BMW Interlomas", "NA")];
 
         let asignadas = asignar_claves(
             &clientes,
@@ -326,7 +347,7 @@ mod pruebas {
     #[test]
     fn un_nombre_con_varias_claves_usa_la_que_vendio_en_ese_servidor() {
         // «RIVERA» tiene una clave de Hyundai Interlomas y otra de Hyundai Santa Fe: en Santa Fe solo cuenta la suya.
-        let clientes = vec![cliente("Hyundai Santa Fe", "RIVERA", 1.0)];
+        let clientes = vec![cliente("Hyundai Santa Fe", "RIVERA")];
         let por_nombre = candidatas(&[("RIVERA", &["HYI-3705", "S10-HYS-133737"])]);
         let mut servidores: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         servidores.insert("HYI-3705".to_string(), BTreeSet::from(["Hyundai Interlomas".to_string()]));
@@ -339,7 +360,7 @@ mod pruebas {
 
     #[test]
     fn un_nombre_cuyas_claves_no_vendieron_en_ese_servidor_no_se_asigna_ahi() {
-        let clientes = vec![cliente("Hyundai Santa Fe", "RIVERA", 1.0)];
+        let clientes = vec![cliente("Hyundai Santa Fe", "RIVERA")];
         let por_nombre = candidatas(&[("RIVERA", &["HYI-3705", "HYI-725"])]);
         let mut servidores: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         servidores.insert("HYI-3705".to_string(), BTreeSet::from(["Hyundai Interlomas".to_string()]));

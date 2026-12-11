@@ -37,7 +37,8 @@ pub struct CuboDelArchivo {
 #[derive(Serialize)]
 pub struct CriterioDelArchivo {
     pub criterio: String,
-    pub calificacion: f64,
+    /// `None` (sin nota) si ningún DMS del criterio tiene nota, p. ej. prefijos sin clientes que evaluar.
+    pub calificacion: Option<f64>,
     pub motivo: String,
     pub dms: Vec<DmsDelArchivo>,
 }
@@ -88,7 +89,7 @@ pub struct ServidorDelArchivo {
     /// Por qué el servidor sacó esa calificación (la dicen los criterios que la explican por servidor).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nota: Option<String>,
-    /// `true` si el servidor del DMS no tuvo registros para este criterio en el mes: cuenta como 0.
+    /// `true` si el servidor del DMS no tuvo registros para este criterio en el mes: queda sin nota.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sin_registros: Option<bool>,
 }
@@ -188,7 +189,7 @@ pub fn completar_servidores_sin_registros(
             dms.calificacion = promedio_de_notas(dms.servidores.iter().map(|servidor| servidor.calificacion));
         }
         if let Some(criterio_nuevo) = promedio_de_notas(criterio.dms.iter().map(|dms| dms.calificacion)) {
-            criterio.calificacion = criterio_nuevo;
+            criterio.calificacion = Some(criterio_nuevo);
         }
         let previo = criterio.motivo.trim();
         let frase = format!("Sin registros en el mes (sin nota, no cuentan): {}.", agregados.join(", "));
@@ -210,7 +211,7 @@ mod pruebas {
     }
 
     fn criterio(nombre: &str, dms: Vec<DmsDelArchivo>) -> CriterioDelArchivo {
-        CriterioDelArchivo { criterio: nombre.to_string(), calificacion: 0.0, motivo: "Motivo.".to_string(), dms }
+        CriterioDelArchivo { criterio: nombre.to_string(), calificacion: Some(0.0), motivo: "Motivo.".to_string(), dms }
     }
 
     fn universo(entradas: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
@@ -232,7 +233,7 @@ mod pruebas {
         assert_eq!((bpro.servidores[2].servidor.as_str(), bpro.servidores[2].calificacion), ("C", None));
         assert_eq!(bpro.servidores[2].sin_registros, Some(true));
         assert_eq!(bpro.calificacion, Some(10.0));
-        assert_eq!(criterios[0].calificacion, 10.0);
+        assert_eq!(criterios[0].calificacion, Some(10.0));
         assert!(criterios[0].motivo.contains("Sin registros en el mes (sin nota, no cuentan): C."));
     }
 
@@ -245,7 +246,7 @@ mod pruebas {
         let txt = criterios[0].dms.iter().find(|dms| dms.dms == "TXT").expect("el DMS TXT entra");
         assert_eq!((txt.calificacion, txt.servidores.len()), (None, 1));
         assert_eq!(txt.servidores[0].calificacion, None);
-        assert_eq!(criterios[0].calificacion, 10.0);
+        assert_eq!(criterios[0].calificacion, Some(10.0));
     }
 
     #[test]
@@ -256,41 +257,41 @@ mod pruebas {
         completar_servidores_sin_registros(&mut criterios, &universo(&[("BPRO", &["A", "B"])]));
 
         assert_eq!(criterios[0].dms[0].calificacion, Some(8.0));
-        assert_eq!(criterios[0].calificacion, 8.0);
+        assert_eq!(criterios[0].calificacion, Some(8.0));
     }
 
     #[test]
     fn un_dms_sin_ninguna_nota_queda_sin_calificacion_y_el_criterio_no_cambia() {
         let mut criterios = vec![criterio("Homologación", vec![grupo("BPRO", 6.0, vec![servidor("A", 6.0)])])];
-        criterios[0].calificacion = 6.0;
+        criterios[0].calificacion = Some(6.0);
 
         completar_servidores_sin_registros(&mut criterios, &universo(&[("TXT", &["Z"])]));
 
         let txt = criterios[0].dms.iter().find(|dms| dms.dms == "TXT").expect("TXT entra");
         assert_eq!(txt.calificacion, None);
-        assert_eq!(criterios[0].calificacion, 6.0);
+        assert_eq!(criterios[0].calificacion, Some(6.0));
     }
 
     #[test]
     fn un_criterio_de_cubo_sin_dms_no_cambia() {
         let mut criterios = vec![criterio("Prefijos en claves de Clientes", vec![])];
-        criterios[0].calificacion = 7.18;
+        criterios[0].calificacion = Some(7.18);
 
         let agregados = completar_servidores_sin_registros(&mut criterios, &universo(&[("BPRO", &["A"])]));
 
         assert_eq!(agregados, 0);
-        assert_eq!((criterios[0].calificacion, criterios[0].dms.len()), (7.18, 0));
+        assert_eq!((criterios[0].calificacion, criterios[0].dms.len()), (Some(7.18), 0));
     }
 
     #[test]
     fn sin_servidores_que_agregar_no_cambia_ninguna_cifra() {
         let mut criterios = vec![criterio("Nulls, NA o vacíos", vec![grupo("BPRO", 6.72, vec![servidor("A", 7.33), servidor("B", 6.1)])])];
-        criterios[0].calificacion = 6.72;
+        criterios[0].calificacion = Some(6.72);
 
         let agregados = completar_servidores_sin_registros(&mut criterios, &universo(&[("BPRO", &["A", "B"])]));
 
         assert_eq!(agregados, 0);
-        assert_eq!((criterios[0].calificacion, criterios[0].dms[0].calificacion), (6.72, Some(6.72)));
+        assert_eq!((criterios[0].calificacion, criterios[0].dms[0].calificacion), (Some(6.72), Some(6.72)));
         assert_eq!(criterios[0].motivo, "Motivo.");
     }
 
@@ -324,7 +325,7 @@ pub fn cubo(
 pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Información actualizada".to_string(),
-        calificacion: veredicto.calificacion,
+        calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
             .dms
@@ -350,7 +351,7 @@ pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelA
 pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Homologación".to_string(),
-        calificacion: veredicto.calificacion,
+        calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
             .dms
@@ -375,7 +376,7 @@ pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDe
 pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Información duplicada".to_string(),
-        calificacion: veredicto.calificacion,
+        calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
             .dms
@@ -401,7 +402,7 @@ pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArc
 pub fn criterio_de_negativa_o_positiva(veredicto: &VeredictoNegativaPositiva) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Información negativa o positiva".to_string(),
-        calificacion: veredicto.calificacion,
+        calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
             .dms
@@ -426,7 +427,7 @@ pub fn criterio_de_negativa_o_positiva(veredicto: &VeredictoNegativaPositiva) ->
 pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Nulls, NA o vacíos".to_string(),
-        calificacion: veredicto.calificacion,
+        calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
             .dms
@@ -451,7 +452,7 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
 pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Formato de datos".to_string(),
-        calificacion: veredicto.calificacion,
+        calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
             .dms
@@ -483,7 +484,7 @@ pub fn criterio_de_prefijos(veredicto: &crate::venta_autos::prefijos_claves::Ver
             .iter()
             .map(|dms| DmsDelArchivo {
                 dms: dms.dms.clone(),
-                calificacion: Some(dms.calificacion),
+                calificacion: dms.calificacion,
                 servidores: dms
                     .servidores
                     .iter()
@@ -494,7 +495,7 @@ pub fn criterio_de_prefijos(veredicto: &crate::venta_autos::prefijos_claves::Ver
                         claves_con_advertencia: Some(servidor.claves_con_advertencia.clone()),
                         registros_na: Some(servidor.registros_na.clone()),
                         nota: Some(servidor.nota.clone()),
-                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
+                        ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
             })

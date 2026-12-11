@@ -17,7 +17,7 @@ use crate::artus::SLUG_DEL_CUBO;
 use crate::lectura::{leer_completa, leer_filtrada};
 use crate::venta_autos::prefijos_claves::claves::{
     ClienteDelMes, asignar_claves, claves_con_la_descripcion, claves_por_verificar, clientes_del_mes, normalizar,
-    CLAVE_SIN_CLIENTE,
+    unidades_distintas_de_cero, CLAVE_SIN_CLIENTE,
 };
 use crate::venta_autos::prefijos_claves::{FilaDeCliente, Formato};
 
@@ -189,7 +189,7 @@ async fn claves_en_el_catalogo(
     Ok(claves_con_la_descripcion(&coincidencias, nombre))
 }
 
-/// Los servidores donde esa clave de cliente tiene unidades distintas de cero en el periodo.
+/// Los servidores donde esa clave de cliente tiene algún registro con unidades distintas de cero en el periodo.
 #[allow(clippy::too_many_arguments)]
 async fn servidores_que_vendieron(
     http: &Client,
@@ -206,17 +206,16 @@ async fn servidores_que_vendieron(
     let filtro = json!({ "dimension": DIMENSION_DE_CLIENTES, "values": [clave], "by": "key" });
     let lectura = leer_filtrada(http, direccion_api, token, clave_del_cubo, &referencias, &[filtro], desde, hasta).await?;
 
-    let mut unidades: BTreeMap<String, f64> = BTreeMap::new();
+    // Vendió en el servidor si tiene al menos un registro con unidades distintas de cero (sin sumar ni restar).
+    let mut servidores: BTreeSet<String> = BTreeSet::new();
     for fila in lectura.filas {
         if let Some(servidor) = fila.valores[0].clone() {
-            *unidades.entry(servidor).or_insert(0.0) += fila.unidades;
+            if unidades_distintas_de_cero(fila.unidades) {
+                servidores.insert(servidor);
+            }
         }
     }
-    Ok(unidades
-        .into_iter()
-        .filter(|(_, total)| total.abs() > 1e-9)
-        .map(|(servidor, _)| servidor)
-        .collect())
+    Ok(servidores)
 }
 
 /// GET con la pausa de siempre y reintentos ante 429 (demasiadas peticiones).

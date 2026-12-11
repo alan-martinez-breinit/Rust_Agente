@@ -350,14 +350,28 @@ async fn evaluar_prefijos(
         clientes.clientes_del_mes, desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {} · {}", servidor.servidor, nota_o_sin_nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de prefijos: {:.2} / 10 (promedio de DMS; por servidor 10 o 5)", veredicto.calificacion);
+    println!(
+        "  Calificación de prefijos: {} (promedio de DMS con nota; por servidor 10 o 5)",
+        match veredicto.calificacion {
+            Some(nota) => format!("{nota:.2} / 10"),
+            None => "sin nota".to_string(),
+        }
+    );
     println!("  {}", veredicto.motivo);
     Ok(salida::criterio_de_prefijos(&veredicto))
+}
+
+/// La nota con dos decimales, o «sin nota» si no la hay.
+fn nota_o_sin_nota(nota: Option<f64>) -> String {
+    match nota {
+        Some(valor) => format!("{valor:.2}"),
+        None => "sin nota".to_string(),
+    }
 }
 
 /// Criterio de formato de datos: campos FECHA válidos o 1900-01-01; el resto sin nulos, vacíos ni *NA.
