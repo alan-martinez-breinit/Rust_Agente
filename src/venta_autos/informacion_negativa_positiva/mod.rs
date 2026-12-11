@@ -21,6 +21,8 @@ use serde::Serialize;
 
 /// Calificación máxima del criterio.
 pub const CALIFICACION_MAXIMA: f64 = 10.0;
+/// Calificación de un servidor con al menos un problema: todo o nada.
+pub const CALIFICACION_CON_FALLA: f64 = 5.0;
 /// Porcentaje máximo de cancelación sobre las unidades netas.
 pub const LIMITE_DE_CANCELACION: f64 = 0.10;
 /// Tipo de movimiento que cuenta como cancelación.
@@ -47,6 +49,8 @@ pub struct CompaniaEvaluada {
     pub unidades_canceladas: f64,
     pub porcentaje_cancelacion: f64,
     pub cumple: bool,
+    /// Filas de la compañía en el periodo que se revisaron. `null` si no se pudo medir.
+    pub filas_evaluadas: Option<i64>,
 }
 
 /// Un servidor y sus compañías.
@@ -55,6 +59,8 @@ pub struct ServidorNegativaPositiva {
     pub servidor: String,
     pub calificacion: f64,
     pub companias: Vec<CompaniaEvaluada>,
+    /// Filas del servidor que se revisaron (suma de sus compañías).
+    pub filas_evaluadas: i64,
 }
 
 /// Un DMS: promedio de sus servidores.
@@ -76,13 +82,14 @@ pub struct Veredicto {
 /// Califica información negativa o positiva por servidor, DMS y cubo.
 pub fn negativa_o_positiva(filas: &[FilaDeMovimiento], dms_de: &BTreeMap<String, String>) -> Veredicto {
     // Totales y cancelaciones por (servidor, compañía).
-    let mut totales: BTreeMap<(String, String), (f64, f64)> = BTreeMap::new();
+    let mut totales: BTreeMap<(String, String), (f64, f64, i64)> = BTreeMap::new();
     for fila in filas {
         let clave = (
             fila.servidor.clone().unwrap_or_else(|| SIN_SERVIDOR.to_string()),
             fila.compania.clone().unwrap_or_else(|| SIN_DATO.to_string()),
         );
-        let (netas, canceladas) = totales.entry(clave).or_insert((0.0, 0.0));
+        let (netas, canceladas, filas_evaluadas) = totales.entry(clave).or_insert((0.0, 0.0, 0));
+        *filas_evaluadas += 1;
         *netas += fila.unidades;
         if es_cancelacion(fila.tipo_de_movimiento.as_deref()) {
             *canceladas += fila.unidades.abs();
@@ -91,8 +98,8 @@ pub fn negativa_o_positiva(filas: &[FilaDeMovimiento], dms_de: &BTreeMap<String,
 
     // Agrupa por servidor con sus compañías evaluadas.
     let mut por_servidor: BTreeMap<String, Vec<CompaniaEvaluada>> = BTreeMap::new();
-    for ((servidor, compania), (netas, canceladas)) in totales {
-        por_servidor.entry(servidor).or_default().push(compania_evaluada(compania, netas, canceladas));
+    for ((servidor, compania), (netas, canceladas, filas)) in totales {
+        por_servidor.entry(servidor).or_default().push(compania_evaluada(compania, netas, canceladas, filas));
     }
 
     let mut por_dms: BTreeMap<String, Vec<ServidorNegativaPositiva>> = BTreeMap::new();
@@ -101,12 +108,14 @@ pub fn negativa_o_positiva(filas: &[FilaDeMovimiento], dms_de: &BTreeMap<String,
             continue;
         }
         let cumplen = companias.iter().filter(|c| c.cumple).count();
-        let calificacion = redondear_a_dos(CALIFICACION_MAXIMA * cumplen as f64 / companias.len() as f64);
+        let calificacion = if cumplen == companias.len() { CALIFICACION_MAXIMA } else { CALIFICACION_CON_FALLA };
         let dms = dms_de.get(&servidor).cloned().unwrap_or_else(|| SIN_DMS.to_string());
+        let filas_evaluadas: i64 = companias.iter().filter_map(|c| c.filas_evaluadas).sum();
         por_dms.entry(dms).or_default().push(ServidorNegativaPositiva {
             servidor,
             calificacion,
             companias,
+            filas_evaluadas,
         });
     }
 
@@ -156,7 +165,7 @@ pub fn negativa_o_positiva(filas: &[FilaDeMovimiento], dms_de: &BTreeMap<String,
     }
 }
 
-fn compania_evaluada(compania: String, netas: f64, canceladas: f64) -> CompaniaEvaluada {
+fn compania_evaluada(compania: String, netas: f64, canceladas: f64, filas_evaluadas: i64) -> CompaniaEvaluada {
     let porcentaje = if netas > 0.0 { canceladas / netas } else { 0.0 };
     // Con cancelaciones y sin total positivo, el porcentaje no es válido: no cumple.
     let cumple = if netas > 0.0 {
@@ -170,6 +179,7 @@ fn compania_evaluada(compania: String, netas: f64, canceladas: f64) -> CompaniaE
         unidades_canceladas: canceladas,
         porcentaje_cancelacion: redondear_a_dos(porcentaje * 100.0),
         cumple,
+        filas_evaluadas: Some(filas_evaluadas),
     }
 }
 
@@ -231,7 +241,7 @@ mod pruebas {
         // 20 canceladas de 100 netas => 20%.
         let filas = vec![fila("A", "C1", "FACTURACION", 120.0), fila("A", "C1", "CANCELACION", -20.0)];
         let veredicto = negativa_o_positiva(&filas, &dms(&[("A", "X")]));
-        assert_eq!(veredicto.calificacion, 0.0);
+        assert_eq!(veredicto.calificacion, 5.0);
     }
 
     #[test]
@@ -251,7 +261,7 @@ mod pruebas {
     fn cancelaciones_sin_total_positivo_no_cumplen() {
         let filas = vec![fila("A", "C1", "CANCELACION", -3.0), fila("A", "C1", "FACTURACION", 2.0)];
         let veredicto = negativa_o_positiva(&filas, &dms(&[("A", "X")]));
-        assert_eq!(veredicto.calificacion, 0.0);
+        assert_eq!(veredicto.calificacion, 5.0);
     }
 
     #[test]
@@ -264,7 +274,7 @@ mod pruebas {
         ];
         let veredicto = negativa_o_positiva(&filas, &dms(&[("A", "X"), ("B", "Y")]));
         assert_eq!(veredicto.dms.len(), 2);
-        assert_eq!(veredicto.calificacion, 5.0);
+        assert_eq!(veredicto.calificacion, 7.5);
     }
 
     #[test]

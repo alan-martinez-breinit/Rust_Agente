@@ -78,6 +78,8 @@ pub struct ServidorPrefijos {
     /// `None` si el servidor solo tiene registros con NA (`S15-NA`): no se califica y no cuenta en promedios.
     pub calificacion: Option<f64>,
     pub clientes_evaluados: usize,
+    /// Filas que se revisaron en el servidor: en prefijos la unidad es el cliente, así que es igual a `clientes_evaluados`.
+    pub filas_evaluadas: i64,
     /// Todas las claves del mes que se evaluaron (con y sin prefijo), ordenadas. Para mostrar cada cliente en la modal.
     pub claves_evaluadas: Vec<String>,
     pub claves_sin_prefijo: Vec<String>,
@@ -146,6 +148,7 @@ pub fn prefijos(filas: &[FilaDeCliente], formato: Formato, dms_de: &BTreeMap<Str
             servidor,
             calificacion,
             clientes_evaluados: evaluadas.len(),
+            filas_evaluadas: evaluadas.len() as i64,
             claves_con_advertencia: evaluadas
                 .iter()
                 .filter(|clave| advertidas.contains(&(nombre_servidor.clone(), (*clave).clone())))

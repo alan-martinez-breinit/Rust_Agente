@@ -118,12 +118,12 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Descripción:** Se ajustaron los criterios de homologación, información duplicada y nulos, no cuentan dos veces el mismo dato. El criterio de prefijos no se tocó.
   - **Homologación (solo «NA»):** un valor cuenta como NA si es el texto «NA» (o «N/A»). Un valor nulo, vacío, el texto «NULL» o `*NA` ya **no** es NA de homologación: eso es de nulos. Se agregó **VIN** a las dimensiones (7 en total: Compañía, Sucursal, Tipo de vehículo, Versión, Tipo de venta, Marca sucursal y VIN): un VIN «NA» es un error de homologación. Cada dimensión vale 10/7.
   - **Nulos (NULL, `*NA`, vacíos):** falla un valor nulo o vacío, el texto «NULL» y `*NA`. El texto «NA» sin asterisco ya no falla aquí (es de homologación). Antes `*NA` **no** se detectaba, por eso el cliente `*NA` pasaba sin penalizar. Nuevo/usado sigue aceptando solo «AUTOS NUEVOS» y «AUTOS USADOS».
-  - **Duplicados:** un VIN «NA», `*NA`, «NULL» o vacío no se agrupa (el «NA» es de homologación). Los VIN reales se agrupan por VIN, sucursal y compañía, sin Intercambio, igual que antes.
+  - **Duplicados:** sin cambios. Un VIN «NA» **sí** se agrupa (es NA en homologación y, si suma más de 1 unidad en la misma sucursal y compañía, también duplicado, como en el EAS de KIA Tlahuac). Solo las filas sin VIN no entran.
   - **Unidades distintas de 0:** homologación y nulos solo evalúan las filas con unidades vendidas distintas de 0 (positivas o negativas), como prefijos. No se suma ni se resta. Duplicados sigue sumando unidades por grupo (es lo que pide la regla).
   - **Detalle por dimensión:** cada servidor de homologación, nulos y duplicados trae `nota` con la dimensión donde está el problema y el valor encontrado, p. ej. «El servidor BYD Interlomas sacó 6.25 porque tiene nulos, *NA, vacíos o valores no permitidos en: Cliente (1 fila: «*NA»), Versión (2 filas: «null»).». Cada ítem agrega `valores_encontrados` (los primeros valores distintos). El motivo del criterio nombra las dimensiones por servidor: «BYD Interlomas (Cliente, Versión)». En duplicados la nota cita el VIN, la sucursal y la compañía.
 - **Ojo:** al agregar VIN, la lectura de homologación es del tamaño de la de duplicados (una fila por VIN); Artus la corta en 5000 filas y el agente la reparte por servidor, así que hace más peticiones por cliente. No se corrió contra Artus en vivo.
 - **Pendiente de confirmar:** al elegir las opciones se contestó «todas las filas» para homologación y nulos, pero el texto pedía unidades distintas de 0 «así como en prefijos»; se siguió el texto. Si debe evaluarse toda fila, se quita el filtro de `valores_de_filas_con_unidades` en `homologacion/datos.rs`.
-- **Pruebas:** 137 pasan (`cargo test`). Nuevas: `*NA` y «null» en nulos, «NA» sin asterisco que no falla en nulos, valores nulos que no son NA de homologación, VIN «NA» en homologación y fuera de duplicados, notas con la dimensión, y filas con unidades 0 que no se evalúan.
+- **Pruebas:** 137 pasan (`cargo test`). Nuevas: `*NA` y «null» en nulos, «NA» sin asterisco que no falla en nulos, valores nulos que no son NA de homologación, VIN «NA» en homologación y como duplicado, notas con la dimensión, y filas con unidades 0 que no se evalúan.
 
 ## 11. Información actualizada: el servidor atrasado vale 5
 
@@ -134,3 +134,11 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
   - **DMS y cubo:** igual que antes, promedio de los servidores con nota y promedio de los DMS. Ejemplo: un servidor al día (10) y uno atrasado (5) dan un DMS de 7.5.
   - **Sin cambios:** los servidores sin unidades en la ventana de 31 días siguen **sin nota** (no cuentan en el promedio) y, si ningún servidor tiene unidades, el cubo vale 0.
 - **Pruebas:** 138 pasan (`cargo test`). Se actualizaron las de promedio de DMS y cubo y se agregó una que confirma 10 al día y 5 atrasado.
+
+## 12. Homologación, nulos y duplicados: el servidor vale 10 o 5
+
+- **Fecha:** 2026-12-11 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Igual que prefijos, el servidor es todo o nada: **10** si todo lo evaluado cumple y **5** si algo falla, sin importar cuántas dimensiones o VIN fallen. Aplica a Homologación, Nulls o *NA e Información duplicada (antes era proporcional). El DMS y el cubo siguen siendo promedio. Reemplaza lo proporcional de los puntos 9 y 10.
+- **Todos los criterios:** Formato de datos e Información negativa o positiva también pasaron a 10 o 5. Ahora los siete criterios califican al servidor igual: 10 si todo cumple, 5 si algo falla.
+- **Pruebas:** 143 pasan.

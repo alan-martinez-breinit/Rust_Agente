@@ -177,6 +177,7 @@ mod pruebas {
                 criterio: "Homologación".into(),
                 calificacion: Some(8.0),
                 motivo: "NA en 2 dimensiones.".into(),
+                regla: "Cada dimensión debe tener 0 filas con NA.".into(),
                 dms: vec![DmsDelArchivo { dms: "BPRO".into(), calificacion: Some(8.0), servidores: vec![] }],
             }],
         }

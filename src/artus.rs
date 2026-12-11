@@ -179,8 +179,24 @@ fn slugs_de(lista: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Lo que se vio de un servidor en la ventana: sus días con unidades (`AAAA/MM/DD`, sin repetir) y sus unidades netas.
+#[derive(Debug, Clone)]
+pub struct ActividadDeServidor {
+    pub dias: Vec<String>,
+    pub unidades: i64,
+}
+
+/// Valor numérico de una celda: número o texto numérico; nulo o ilegible cuenta como 0.
+fn numero_en(valor: Option<&Value>) -> f64 {
+    match valor {
+        Some(Value::Number(numero)) => numero.as_f64().unwrap_or(0.0),
+        Some(Value::String(texto)) => texto.trim().parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
 /// Consulta paginada de unidades vendidas netas por servidor y día, dentro de
-/// [`desde`, `hasta`]. Devuelve servidor → días (`AAAA/MM/DD`), sin repetir.
+/// [`desde`, `hasta`]. Devuelve servidor → días con unidades y unidades netas de la ventana.
 pub async fn dias_por_servidor(
     http: &Client,
     direccion_api: &str,
@@ -189,12 +205,13 @@ pub async fn dias_por_servidor(
     dimension_de_servidor: &str,
     desde: NaiveDate,
     hasta: NaiveDate,
-) -> Result<BTreeMap<String, Vec<String>>, String> {
+) -> Result<BTreeMap<String, ActividadDeServidor>, String> {
     let direccion = format!("{}/query.php", direccion_api.trim_end_matches('/'));
     let inicio = formato_iso(desde);
     let fin = formato_iso(hasta);
 
     let mut dias: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut unidades: BTreeMap<String, f64> = BTreeMap::new();
     let mut pagina = 1u32;
 
     loop {
@@ -244,6 +261,10 @@ pub async fn dias_por_servidor(
             .iter()
             .position(|c| *c == DIMENSION_DEL_DIA)
             .ok_or_else(|| format!("la respuesta no trae la columna «{DIMENSION_DEL_DIA}»"))?;
+        let posicion_unidades = columnas
+            .iter()
+            .position(|c| *c == INDICADOR_DE_UNIDADES)
+            .ok_or_else(|| format!("la respuesta no trae la columna «{INDICADOR_DE_UNIDADES}»"))?;
 
         if let Some(filas) = carga.pointer("/payload/rows").and_then(Value::as_array) {
             for fila in filas {
@@ -253,6 +274,8 @@ pub async fn dias_por_servidor(
                     dias.entry(servidor.to_string())
                         .or_default()
                         .insert(dia.to_string());
+                    *unidades.entry(servidor.to_string()).or_insert(0.0) +=
+                        numero_en(fila.get(posicion_unidades));
                 }
             }
         }
@@ -274,7 +297,14 @@ pub async fn dias_por_servidor(
 
     Ok(dias
         .into_iter()
-        .map(|(servidor, dias)| (servidor, dias.into_iter().collect()))
+        .map(|(servidor, dias)| {
+            let unidades_netas = unidades.get(&servidor).copied().unwrap_or(0.0).round() as i64;
+            let actividad = ActividadDeServidor {
+                dias: dias.into_iter().collect(),
+                unidades: unidades_netas,
+            };
+            (servidor, actividad)
+        })
         .collect())
 }
 

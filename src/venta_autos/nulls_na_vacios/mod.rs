@@ -10,8 +10,8 @@
 //!
 //! Cuando una dimensión falla, el detalle del servidor (`nota`) dice cuál dimensión es y qué valor se encontró.
 //!
-//! Calificación proporcional en tres niveles, igual que homologación:
-//! - Servidor: 10 × ítems que cumplen / ítems.
+//! Calificación en tres niveles:
+//! - Servidor, todo o nada: 10 si todas sus dimensiones cumplen; 5 si alguna falla.
 //! - DMS: promedio de sus servidores.
 //! - Cubo: promedio de sus DMS.
 //!
@@ -23,11 +23,14 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::venta_autos::homologacion::{
-    ItemDeHomologacion, VALOR_VACIO, detalle_de_dimensiones, nombres_de_dimensiones_con_falla,
+    Hallazgo, ItemDeHomologacion, VALOR_VACIO, celda, contexto_de, detalle_de_dimensiones,
+    unidades_de_fila,
 };
 
 /// Calificación máxima del criterio.
 pub const CALIFICACION_MAXIMA: f64 = 10.0;
+/// Calificación de un servidor con al menos un problema: todo o nada, como en prefijos.
+pub const CALIFICACION_CON_FALLA: f64 = 5.0;
 
 /// Dimensiones del criterio: (slug en Artus, nombre para mostrar).
 pub const DIMENSIONES: [(&str, &str); 8] = [
@@ -40,6 +43,10 @@ pub const DIMENSIONES: [(&str, &str); 8] = [
     ("marca-sucursal", "Marca sucursal"),
     ("tipo-de-venta", "Tipo de venta"),
 ];
+
+/// Columnas que se leen solo para explicar dónde salió un problema (no se evalúan): (slug en Artus, nombre).
+/// En cada fila van después de las dimensiones, y al final las unidades.
+pub const CONTEXTO: [(&str, &str); 1] = [("vin", "VIN")];
 
 /// Valores permitidos en Nuevo/usado.
 pub const VALORES_NUEVO_USADO: [&str; 2] = ["AUTOS NUEVOS", "AUTOS USADOS"];
@@ -55,6 +62,8 @@ pub struct ServidorNulls {
     pub items: Vec<ItemDeHomologacion>,
     /// Por qué sacó esa calificación y en qué dimensiones está el problema.
     pub nota: String,
+    /// Filas del servidor que se revisaron (las de la lectura, con unidades distintas de 0).
+    pub filas_evaluadas: i64,
 }
 
 /// Un DMS: promedio de sus servidores.
@@ -98,20 +107,35 @@ pub fn nulls_na_vacios(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, 
 
     let mut por_dms: BTreeMap<String, Vec<ServidorNulls>> = BTreeMap::new();
     for (servidor, filas_del_servidor) in por_servidor {
+        let filas_evaluadas = filas_del_servidor.len() as i64;
+        // Columnas de la fila: servidor, dimensiones, contexto (VIN) y, al final, unidades.
+        let columna_vin = DIMENSIONES.len() + 1;
+        let columna_unidades = columna_vin + CONTEXTO.len();
+        let columna_cliente = DIMENSIONES.iter().position(|(slug, _)| *slug == "clientes").map(|p| p + 1).unwrap_or(0);
         let items: Vec<ItemDeHomologacion> = DIMENSIONES
             .iter()
             .enumerate()
             .map(|(posicion, (_, nombre))| {
-                let problemas: Vec<String> = filas_del_servidor
+                let problemas: Vec<Hallazgo> = filas_del_servidor
                     .iter()
-                    .filter_map(|fila| problema(posicion, fila.get(posicion + 1).and_then(|valor| valor.as_deref())))
+                    .filter_map(|fila| {
+                        let valor = problema(posicion, celda(fila, posicion + 1))?;
+                        Some(Hallazgo {
+                            valor,
+                            contexto: contexto_de(
+                                &[("Cliente", celda(fila, columna_cliente)), ("VIN", celda(fila, columna_vin))],
+                                nombre,
+                            ),
+                            unidades: unidades_de_fila(fila, columna_unidades),
+                        })
+                    })
                     .collect();
-                ItemDeHomologacion::desde_problemas(nombre, &problemas)
+                ItemDeHomologacion::desde_problemas(nombre, &problemas, filas_evaluadas)
             })
             .collect();
 
         let cumplen = items.iter().filter(|item| item.cumple).count();
-        let calificacion = redondear_a_dos(CALIFICACION_MAXIMA * cumplen as f64 / items.len() as f64);
+        let calificacion = if cumplen == items.len() { CALIFICACION_MAXIMA } else { CALIFICACION_CON_FALLA };
         let nota = nota_del_servidor(&servidor, calificacion, &items);
         let dms = dms_de.get(&servidor).cloned().unwrap_or_else(|| SIN_DMS.to_string());
 
@@ -120,6 +144,7 @@ pub fn nulls_na_vacios(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, 
             calificacion,
             items,
             nota,
+            filas_evaluadas,
         });
     }
 
@@ -139,21 +164,16 @@ pub fn nulls_na_vacios(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, 
     let calificacion = promedio(&calificaciones_de_dms);
 
     let total: usize = dms.iter().map(|d| d.servidores.len()).sum();
-    // Cada servidor con falla va con las dimensiones donde se encontró el problema: «BYD Interlomas (Cliente, Versión)».
-    let con_falla: Vec<String> = dms
+    // Motivo corto: qué dimensión falla en cada servidor va en su detalle, no aquí.
+    let con_falla = dms
         .iter()
         .flat_map(|d| d.servidores.iter())
         .filter(|s| s.items.iter().any(|item| !item.cumple))
-        .map(|s| format!("{} ({})", s.servidor, nombres_de_dimensiones_con_falla(&s.items)))
-        .collect();
-    let motivo = if con_falla.is_empty() {
+        .count();
+    let motivo = if con_falla == 0 {
         format!("Los {total} servidores no tienen nulos, *NA ni vacíos en las {} dimensiones.", DIMENSIONES.len())
     } else {
-        format!(
-            "{} de {total} servidores tienen nulos, *NA, vacíos o valores no permitidos: {}.",
-            con_falla.len(),
-            con_falla.join(", ")
-        )
+        format!("{con_falla} de {total} servidores tienen nulos, *NA, vacíos o valores no permitidos.")
     };
 
     Veredicto {
@@ -248,7 +268,7 @@ mod pruebas {
         con_nulo[2] = None;
         let filas = vec![fila("A", con_nulo)];
         let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X")]));
-        assert_eq!(veredicto.calificacion, 8.75);
+        assert_eq!(veredicto.calificacion, 5.0);
     }
 
     #[test]
@@ -262,7 +282,7 @@ mod pruebas {
         let filas = vec![fila("A", con_star_na), fila("A", con_vacio), fila("A", con_null)];
         let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X")]));
         // Tres ítems fallan (uno por fila) => 5 de 8 => 6.25.
-        assert_eq!(veredicto.calificacion, 6.25);
+        assert_eq!(veredicto.calificacion, 5.0);
     }
 
     #[test]
@@ -286,7 +306,7 @@ mod pruebas {
         let cliente = byd.items.iter().find(|item| item.dimension == "Cliente").expect("Cliente");
         assert!(!cliente.cumple);
         assert_eq!(cliente.valores_encontrados, vec!["*NA".to_string()]);
-        assert_eq!(byd.calificacion, 8.75);
+        assert_eq!(byd.calificacion, 5.0);
     }
 
     #[test]
@@ -306,17 +326,37 @@ mod pruebas {
 
         let servidores = &veredicto.dms[0].servidores;
         let byd = servidores.iter().find(|s| s.servidor == "BYD Interlomas").expect("BYD");
-        assert_eq!(byd.calificacion, 7.5);
+        assert_eq!(byd.calificacion, 5.0);
         assert!(
-            byd.nota.contains("en: Cliente (1 fila: «*NA»), Versión (2 filas: «null»)"),
+            byd.nota.contains("Cliente (1 fila): «*NA»") && byd.nota.contains("Versión (2 filas): «null»"),
             "nota: {}",
             byd.nota
         );
-        assert!(veredicto.motivo.contains("BYD Interlomas (Cliente, Versión)"), "motivo: {}", veredicto.motivo);
-        assert!(!veredicto.motivo.contains("BMW"), "BMW cumple y no se cita: {}", veredicto.motivo);
+        assert_eq!(veredicto.motivo, "1 de 2 servidores tienen nulos, *NA, vacíos o valores no permitidos.");
 
         let bmw = servidores.iter().find(|s| s.servidor == "BMW").expect("BMW");
         assert!(bmw.nota.contains("ninguna de sus 8 dimensiones"), "nota: {}", bmw.nota);
+    }
+
+    #[test]
+    fn el_detalle_dice_el_cliente_el_vin_y_las_unidades_donde_salio_el_null() {
+        // KIA Tlahuac: cliente «NA», versión «null», VIN «NA», 2 unidades. Fila: servidor, 8 dimensiones, VIN y unidades.
+        let mut version_null = COMPLETA;
+        version_null[2] = Some("NA");
+        version_null[4] = Some("null");
+        let mut fila_kia = fila("KIA Tlahuac", version_null);
+        fila_kia.push(Some("NA".to_string()));
+        fila_kia.push(Some("2".to_string()));
+        let veredicto = nulls_na_vacios(&[fila_kia], &dms(&[("KIA Tlahuac", "BPRO")]));
+        let kia = &veredicto.dms[0].servidores[0];
+        let version = kia.items.iter().find(|i| i.dimension == "Versión").expect("Versión");
+        assert_eq!(version.ejemplos, vec!["«null» en Cliente «NA», VIN «NA» (2 unidades)".to_string()]);
+        assert!(
+            kia.nota.contains("Versión (1 fila): «null» en Cliente «NA», VIN «NA» (2 unidades)"),
+            "nota: {}",
+            kia.nota
+        );
+        assert_eq!(kia.calificacion, 5.0);
     }
 
     #[test]
@@ -326,7 +366,7 @@ mod pruebas {
         let filas = vec![fila("A", sin_sucursal)];
         let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X")]));
         let a = &veredicto.dms[0].servidores[0];
-        assert!(a.nota.contains("Sucursal (1 fila: «(vacío)»)"), "nota: {}", a.nota);
+        assert!(a.nota.contains("Sucursal (1 fila): «(vacío)»"), "nota: {}", a.nota);
     }
 
     #[test]
@@ -336,7 +376,7 @@ mod pruebas {
         let filas = vec![fila("A", otro)];
         let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X")]));
         let a = &veredicto.dms[0].servidores[0];
-        assert!(a.nota.contains("Nuevo/usado (1 fila: «SEMINUEVOS»)"), "nota: {}", a.nota);
+        assert!(a.nota.contains("Nuevo/usado (1 fila): «SEMINUEVOS»"), "nota: {}", a.nota);
     }
 
     #[test]
@@ -345,7 +385,7 @@ mod pruebas {
         otro[5] = Some("SEMINUEVOS");
         let filas = vec![fila("A", otro)];
         let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X")]));
-        assert_eq!(veredicto.calificacion, 8.75);
+        assert_eq!(veredicto.calificacion, 5.0);
     }
 
     #[test]
@@ -363,7 +403,7 @@ mod pruebas {
         let filas = vec![fila("A", COMPLETA), fila("B", [None; 8])];
         let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X"), ("B", "Y")]));
         assert_eq!(veredicto.dms.len(), 2);
-        assert_eq!(veredicto.calificacion, 5.0);
+        assert_eq!(veredicto.calificacion, 7.5);
     }
 
     #[test]

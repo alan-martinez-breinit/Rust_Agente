@@ -34,11 +34,16 @@ pub async fn filas(
 }
 
 /// Los valores de las filas que tienen unidades distintas de 0. Una fila en 0 no se evalúa.
+/// Al final de cada fila va su cantidad de unidades (como texto) para poder decir dónde salió un problema.
 fn valores_de_filas_con_unidades(filas: Vec<Fila>) -> Vec<Vec<Option<String>>> {
     filas
         .into_iter()
         .filter(|fila| fila.unidades.abs() > 1e-9)
-        .map(|fila| fila.valores)
+        .map(|fila| {
+            let mut valores = fila.valores;
+            valores.push(Some(fila.unidades.to_string()));
+            valores
+        })
         .collect()
 }
 
@@ -59,8 +64,14 @@ mod pruebas {
 
         let valores = valores_de_filas_con_unidades(filas);
 
-        // 2 y −1 cuentan (positivas y negativas); la fila en 0 no.
-        assert_eq!(valores, vec![vec![Some("A".to_string())], vec![Some("C".to_string())]]);
+        // 2 y −1 cuentan (positivas y negativas); la fila en 0 no. Cada fila trae sus unidades al final.
+        assert_eq!(
+            valores,
+            vec![
+                vec![Some("A".to_string()), Some("2".to_string())],
+                vec![Some("C".to_string()), Some("-1".to_string())]
+            ]
+        );
     }
 
     #[test]

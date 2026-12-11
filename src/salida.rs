@@ -40,6 +40,8 @@ pub struct CriterioDelArchivo {
     /// `None` (sin nota) si ningún DMS del criterio tiene nota, p. ej. prefijos sin clientes que evaluar.
     pub calificacion: Option<f64>,
     pub motivo: String,
+    /// La regla que se aplicó, en una frase (p. ej. «Cada dimensión debe tener 0 filas con NA.»).
+    pub regla: String,
     pub dms: Vec<DmsDelArchivo>,
 }
 
@@ -92,6 +94,10 @@ pub struct ServidorDelArchivo {
     /// `true` si el servidor del DMS no tuvo registros para este criterio en el mes: queda sin nota.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sin_registros: Option<bool>,
+    /// Filas (o unidades) que se revisaron en el servidor. Ausente si el servidor no tuvo registros;
+    /// `null` si no se pudo medir (lectura incompleta).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filas_evaluadas: Option<Option<i64>>,
 }
 
 impl ServidorDelArchivo {
@@ -118,6 +124,7 @@ impl ServidorDelArchivo {
             registros_na: None,
             nota: None,
             sin_registros: None,
+            filas_evaluadas: None,
         }
     }
 }
@@ -191,9 +198,6 @@ pub fn completar_servidores_sin_registros(
         if let Some(criterio_nuevo) = promedio_de_notas(criterio.dms.iter().map(|dms| dms.calificacion)) {
             criterio.calificacion = Some(criterio_nuevo);
         }
-        let previo = criterio.motivo.trim();
-        let frase = format!("Sin registros en el mes (sin nota, no cuentan): {}.", agregados.join(", "));
-        criterio.motivo = if previo.is_empty() { frase } else { format!("{previo} {frase}") };
     }
     total
 }
@@ -211,7 +215,7 @@ mod pruebas {
     }
 
     fn criterio(nombre: &str, dms: Vec<DmsDelArchivo>) -> CriterioDelArchivo {
-        CriterioDelArchivo { criterio: nombre.to_string(), calificacion: Some(0.0), motivo: "Motivo.".to_string(), dms }
+        CriterioDelArchivo { criterio: nombre.to_string(), calificacion: Some(0.0), motivo: "Motivo.".to_string(), regla: "Regla de prueba.".to_string(), dms }
     }
 
     fn universo(entradas: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
@@ -234,7 +238,7 @@ mod pruebas {
         assert_eq!(bpro.servidores[2].sin_registros, Some(true));
         assert_eq!(bpro.calificacion, Some(10.0));
         assert_eq!(criterios[0].calificacion, Some(10.0));
-        assert!(criterios[0].motivo.contains("Sin registros en el mes (sin nota, no cuentan): C."));
+        assert_eq!(criterios[0].motivo, "Motivo.", "el motivo no lista a los servidores sin registros");
     }
 
     #[test]
@@ -304,6 +308,101 @@ mod pruebas {
         let nuevo = criterios[0].dms[0].servidores.iter().find(|s| s.servidor == "C").expect("C entra");
         assert_eq!((nuevo.calificacion, nuevo.al_dia), (None, None));
     }
+
+    /// Fila de homologación: servidor y, en orden, Compañía, Sucursal, Tipo de vehículo, Versión, Tipo de venta, Marca sucursal y VIN.
+    fn fila_de_homologacion(servidor: &str, version: &str) -> Vec<Option<String>> {
+        [servidor, "BMW", "BMW Interlomas", "Sedan", version, "Menudeo", "BMW", "WBA8E9C50JA123456"]
+            .iter()
+            .map(|valor| Some(valor.to_string()))
+            .collect()
+    }
+
+    fn dms_de_dos(a: &str, b: &str) -> BTreeMap<String, String> {
+        [(a.to_string(), "BPRO".to_string()), (b.to_string(), "BPRO".to_string())].into_iter().collect()
+    }
+
+    #[test]
+    fn la_forma_anterior_sigue_y_los_items_van_todos_aunque_cumplan() {
+        let filas = vec![fila_de_homologacion("BYD Interlomas", "NA"), fila_de_homologacion("KIA Coapa", "320i")];
+        let veredicto = crate::venta_autos::homologacion::homologacion(&filas, &dms_de_dos("BYD Interlomas", "KIA Coapa"));
+        let json = serde_json::to_value(criterio_de_homologacion(&veredicto)).expect("json");
+
+        // Forma anterior: mismos nombres y tipos.
+        assert_eq!(json["criterio"], "Homologación");
+        assert!(json["calificacion"].is_number());
+        assert!(json["motivo"].is_string());
+        let servidores = json["dms"][0]["servidores"].as_array().expect("servidores");
+        let kia = servidores.iter().find(|s| s["servidor"] == "KIA Coapa").expect("KIA");
+        assert!(kia["calificacion"].is_number());
+
+        // El servidor que cumple manda sus 7 dimensiones, con cifras.
+        let items = kia["items"].as_array().expect("items");
+        assert_eq!(items.len(), 7);
+        assert_eq!(items[0]["dimension"], "Compañía");
+        assert_eq!(items[0]["cumple"], true);
+        assert_eq!(items[0]["filas_con_na"], 0);
+        assert_eq!(items[0]["filas_evaluadas"], 1);
+        assert_eq!(kia["filas_evaluadas"], 1);
+
+        // Campos nuevos: la regla del criterio y el servidor con NA lo dice en su nota.
+        assert_eq!(
+            json["regla"],
+            "Cada dimensión debe tener 0 filas con NA (texto «NA» o «N/A»). Solo se evalúan las filas con unidades distintas de 0. El servidor vale 10 si todo cumple y 5 si algo falla."
+        );
+        let byd = servidores.iter().find(|s| s["servidor"] == "BYD Interlomas").expect("BYD");
+        assert!(byd["nota"].as_str().expect("nota").contains("Versión"));
+    }
+
+    #[test]
+    fn un_servidor_sin_registros_no_manda_el_resto_de_su_detalle() {
+        let mut criterios = vec![criterio("Homologación", vec![grupo("BPRO", 10.0, vec![servidor("A", 10.0)])])];
+        completar_servidores_sin_registros(&mut criterios, &universo(&[("BPRO", &["A", "C"])]));
+
+        let json = serde_json::to_value(&criterios[0]).expect("json");
+        let c = json["dms"][0]["servidores"]
+            .as_array()
+            .expect("servidores")
+            .iter()
+            .find(|s| s["servidor"] == "C")
+            .expect("C");
+        assert_eq!(c["calificacion"], serde_json::Value::Null);
+        assert_eq!(c["sin_registros"], true);
+        assert!(c.get("filas_evaluadas").is_none(), "sin registros no manda filas_evaluadas");
+        assert!(c.get("items").is_none(), "sin registros no manda items");
+    }
+
+    #[test]
+    fn una_lectura_incompleta_pone_los_conteos_en_null_y_lo_dice_en_el_motivo() {
+        let filas = vec![fila_de_homologacion("KIA Coapa", "320i")];
+        let veredicto = crate::venta_autos::homologacion::homologacion(&filas, &dms_de_dos("KIA Coapa", "KIA Coapa"));
+        let mut criterio = criterio_de_homologacion(&veredicto);
+        marcar_lectura_incompleta(&mut criterio, "homologación");
+
+        let json = serde_json::to_value(&criterio).expect("json");
+        let kia = &json["dms"][0]["servidores"][0];
+        assert_eq!(kia["calificacion"], 10.0, "la calificación no cambia");
+        assert_eq!(kia["filas_evaluadas"], serde_json::Value::Null);
+        assert_eq!(kia["items"][0]["filas_evaluadas"], serde_json::Value::Null);
+        assert!(json["motivo"].as_str().expect("motivo").contains("quedó incompleta"));
+    }
+
+    #[test]
+    fn informacion_actualizada_manda_las_unidades_de_la_ventana_como_filas_evaluadas() {
+        use crate::venta_autos::informacion_actualizada::{ServidorObservado, informacion_actualizada};
+        let observados = vec![ServidorObservado {
+            servidor: "A".into(),
+            dias: vec!["2026/12/10".into()],
+            unidades: 7,
+            dms: "BPRO".into(),
+        }];
+        let veredicto = informacion_actualizada(&observados, NaiveDate::from_ymd_opt(2026, 12, 10).expect("fecha"));
+        let json = serde_json::to_value(criterio_de_informacion(&veredicto)).expect("json");
+        let a = &json["dms"][0]["servidores"][0];
+        assert_eq!(a["filas_evaluadas"], 7);
+        assert_eq!(a["calificacion"], 10.0);
+        assert_eq!(a["al_dia"], true);
+        assert!(json["regla"].as_str().expect("regla").starts_with("Un servidor vale 10"));
+    }
 }
 
 /// Arma el bloque del cubo con sus criterios.
@@ -321,10 +420,41 @@ pub fn cubo(
     }
 }
 
+/// Lectura incompleta (Artus cortó y no se pudo repartir): no se pueden contar las filas de ese criterio.
+/// Los conteos quedan en `null` y el motivo lo dice. Las calificaciones no se tocan.
+pub fn marcar_lectura_incompleta(criterio: &mut CriterioDelArchivo, lectura: &str) {
+    for dms in criterio.dms.iter_mut() {
+        for servidor in dms.servidores.iter_mut() {
+            if servidor.filas_evaluadas.is_some() {
+                servidor.filas_evaluadas = Some(None);
+            }
+            if let Some(items) = servidor.items.as_mut() {
+                for item in items.iter_mut() {
+                    item.filas_evaluadas = None;
+                }
+            }
+            if let Some(campos) = servidor.campos.as_mut() {
+                for campo in campos.iter_mut() {
+                    campo.filas_evaluadas = None;
+                }
+            }
+            if let Some(companias) = servidor.companias.as_mut() {
+                for compania in companias.iter_mut() {
+                    compania.filas_evaluadas = None;
+                }
+            }
+        }
+    }
+    criterio.motivo.push_str(&format!(
+        " La lectura de {lectura} quedó incompleta (Artus corta en 5000 filas): no se pudieron contar las filas evaluadas (null)."
+    ));
+}
+
 /// Criterio «Información actualizada»: cubo → criterio → DMS → servidores.
 pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Información actualizada".to_string(),
+        regla: "Un servidor vale 10 si su último día con unidades llega al día hábil anterior o después; si no llega, vale 5.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -339,6 +469,7 @@ pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelA
                     .map(|servidor| ServidorDelArchivo {
                         ultimo_dia: servidor.ultimo_dia.map(formato_dia),
                         al_dia: Some(servidor.al_dia),
+                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
@@ -351,6 +482,7 @@ pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelA
 pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Homologación".to_string(),
+        regla: "Cada dimensión debe tener 0 filas con NA (texto «NA» o «N/A»). Solo se evalúan las filas con unidades distintas de 0. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -365,6 +497,7 @@ pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDe
                     .map(|servidor| ServidorDelArchivo {
                         items: Some(servidor.items.clone()),
                         nota: Some(servidor.nota.clone()),
+                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
@@ -377,6 +510,7 @@ pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDe
 pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Información duplicada".to_string(),
+        regla: "Un VIN por sucursal y compañía, sin Intercambio, no debe sumar más de 1 unidad. Las filas sin VIN no se evalúan; un VIN «NA» sí se agrupa. El servidor vale 10 si ningún VIN se repite y 5 si alguno sí.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -392,6 +526,7 @@ pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArc
                         grupos_evaluados: Some(servidor.grupos_evaluados),
                         duplicados: Some(servidor.duplicados.clone()),
                         nota: Some(servidor.nota.clone()),
+                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
@@ -404,6 +539,7 @@ pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArc
 pub fn criterio_de_negativa_o_positiva(veredicto: &VeredictoNegativaPositiva) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Información negativa o positiva".to_string(),
+        regla: "La cancelación máxima por compañía es 10 % de sus unidades netas. El servidor vale 10 si todas las compañías cumplen y 5 si alguna no.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -417,6 +553,7 @@ pub fn criterio_de_negativa_o_positiva(veredicto: &VeredictoNegativaPositiva) ->
                     .iter()
                     .map(|servidor| ServidorDelArchivo {
                         companias: Some(servidor.companias.clone()),
+                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
@@ -429,6 +566,7 @@ pub fn criterio_de_negativa_o_positiva(veredicto: &VeredictoNegativaPositiva) ->
 pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Nulls, NA o vacíos".to_string(),
+        regla: "Cada dimensión debe tener 0 filas con nulo, vacío, «NULL» o *NA; Nuevo/usado solo «AUTOS NUEVOS» o «AUTOS USADOS». Solo se evalúan las filas con unidades distintas de 0. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -443,6 +581,7 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
                     .map(|servidor| ServidorDelArchivo {
                         items: Some(servidor.items.clone()),
                         nota: Some(servidor.nota.clone()),
+                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
@@ -455,6 +594,7 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
 pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Formato de datos".to_string(),
+        regla: "Los campos FECHA deben traer una fecha AAAA-MM-DD o 1900-01-01; los demás no deben traer nulos, vacíos ni *NA. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -468,6 +608,8 @@ pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredi
                     .iter()
                     .map(|servidor| ServidorDelArchivo {
                         campos: Some(servidor.campos.clone()),
+                        nota: Some(servidor.nota.clone()),
+                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
@@ -480,6 +622,7 @@ pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredi
 pub fn criterio_de_prefijos(veredicto: &crate::venta_autos::prefijos_claves::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Prefijos en claves de Clientes".to_string(),
+        regla: "Todos los clientes del mes de un servidor deben traer prefijo en su clave (antes del guion; en SUNROAD, después). Si uno no lo trae, el servidor vale 5.".to_string(),
         calificacion: veredicto.calificacion,
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -498,6 +641,7 @@ pub fn criterio_de_prefijos(veredicto: &crate::venta_autos::prefijos_claves::Ver
                         claves_con_advertencia: Some(servidor.claves_con_advertencia.clone()),
                         registros_na: Some(servidor.registros_na.clone()),
                         nota: Some(servidor.nota.clone()),
+                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
                         ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),

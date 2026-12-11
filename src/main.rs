@@ -145,9 +145,14 @@ async fn evaluar_cliente(
 
     let observados: Vec<ServidorObservado> = por_servidor
         .into_iter()
-        .map(|(servidor, dias)| {
+        .map(|(servidor, actividad)| {
             let dms = dms_de.get(&servidor).cloned().unwrap_or_else(|| "(sin DMS)".to_string());
-            ServidorObservado { servidor, dias, dms }
+            ServidorObservado {
+                servidor,
+                dias: actividad.dias,
+                unidades: actividad.unidades,
+                dms,
+            }
         })
         .collect();
     let veredicto = informacion_actualizada(&observados, fecha_esperada);
@@ -363,7 +368,11 @@ async fn evaluar_prefijos(
         }
     );
     println!("  {}", veredicto.motivo);
-    Ok(salida::criterio_de_prefijos(&veredicto))
+    let mut criterio = salida::criterio_de_prefijos(&veredicto);
+    if !clientes.completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "prefijos");
+    }
+    Ok(criterio)
 }
 
 /// La nota con dos decimales, o «sin nota» si no la hay.
@@ -420,18 +429,7 @@ async fn evaluar_formato(
     for dms in &veredicto.dms {
         println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
         for servidor in &dms.servidores {
-            let fallan: Vec<&str> = servidor
-                .campos
-                .iter()
-                .filter(|c| !c.cumple)
-                .map(|c| c.nombre.as_str())
-                .collect();
-            let detalle = if fallan.is_empty() {
-                "cumple".to_string()
-            } else {
-                format!("{} campos con formato incumplido (ej.: {})", fallan.len(), fallan.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
-            };
-            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
         }
     }
     if !incompletos.is_empty() {
@@ -439,7 +437,11 @@ async fn evaluar_formato(
     }
     println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
     println!("  {}", veredicto.motivo);
-    Ok(salida::criterio_de_formato(&veredicto))
+    let mut criterio = salida::criterio_de_formato(&veredicto);
+    if !incompletos.is_empty() {
+        salida::marcar_lectura_incompleta(&mut criterio, "formato de datos");
+    }
+    Ok(criterio)
 }
 
 /// Homologación y nulos. Cada uno lee lo suyo: la lectura de nulos (9 dimensiones) es
@@ -458,17 +460,25 @@ async fn evaluar_homologacion_y_nulls(
 
     let mut slugs_de_homologacion: Vec<&str> = vec![dimension_de_servidor];
     slugs_de_homologacion.extend(homologacion::DIMENSIONES.iter().map(|(slug, _)| *slug));
+    slugs_de_homologacion.extend(homologacion::CONTEXTO.iter().map(|(slug, _)| *slug));
     let (filas_de_homologacion, homologacion_completa) =
         homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_homologacion, desde, hoy).await?;
     avisar_si_incompleta("homologación", homologacion_completa);
-    let criterio_homologacion = imprimir_homologacion(&filas_de_homologacion, desde, dms_de);
+    let mut criterio_homologacion = imprimir_homologacion(&filas_de_homologacion, desde, dms_de);
+    if !homologacion_completa {
+        salida::marcar_lectura_incompleta(&mut criterio_homologacion, "homologación");
+    }
 
     let mut slugs_de_nulls: Vec<&str> = vec![dimension_de_servidor];
     slugs_de_nulls.extend(venta_autos::nulls_na_vacios::DIMENSIONES.iter().map(|(slug, _)| *slug));
+    slugs_de_nulls.extend(venta_autos::nulls_na_vacios::CONTEXTO.iter().map(|(slug, _)| *slug));
     let (filas_de_nulls, nulls_completa) =
         homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_nulls, desde, hoy).await?;
     avisar_si_incompleta("nulos", nulls_completa);
-    let criterio_nulls = imprimir_nulls(&filas_de_nulls, desde, dms_de);
+    let mut criterio_nulls = imprimir_nulls(&filas_de_nulls, desde, dms_de);
+    if !nulls_completa {
+        salida::marcar_lectura_incompleta(&mut criterio_nulls, "nulos");
+    }
 
     Ok((criterio_homologacion, criterio_nulls))
 }
@@ -544,7 +554,11 @@ async fn evaluar_negativa_o_positiva(
     }
     println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
     println!("  {}", veredicto.motivo);
-    Ok(salida::criterio_de_negativa_o_positiva(&veredicto))
+    let mut criterio = salida::criterio_de_negativa_o_positiva(&veredicto);
+    if !completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "negativa o positiva");
+    }
+    Ok(criterio)
 }
 
 /// Criterio de información duplicada: VIN + sucursal + compañía sin Intercambio, mes actual.
@@ -584,7 +598,11 @@ async fn evaluar_duplicados(
     }
     println!("  Calificación de duplicados: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
     println!("  {}", veredicto.motivo);
-    Ok(salida::criterio_de_duplicados(&veredicto))
+    let mut criterio = salida::criterio_de_duplicados(&veredicto);
+    if !completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "duplicados");
+    }
+    Ok(criterio)
 }
 
 /// Imprime y arma el criterio de homologación a partir de filas ya leídas.

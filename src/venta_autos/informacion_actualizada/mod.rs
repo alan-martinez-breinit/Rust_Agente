@@ -25,6 +25,8 @@ pub const CALIFICACION_ATRASADO: f64 = 5.0;
 pub struct ServidorObservado {
     pub servidor: String,
     pub dias: Vec<String>,
+    /// Unidades netas del servidor en la ventana de revisión: las que se revisaron para la fecha.
+    pub unidades: i64,
     pub dms: String,
 }
 
@@ -36,6 +38,8 @@ pub struct VeredictoDeServidor {
     pub al_dia: bool,
     /// 10 si está al día, 5 si no.
     pub calificacion: f64,
+    /// Unidades con fecha considerada (las de la ventana).
+    pub filas_evaluadas: i64,
 }
 
 /// Veredicto de un DMS: promedio de sus servidores.
@@ -75,6 +79,7 @@ pub fn informacion_actualizada(
                 ultimo_dia,
                 al_dia,
                 calificacion: if al_dia { CALIFICACION_MAXIMA } else { CALIFICACION_ATRASADO },
+                filas_evaluadas: observado.unidades,
             });
     }
 
@@ -150,6 +155,7 @@ mod pruebas {
         ServidorObservado {
             servidor: nombre.to_string(),
             dias: dias.iter().map(|d| d.to_string()).collect(),
+            unidades: 0,
             dms: dms.to_string(),
         }
     }

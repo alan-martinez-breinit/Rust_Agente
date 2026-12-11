@@ -21,6 +21,8 @@ use serde::Serialize;
 
 /// Calificación máxima del criterio.
 pub const CALIFICACION_MAXIMA: f64 = 10.0;
+/// Calificación de un servidor con al menos un problema: todo o nada.
+pub const CALIFICACION_CON_FALLA: f64 = 5.0;
 /// Valor por defecto de una fecha sin dato.
 pub const FECHA_POR_DEFECTO: &str = "1900-01-01";
 
@@ -51,6 +53,8 @@ pub struct CampoFormato {
     pub valores_incumplidos: usize,
     pub ejemplo_incumplido: Option<String>,
     pub cumple: bool,
+    /// Filas del servidor que se revisaron para este campo. `null` si no se pudo medir.
+    pub filas_evaluadas: Option<i64>,
 }
 
 /// Un servidor: calificación proporcional por campo.
@@ -59,6 +63,10 @@ pub struct ServidorFormato {
     pub servidor: String,
     pub calificacion: f64,
     pub campos: Vec<CampoFormato>,
+    /// Filas del servidor que se revisaron (las de cualquiera de sus campos).
+    pub filas_evaluadas: i64,
+    /// Qué campos incumplen y con qué valor: ««*NA» en C.P (1 fila), Categoria (2 filas)».
+    pub nota: String,
 }
 
 /// Un DMS: promedio de sus servidores.
@@ -88,7 +96,7 @@ pub fn formato_de_datos(observaciones: &[Observacion], dms_de: &BTreeMap<String,
     }
 
     // Por servidor y campo: valores incumplidos y ejemplo del primero.
-    let mut por_servidor: BTreeMap<String, BTreeMap<String, (Campo, usize, Option<String>, bool)>> = BTreeMap::new();
+    let mut por_servidor: BTreeMap<String, BTreeMap<String, (Campo, usize, Option<String>, usize)>> = BTreeMap::new();
     for observacion in observaciones {
         let servidor = if observacion.servidor.is_empty() {
             SIN_SERVIDOR.to_string()
@@ -99,7 +107,8 @@ pub fn formato_de_datos(observaciones: &[Observacion], dms_de: &BTreeMap<String,
             .entry(servidor)
             .or_default()
             .entry(observacion.campo.slug.clone())
-            .or_insert_with(|| (observacion.campo.clone(), 0, None, false));
+            .or_insert_with(|| (observacion.campo.clone(), 0, None, 0));
+        entrada.3 += 1;
         if let Some(incumplido) = incumple(&observacion.campo, observacion.valor.as_deref()) {
             entrada.1 += 1;
             if entrada.2.is_none() {
@@ -111,7 +120,7 @@ pub fn formato_de_datos(observaciones: &[Observacion], dms_de: &BTreeMap<String,
     let mut por_dms: BTreeMap<String, Vec<ServidorFormato>> = BTreeMap::new();
     for (servidor, campos) in por_servidor {
         let mut lista: Vec<CampoFormato> = Vec::new();
-        for (slug, (campo, incumplidos, ejemplo, _)) in campos {
+        for (slug, (campo, incumplidos, ejemplo, filas)) in campos {
             lista.push(CampoFormato {
                 campo: slug,
                 nombre: campo.nombre.clone(),
@@ -119,15 +128,20 @@ pub fn formato_de_datos(observaciones: &[Observacion], dms_de: &BTreeMap<String,
                 valores_incumplidos: incumplidos,
                 ejemplo_incumplido: ejemplo,
                 cumple: incumplidos == 0,
+                filas_evaluadas: Some(filas as i64),
             });
         }
         let cumplen = lista.iter().filter(|c| c.cumple).count();
-        let calificacion = redondear_a_dos(CALIFICACION_MAXIMA * cumplen as f64 / lista.len() as f64);
+        let calificacion = if cumplen == lista.len() { CALIFICACION_MAXIMA } else { CALIFICACION_CON_FALLA };
+        let filas_evaluadas = lista.iter().filter_map(|c| c.filas_evaluadas).max().unwrap_or(0);
+        let nota = nota_del_servidor(&servidor, calificacion, &lista);
         let dms = dms_de.get(&servidor).cloned().unwrap_or_else(|| SIN_DMS.to_string());
         por_dms.entry(dms).or_default().push(ServidorFormato {
             servidor,
             calificacion,
             campos: lista,
+            filas_evaluadas,
+            nota,
         });
     }
 
@@ -146,20 +160,16 @@ pub fn formato_de_datos(observaciones: &[Observacion], dms_de: &BTreeMap<String,
     let califs_dms: Vec<f64> = dms.iter().map(|d| d.calificacion).collect();
     let calificacion = promedio(&califs_dms);
     let total: usize = dms.iter().map(|d| d.servidores.len()).sum();
-    let con_fallas: Vec<&str> = dms
+    let con_fallas = dms
         .iter()
         .flat_map(|d| d.servidores.iter())
         .filter(|s| s.calificacion < CALIFICACION_MAXIMA)
-        .map(|s| s.servidor.as_str())
-        .collect();
-    let motivo = if con_fallas.is_empty() {
+        .count();
+    // Motivo corto: qué campos fallan en cada servidor va en su nota.
+    let motivo = if con_fallas == 0 {
         format!("Los {total} servidores cumplen el formato de sus campos.")
     } else {
-        format!(
-            "{} de {total} servidores tienen campos con formato incumplido: {}.",
-            con_fallas.len(),
-            con_fallas.join(", ")
-        )
+        format!("{con_fallas} de {total} servidores tienen campos con formato incumplido.")
     };
 
     Veredicto {
@@ -167,6 +177,28 @@ pub fn formato_de_datos(observaciones: &[Observacion], dms_de: &BTreeMap<String,
         dms,
         motivo,
     }
+}
+
+/// Nota del servidor: los campos que incumplen, agrupados por el valor que traen.
+/// «El servidor X sacó 5.00 porque tiene formato incumplido en 3 campos: «*NA» en C.P (1 fila), Categoria (2 filas).»
+fn nota_del_servidor(servidor: &str, calificacion: f64, campos: &[CampoFormato]) -> String {
+    let fallan: Vec<&CampoFormato> = campos.iter().filter(|c| !c.cumple).collect();
+    if fallan.is_empty() {
+        return format!("El servidor {servidor} sacó {calificacion:.2}: sus {} campos cumplen el formato.", campos.len());
+    }
+    let mut por_valor: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for campo in &fallan {
+        let valor = campo.ejemplo_incumplido.clone().unwrap_or_else(|| "(sin valor)".to_string());
+        let filas = if campo.valores_incumplidos == 1 { "fila" } else { "filas" };
+        por_valor.entry(valor).or_default().push(format!("{} ({} {filas})", campo.nombre, campo.valores_incumplidos));
+    }
+    let detalle = por_valor
+        .iter()
+        .map(|(valor, nombres)| format!("«{valor}» en {}", nombres.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let campos_txt = if fallan.len() == 1 { "1 campo" } else { &format!("{} campos", fallan.len()) };
+    format!("El servidor {servidor} sacó {calificacion:.2} porque tiene formato incumplido en {campos_txt}: {detalle}.")
 }
 
 /// `true` si el nombre del campo indica fecha («FECHA» en cualquier mayúscula).
@@ -301,12 +333,31 @@ mod pruebas {
         ];
         let veredicto = formato_de_datos(&observaciones, &dms(&[("A", "X"), ("B", "Y")]));
         assert_eq!(veredicto.dms.len(), 2);
-        assert_eq!(veredicto.calificacion, 5.0);
+        assert_eq!(veredicto.calificacion, 7.5);
     }
 
     #[test]
     fn sin_observaciones_vale_cero() {
         let veredicto = formato_de_datos(&[], &BTreeMap::new());
         assert_eq!(veredicto.calificacion, 0.0);
+    }
+
+    #[test]
+    fn la_nota_dice_los_campos_exactos_que_fallan_y_con_que_valor() {
+        let observaciones = vec![
+            obs("A", "C.P", Some("*NA")),
+            obs("A", "Categoria", Some("*NA")),
+            obs("A", "Categoria", Some("*NA")),
+            obs("A", "Marca", Some("BMW")),
+        ];
+        let veredicto = formato_de_datos(&observaciones, &BTreeMap::new());
+        let a = &veredicto.dms[0].servidores[0];
+        assert_eq!(a.calificacion, 5.0);
+        assert!(
+            a.nota.contains("formato incumplido en 2 campos: «*NA» en C.P (1 fila), Categoria (2 filas)"),
+            "nota: {}",
+            a.nota
+        );
+        assert_eq!(veredicto.motivo, "1 de 1 servidores tienen campos con formato incumplido.");
     }
 }

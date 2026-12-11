@@ -2,13 +2,13 @@
 //!
 //! Se agrupan las unidades vendidas por VIN, sucursal y compañía, excluyendo las
 //! filas de tipo de venta «Intercambio». Un grupo es duplicado si su suma de
-//! unidades es mayor a 1. Las filas sin VIN no entran al cálculo, ni las de VIN «NA»: un VIN «NA» es un
-//! error de homologación y ahí se califica, no se cuenta también como duplicado.
+//! unidades es mayor a 1. Las filas sin VIN no entran al cálculo. Un VIN «NA» sí se agrupa como
+//! cualquier otro: si suma más de 1 unidad en la misma sucursal y compañía, es duplicado (además de ser NA en homologación).
 //!
 //! Cuando un grupo está duplicado, el detalle del servidor (`nota`) dice el VIN, la sucursal y la compañía.
 //!
-//! Calificación proporcional en tres niveles, igual que los demás criterios:
-//! - Servidor: 10 × grupos sin duplicado / grupos evaluados.
+//! Calificación en tres niveles:
+//! - Servidor, todo o nada: 10 si ningún grupo está duplicado; 5 si alguno lo está.
 //! - DMS: promedio de sus servidores.
 //! - Cubo: promedio de sus DMS.
 //!
@@ -22,6 +22,8 @@ use serde::Serialize;
 
 /// Calificación máxima del criterio.
 pub const CALIFICACION_MAXIMA: f64 = 10.0;
+/// Calificación de un servidor con al menos un problema: todo o nada, como en prefijos.
+pub const CALIFICACION_CON_FALLA: f64 = 5.0;
 /// Suma máxima de unidades por grupo (VIN, sucursal, compañía).
 pub const MAXIMO_POR_GRUPO: f64 = 1.0;
 /// Tipo de venta que se excluye del cálculo.
@@ -59,6 +61,8 @@ pub struct ServidorDuplicado {
     pub servidor: String,
     pub calificacion: f64,
     pub grupos_evaluados: usize,
+    /// Filas que entran al cálculo (sin Intercambio y con VIN real).
+    pub filas_evaluadas: i64,
     pub duplicados: Vec<GrupoDuplicado>,
     /// Por qué sacó esa calificación y qué VIN, sucursal y compañía están duplicados.
     pub nota: String,
@@ -84,6 +88,7 @@ pub struct Veredicto {
 pub fn duplicados(filas: &[FilaDeUnidades], dms_de: &BTreeMap<String, String>) -> Veredicto {
     // Suma de unidades por (servidor, VIN, sucursal, compañía), sin Intercambio ni filas sin VIN.
     let mut sumas: BTreeMap<(String, String, String, String), f64> = BTreeMap::new();
+    let mut filas_por_servidor: BTreeMap<String, i64> = BTreeMap::new();
     for fila in filas {
         if es_intercambio(fila.tipo_de_venta.as_deref()) {
             continue;
@@ -91,11 +96,10 @@ pub fn duplicados(filas: &[FilaDeUnidades], dms_de: &BTreeMap<String, String>) -
         let Some(vin) = fila.vin.clone() else {
             continue;
         };
-        if es_vin_sin_dato(&vin) {
-            continue;
-        }
+        let servidor = fila.servidor.clone().unwrap_or_else(|| SIN_SERVIDOR.to_string());
+        *filas_por_servidor.entry(servidor.clone()).or_insert(0) += 1;
         let clave = (
-            fila.servidor.clone().unwrap_or_else(|| SIN_SERVIDOR.to_string()),
+            servidor,
             vin,
             fila.sucursal.clone().unwrap_or_else(|| SIN_DATO.to_string()),
             fila.companias.clone().unwrap_or_else(|| SIN_DATO.to_string()),
@@ -128,17 +132,20 @@ pub fn duplicados(filas: &[FilaDeUnidades], dms_de: &BTreeMap<String, String>) -
             .filter(|grupo| grupo.unidades > MAXIMO_POR_GRUPO + 1e-9)
             .collect();
         let sin_duplicado = evaluados - duplicados.len();
-        let calificacion = redondear_a_dos(CALIFICACION_MAXIMA * sin_duplicado as f64 / evaluados as f64);
+        let _ = sin_duplicado;
+        let calificacion = if duplicados.is_empty() { CALIFICACION_MAXIMA } else { CALIFICACION_CON_FALLA };
 
         grupos_evaluados_total += evaluados;
         grupos_duplicados_total += duplicados.len();
 
         let nota = nota_del_servidor(&servidor, calificacion, evaluados, &duplicados);
         let dms = dms_de.get(&servidor).cloned().unwrap_or_else(|| SIN_DMS.to_string());
+        let filas_evaluadas = filas_por_servidor.get(&servidor).copied().unwrap_or(0);
         por_dms.entry(dms).or_default().push(ServidorDuplicado {
             servidor,
             calificacion,
             grupos_evaluados: evaluados,
+            filas_evaluadas,
             duplicados,
             nota,
         });
@@ -166,19 +173,10 @@ pub fn duplicados(filas: &[FilaDeUnidades], dms_de: &BTreeMap<String, String>) -
 
     let calificaciones_de_dms: Vec<f64> = dms.iter().map(|d| d.calificacion).collect();
     let calificacion = promedio(&calificaciones_de_dms);
-    let mut motivo = format!(
+    let motivo = format!(
         "{grupos_duplicados_total} de {grupos_evaluados_total} grupos VIN-sucursal-compañía tienen más de {MAXIMO_POR_GRUPO} unidad vendida (sin {TIPO_EXCLUIDO})."
     );
-    // Qué servidores tienen duplicados y cuántos: el VIN, la sucursal y la compañía van en la nota de cada servidor.
-    let con_duplicados: Vec<String> = dms
-        .iter()
-        .flat_map(|d| d.servidores.iter())
-        .filter(|s| !s.duplicados.is_empty())
-        .map(|s| format!("{} ({})", s.servidor, cuenta_de_grupos(s.duplicados.len())))
-        .collect();
-    if !con_duplicados.is_empty() {
-        motivo.push_str(&format!(" Servidores con VIN duplicado: {}.", con_duplicados.join(", ")));
-    }
+    // Motivo corto: el VIN, la sucursal y la compañía duplicados van en la nota de cada servidor.
 
     Veredicto {
         calificacion,
@@ -222,11 +220,6 @@ fn nota_del_servidor(servidor: &str, calificacion: f64, evaluados: usize, duplic
 /// Unidades sin decimales cuando son enteras: «2», no «2.0».
 fn formato_de_unidades(unidades: f64) -> String {
     if (unidades - unidades.round()).abs() < 1e-9 { format!("{unidades:.0}") } else { format!("{unidades}") }
-}
-
-/// Un VIN «NA», «*NA» o «NULL» no es un VIN: no se agrupa (el «NA» es error de homologación).
-fn es_vin_sin_dato(vin: &str) -> bool {
-    matches!(vin.trim().to_uppercase().as_str(), "" | "NA" | "N/A" | "*NA" | "NULL")
 }
 
 fn es_intercambio(tipo: Option<&str>) -> bool {
@@ -332,7 +325,7 @@ mod pruebas {
         ];
         let veredicto = duplicados(&filas, &dms(&[("A", "X"), ("B", "Y")]));
         assert_eq!(veredicto.dms.len(), 2);
-        assert_eq!(veredicto.calificacion, 5.0);
+        assert_eq!(veredicto.calificacion, 7.5);
     }
 
     #[test]
@@ -350,30 +343,22 @@ mod pruebas {
             "nota: {}",
             byd.nota
         );
-        assert!(veredicto.motivo.contains("Servidores con VIN duplicado: BYD Interlomas (1 grupo)"), "motivo: {}", veredicto.motivo);
+        assert_eq!(veredicto.motivo, "1 de 2 grupos VIN-sucursal-compañía tienen más de 1 unidad vendida (sin Intercambio).");
     }
 
     #[test]
-    fn un_vin_na_no_es_duplicado_es_error_de_homologacion() {
-        // Captura de BYD Interlomas: el VIN «NA» con 2 unidades de Menudeo no se cuenta como duplicado.
+    fn un_vin_na_con_mas_de_una_unidad_si_es_duplicado() {
+        // KIA Tlahuac: el VIN «NA» (cliente NA) suma 2 unidades en la misma sucursal y compañía.
         let filas = vec![
-            fila("BYD Interlomas", "NA", "BYD Interlomas", "Menudeo", 2.0),
-            fila("BYD Interlomas", "LGXC74C45T0035381", "BYD Interlomas", "Menudeo", 1.0),
+            fila("KIA Tlahuac", "NA", "KIA Tlahuac", "Menudeo", 2.0),
+            fila("KIA Tlahuac", "3KPFC4AA7VE228009", "KIA Tlahuac", "Menudeo", 1.0),
         ];
-        let veredicto = duplicados(&filas, &dms(&[("BYD Interlomas", "X")]));
-        let byd = &veredicto.dms[0].servidores[0];
-        assert_eq!(byd.calificacion, 10.0);
-        assert_eq!(byd.grupos_evaluados, 1);
-        assert!(byd.duplicados.is_empty());
-    }
-
-    #[test]
-    fn los_vin_sin_dato_no_se_agrupan() {
-        for vin in ["NA", "na", "N/A", "*NA", "null", "  "] {
-            let filas = vec![fila("A", vin, "S1", "Menudeo", 3.0), fila("A", "V2", "S1", "Menudeo", 1.0)];
-            let veredicto = duplicados(&filas, &dms(&[("A", "X")]));
-            assert_eq!(veredicto.calificacion, 10.0, "VIN {vin:?} no debe contar como duplicado");
-        }
+        let veredicto = duplicados(&filas, &dms(&[("KIA Tlahuac", "X")]));
+        let kia = &veredicto.dms[0].servidores[0];
+        assert_eq!(kia.calificacion, 5.0);
+        assert_eq!(kia.duplicados.len(), 1);
+        assert_eq!(kia.duplicados[0].vin, "NA");
+        assert!(kia.nota.contains("VIN NA (sucursal KIA Tlahuac"), "nota: {}", kia.nota);
     }
 
     #[test]
@@ -381,7 +366,6 @@ mod pruebas {
         let filas = vec![fila("A", "V1", "S1", "Menudeo", 1.0)];
         let veredicto = duplicados(&filas, &dms(&[("A", "X")]));
         assert!(veredicto.dms[0].servidores[0].nota.contains("ninguno de sus 1 grupos"), "nota: {}", veredicto.dms[0].servidores[0].nota);
-        assert!(!veredicto.motivo.contains("Servidores con VIN duplicado"), "motivo: {}", veredicto.motivo);
     }
 
     #[test]
