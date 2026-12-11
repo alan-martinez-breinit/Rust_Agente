@@ -2,7 +2,7 @@
 //!
 //! Calificación proporcional en tres niveles:
 //! - Servidor (Company): 10 si su `dia` más reciente con unidades llega al día
-//!   hábil anterior (o después), 0 si no.
+//!   hábil anterior (o después), 5 si no.
 //! - DMS: promedio de sus servidores.
 //! - Cubo: promedio de sus DMS.
 //!
@@ -17,6 +17,8 @@ use crate::calendario::{formato_dia, leer_dia};
 
 /// Calificación máxima de un servidor, de un DMS y del cubo.
 pub const CALIFICACION_MAXIMA: f64 = 10.0;
+/// Calificación de un servidor que no llega al día hábil anterior (o que no trae un día válido).
+pub const CALIFICACION_ATRASADO: f64 = 5.0;
 
 /// Un servidor con los `dia` en los que reportó unidades y el DMS al que pertenece.
 #[derive(Debug, Clone)]
@@ -32,7 +34,7 @@ pub struct VeredictoDeServidor {
     pub servidor: String,
     pub ultimo_dia: Option<NaiveDate>,
     pub al_dia: bool,
-    /// 10 si está al día, 0 si no.
+    /// 10 si está al día, 5 si no.
     pub calificacion: f64,
 }
 
@@ -72,7 +74,7 @@ pub fn informacion_actualizada(
                 servidor: observado.servidor.clone(),
                 ultimo_dia,
                 al_dia,
-                calificacion: if al_dia { CALIFICACION_MAXIMA } else { 0.0 },
+                calificacion: if al_dia { CALIFICACION_MAXIMA } else { CALIFICACION_ATRASADO },
             });
     }
 
@@ -167,19 +169,19 @@ mod pruebas {
 
     #[test]
     fn el_dms_es_el_promedio_de_sus_servidores() {
-        // DMS BPRO: 10 y 0 => 5. Cubo con un solo DMS => 5.
+        // DMS BPRO: 10 y 5 => 7.5. Cubo con un solo DMS => 7.5.
         let observados = vec![
             servidor("A", "BPRO", &["2026/12/07"]),
             servidor("B", "BPRO", &["2026/12/01"]),
         ];
         let veredicto = informacion_actualizada(&observados, esperado());
-        assert_eq!(veredicto.dms[0].calificacion, 5.0);
-        assert_eq!(veredicto.calificacion, 5.0);
+        assert_eq!(veredicto.dms[0].calificacion, 7.5);
+        assert_eq!(veredicto.calificacion, 7.5);
     }
 
     #[test]
     fn el_cubo_es_el_promedio_de_sus_dms() {
-        // BPRO: [10] => 10. TXT: [0, 0] => 0. Cubo = (10 + 0) / 2 = 5.
+        // BPRO: [10] => 10. TXT: [5, 5] => 5. Cubo = (10 + 5) / 2 = 7.5.
         let observados = vec![
             servidor("A", "BPRO", &["2026/12/07"]),
             servidor("B", "TXT", &["2026/12/01"]),
@@ -187,19 +189,19 @@ mod pruebas {
         ];
         let veredicto = informacion_actualizada(&observados, esperado());
         assert_eq!(veredicto.dms.len(), 2);
-        assert_eq!(veredicto.calificacion, 5.0);
+        assert_eq!(veredicto.calificacion, 7.5);
     }
 
     #[test]
     fn un_dms_con_tres_servidores_al_dia_de_cuatro_redondea() {
-        // DMS con 10, 10, 10, 0 => 7.5.
+        // DMS con 10, 10, 10, 5 => 8.75.
         let observados = vec![
             servidor("A", "X", &["2026/12/07"]),
             servidor("B", "X", &["2026/12/07"]),
             servidor("C", "X", &["2026/12/07"]),
             servidor("D", "X", &["2026/12/04"]),
         ];
-        assert_eq!(informacion_actualizada(&observados, esperado()).calificacion, 7.5);
+        assert_eq!(informacion_actualizada(&observados, esperado()).calificacion, 8.75);
     }
 
     #[test]
@@ -222,8 +224,19 @@ mod pruebas {
     }
 
     #[test]
-    fn un_servidor_sin_fecha_valida_vale_cero() {
+    fn un_servidor_sin_fecha_valida_vale_cinco() {
         let observados = vec![servidor("A", "X", &["2026/12/07"]), servidor("B", "X", &["basura"])];
-        assert_eq!(informacion_actualizada(&observados, esperado()).calificacion, 5.0);
+        let veredicto = informacion_actualizada(&observados, esperado());
+        assert_eq!(veredicto.dms[0].servidores[1].calificacion, 5.0);
+        assert_eq!(veredicto.calificacion, 7.5);
+    }
+
+    #[test]
+    fn un_servidor_atrasado_vale_cinco_y_uno_al_dia_vale_diez() {
+        let observados = vec![servidor("A", "X", &["2026/12/07"]), servidor("B", "X", &["2026/12/01"])];
+        let veredicto = informacion_actualizada(&observados, esperado());
+        let servidores = &veredicto.dms[0].servidores;
+        assert_eq!((servidores[0].al_dia, servidores[0].calificacion), (true, 10.0));
+        assert_eq!((servidores[1].al_dia, servidores[1].calificacion), (false, 5.0));
     }
 }

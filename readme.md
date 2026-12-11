@@ -28,7 +28,7 @@ $env:SOLO_CLIENTES="CONTINENTAL"; cargo run
 
 Cada cliente genera un archivo JSON en `evaluaciones/venta autos/informacion actualizada/<CLIENTE>.json`. Esa carpeta no se versiona.
 
-La calificación es proporcional: cada servidor vale 10 si está al día y 0 si no. El DMS es el promedio de sus servidores y el cubo es el promedio de sus DMS.
+La calificación es proporcional: cada servidor vale 10 si está al día y 5 si no. El DMS es el promedio de sus servidores y el cubo es el promedio de sus DMS.
 
 Más detalle de los procesos en [documentation.md](documentation.md).
 

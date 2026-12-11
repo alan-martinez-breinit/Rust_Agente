@@ -124,3 +124,13 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Ojo:** al agregar VIN, la lectura de homologación es del tamaño de la de duplicados (una fila por VIN); Artus la corta en 5000 filas y el agente la reparte por servidor, así que hace más peticiones por cliente. No se corrió contra Artus en vivo.
 - **Pendiente de confirmar:** al elegir las opciones se contestó «todas las filas» para homologación y nulos, pero el texto pedía unidades distintas de 0 «así como en prefijos»; se siguió el texto. Si debe evaluarse toda fila, se quita el filtro de `valores_de_filas_con_unidades` en `homologacion/datos.rs`.
 - **Pruebas:** 137 pasan (`cargo test`). Nuevas: `*NA` y «null» en nulos, «NA» sin asterisco que no falla en nulos, valores nulos que no son NA de homologación, VIN «NA» en homologación y fuera de duplicados, notas con la dimensión, y filas con unidades 0 que no se evalúan.
+
+## 11. Información actualizada: el servidor atrasado vale 5
+
+- **Fecha:** 2026-12-11 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** En el criterio «Información actualizada» (punto 01) el servidor que **no llega** al día hábil anterior vale **5** y ya no 0. El servidor al día sigue valiendo 10. Reemplaza lo que dice el punto 3.
+  - **Servidor:** 10 si su último `dia` con unidades llega al día hábil anterior (o después); 5 si no. Un servidor con días en la ventana pero sin ningún día válido también vale 5.
+  - **DMS y cubo:** igual que antes, promedio de los servidores con nota y promedio de los DMS. Ejemplo: un servidor al día (10) y uno atrasado (5) dan un DMS de 7.5.
+  - **Sin cambios:** los servidores sin unidades en la ventana de 31 días siguen **sin nota** (no cuentan en el promedio) y, si ningún servidor tiene unidades, el cubo vale 0.
+- **Pruebas:** 138 pasan (`cargo test`). Se actualizaron las de promedio de DMS y cubo y se agregó una que confirma 10 al día y 5 atrasado.
