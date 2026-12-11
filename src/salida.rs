@@ -364,6 +364,7 @@ pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDe
                     .iter()
                     .map(|servidor| ServidorDelArchivo {
                         items: Some(servidor.items.clone()),
+                        nota: Some(servidor.nota.clone()),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
@@ -390,6 +391,7 @@ pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArc
                     .map(|servidor| ServidorDelArchivo {
                         grupos_evaluados: Some(servidor.grupos_evaluados),
                         duplicados: Some(servidor.duplicados.clone()),
+                        nota: Some(servidor.nota.clone()),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
@@ -440,6 +442,7 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
                     .iter()
                     .map(|servidor| ServidorDelArchivo {
                         items: Some(servidor.items.clone()),
+                        nota: Some(servidor.nota.clone()),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),

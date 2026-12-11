@@ -492,14 +492,7 @@ fn imprimir_nulls(
     for dms in &veredicto.dms {
         println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
         for servidor in &dms.servidores {
-            let fallas: Vec<&str> = servidor
-                .items
-                .iter()
-                .filter(|item| !item.cumple)
-                .map(|item| item.dimension.as_str())
-                .collect();
-            let detalle = if fallas.is_empty() { "cumple".to_string() } else { format!("falla en: {}", fallas.join(", ")) };
-            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
         }
     }
     println!("  Calificación de nulls, NA o vacíos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
@@ -586,13 +579,7 @@ async fn evaluar_duplicados(
     for dms in &veredicto.dms {
         println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
         for servidor in &dms.servidores {
-            println!(
-                "      - {}: {:.2} · {} de {} grupos duplicados",
-                servidor.servidor,
-                servidor.calificacion,
-                servidor.duplicados.len(),
-                servidor.grupos_evaluados
-            );
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
         }
     }
     println!("  Calificación de duplicados: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
@@ -611,14 +598,7 @@ fn imprimir_homologacion(
     for dms in &veredicto.dms {
         println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
         for servidor in &dms.servidores {
-            let fallas: Vec<&str> = servidor
-                .items
-                .iter()
-                .filter(|item| !item.cumple)
-                .map(|item| item.dimension.as_str())
-                .collect();
-            let detalle = if fallas.is_empty() { "cumple".to_string() } else { format!("NA en: {}", fallas.join(", ")) };
-            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
         }
     }
     println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);

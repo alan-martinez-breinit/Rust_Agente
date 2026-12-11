@@ -1,6 +1,9 @@
 //! Lectura de las filas de Venta Autos para homologación y nulos: una fila por
 //! combinación de las dimensiones pedidas, con `uds-vendidas` en el periodo.
 //!
+//! Solo se evalúan las filas con unidades vendidas distintas de 0 (positivas o negativas), igual que en
+//! prefijos: una fila en 0 no cuenta. No se suma ni se resta nada.
+//!
 //! La lectura es exacta: si Artus corta la consulta en 5000 filas, se reparte por
 //! servidor y por día (ver [`crate::lectura`]). Si algo no cabe, el resultado se
 //! marca como incompleto.
@@ -8,14 +11,14 @@
 use chrono::{Datelike, NaiveDate};
 use reqwest::Client;
 
-use crate::lectura::leer_completa;
+use crate::lectura::{Fila, leer_completa};
 
 /// Día 1 del mes de `hoy`.
 pub fn primer_dia_del_mes(hoy: NaiveDate) -> NaiveDate {
     NaiveDate::from_ymd_opt(hoy.year(), hoy.month(), 1).expect("el día 1 existe en todo mes")
 }
 
-/// Filas en el mismo orden que `dimensiones` (la primera es la de servidor) y si la
+/// Filas con unidades distintas de 0, en el mismo orden que `dimensiones` (la primera es la de servidor), y si la
 /// lectura quedó completa. Un valor vacío o nulo llega como `None`.
 pub async fn filas(
     http: &Client,
@@ -27,13 +30,46 @@ pub async fn filas(
     hasta: NaiveDate,
 ) -> Result<(Vec<Vec<Option<String>>>, bool), String> {
     let lectura = leer_completa(http, direccion_api, token, clave_del_cubo, dimensiones, desde, hasta).await?;
-    let filas = lectura.filas.into_iter().map(|fila| fila.valores).collect();
-    Ok((filas, lectura.completa))
+    Ok((valores_de_filas_con_unidades(lectura.filas), lectura.completa))
+}
+
+/// Los valores de las filas que tienen unidades distintas de 0. Una fila en 0 no se evalúa.
+fn valores_de_filas_con_unidades(filas: Vec<Fila>) -> Vec<Vec<Option<String>>> {
+    filas
+        .into_iter()
+        .filter(|fila| fila.unidades.abs() > 1e-9)
+        .map(|fila| fila.valores)
+        .collect()
 }
 
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    fn fila(valor: &str, unidades: f64) -> Fila {
+        Fila {
+            valores: vec![Some(valor.to_string())],
+            unidades,
+        }
+    }
+
+    #[test]
+    fn solo_se_evaluan_las_filas_con_unidades_distintas_de_cero() {
+        let filas = vec![fila("A", 2.0), fila("B", 0.0), fila("C", -1.0)];
+
+        let valores = valores_de_filas_con_unidades(filas);
+
+        // 2 y −1 cuentan (positivas y negativas); la fila en 0 no.
+        assert_eq!(valores, vec![vec![Some("A".to_string())], vec![Some("C".to_string())]]);
+    }
+
+    #[test]
+    fn no_se_suma_ni_se_resta_una_fila_en_cero_no_se_compensa_con_otra() {
+        // Dos filas del mismo valor, +1 y −1: las dos tienen unidades distintas de 0 y las dos se evalúan.
+        let filas = vec![fila("NA", 1.0), fila("NA", -1.0)];
+
+        assert_eq!(valores_de_filas_con_unidades(filas).len(), 2);
+    }
 
     #[test]
     fn el_primer_dia_del_mes_es_el_dia_uno() {

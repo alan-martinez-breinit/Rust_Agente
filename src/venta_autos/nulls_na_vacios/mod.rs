@@ -1,10 +1,14 @@
 //! Criterio de nulos, NA o vacíos del cubo «Venta Autos».
 //!
-//! Por cada servidor, las dimensiones siguientes no deben tener NULL, NA ni
+//! Por cada servidor, las dimensiones siguientes no deben tener NULL, `*NA` ni
 //! vacíos: Compañía, Sucursal, Cliente, Tipo de vehículo, Versión, Nuevo/usado,
-//! Marca sucursal y Tipo de venta. En Nuevo/usado, además, solo se permiten los
-//! valores «AUTOS NUEVOS» y «AUTOS USADOS». Cada dimensión es un ítem: cumple si
-//! ninguna fila del servidor en el periodo falla en ella.
+//! Marca sucursal y Tipo de venta. «NULL» vale como valor nulo y también como el texto «NULL».
+//! En Nuevo/usado, además, solo se permiten los valores «AUTOS NUEVOS» y «AUTOS USADOS».
+//! Cada dimensión es un ítem: cumple si ninguna fila del servidor en el periodo falla en ella.
+//!
+//! El texto «NA» (sin asterisco) es de homologación, no de este criterio: no se penaliza dos veces.
+//!
+//! Cuando una dimensión falla, el detalle del servidor (`nota`) dice cuál dimensión es y qué valor se encontró.
 //!
 //! Calificación proporcional en tres niveles, igual que homologación:
 //! - Servidor: 10 × ítems que cumplen / ítems.
@@ -18,7 +22,9 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::venta_autos::homologacion::ItemDeHomologacion;
+use crate::venta_autos::homologacion::{
+    ItemDeHomologacion, VALOR_VACIO, detalle_de_dimensiones, nombres_de_dimensiones_con_falla,
+};
 
 /// Calificación máxima del criterio.
 pub const CALIFICACION_MAXIMA: f64 = 10.0;
@@ -47,6 +53,8 @@ pub struct ServidorNulls {
     pub servidor: String,
     pub calificacion: f64,
     pub items: Vec<ItemDeHomologacion>,
+    /// Por qué sacó esa calificación y en qué dimensiones está el problema.
+    pub nota: String,
 }
 
 /// Un DMS: promedio de sus servidores.
@@ -94,26 +102,24 @@ pub fn nulls_na_vacios(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, 
             .iter()
             .enumerate()
             .map(|(posicion, (_, nombre))| {
-                let filas_con_falla = filas_del_servidor
+                let problemas: Vec<String> = filas_del_servidor
                     .iter()
-                    .filter(|fila| falla(posicion, fila.get(posicion + 1).and_then(|valor| valor.as_deref())))
-                    .count();
-                ItemDeHomologacion {
-                    dimension: nombre.to_string(),
-                    filas_con_na: filas_con_falla,
-                    cumple: filas_con_falla == 0,
-                }
+                    .filter_map(|fila| problema(posicion, fila.get(posicion + 1).and_then(|valor| valor.as_deref())))
+                    .collect();
+                ItemDeHomologacion::desde_problemas(nombre, &problemas)
             })
             .collect();
 
         let cumplen = items.iter().filter(|item| item.cumple).count();
         let calificacion = redondear_a_dos(CALIFICACION_MAXIMA * cumplen as f64 / items.len() as f64);
+        let nota = nota_del_servidor(&servidor, calificacion, &items);
         let dms = dms_de.get(&servidor).cloned().unwrap_or_else(|| SIN_DMS.to_string());
 
         por_dms.entry(dms).or_default().push(ServidorNulls {
             servidor,
             calificacion,
             items,
+            nota,
         });
     }
 
@@ -133,17 +139,18 @@ pub fn nulls_na_vacios(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, 
     let calificacion = promedio(&calificaciones_de_dms);
 
     let total: usize = dms.iter().map(|d| d.servidores.len()).sum();
-    let con_falla: Vec<&str> = dms
+    // Cada servidor con falla va con las dimensiones donde se encontró el problema: «BYD Interlomas (Cliente, Versión)».
+    let con_falla: Vec<String> = dms
         .iter()
         .flat_map(|d| d.servidores.iter())
-        .filter(|s| s.calificacion < CALIFICACION_MAXIMA)
-        .map(|s| s.servidor.as_str())
+        .filter(|s| s.items.iter().any(|item| !item.cumple))
+        .map(|s| format!("{} ({})", s.servidor, nombres_de_dimensiones_con_falla(&s.items)))
         .collect();
     let motivo = if con_falla.is_empty() {
-        format!("Los {total} servidores no tienen nulos, NA ni vacíos en las {} dimensiones.", DIMENSIONES.len())
+        format!("Los {total} servidores no tienen nulos, *NA ni vacíos en las {} dimensiones.", DIMENSIONES.len())
     } else {
         format!(
-            "{} de {total} servidores tienen nulos, NA, vacíos o valores no permitidos: {}.",
+            "{} de {total} servidores tienen nulos, *NA, vacíos o valores no permitidos: {}.",
             con_falla.len(),
             con_falla.join(", ")
         )
@@ -156,20 +163,34 @@ pub fn nulls_na_vacios(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, 
     }
 }
 
-/// Falla si el valor está vacío, es nulo o un texto «no aplica». En Nuevo/usado,
-/// además, falla cualquier valor fuera de [`VALORES_NUEVO_USADO`].
-fn falla(posicion: usize, valor: Option<&str>) -> bool {
+/// «El servidor X sacó 6.25 porque tiene nulos, *NA, vacíos o valores no permitidos en: Versión (2 filas: «null»).»
+fn nota_del_servidor(servidor: &str, calificacion: f64, items: &[ItemDeHomologacion]) -> String {
+    let detalle = detalle_de_dimensiones(items);
+    if detalle.is_empty() {
+        format!("El servidor {servidor} sacó {calificacion:.2}: ninguna de sus {} dimensiones tiene nulos, *NA ni vacíos.", items.len())
+    } else {
+        format!("El servidor {servidor} sacó {calificacion:.2} porque tiene nulos, *NA, vacíos o valores no permitidos en: {detalle}.")
+    }
+}
+
+/// El valor con el que falla la dimensión, o `None` si cumple. Falla si el valor está vacío o es nulo, si es el texto
+/// «NULL» o `*NA`. En Nuevo/usado, además, falla cualquier valor fuera de [`VALORES_NUEVO_USADO`].
+fn problema(posicion: usize, valor: Option<&str>) -> Option<String> {
     let Some(texto) = valor else {
-        return true;
+        return Some(VALOR_VACIO.to_string());
     };
-    let limpio = texto.trim().to_uppercase();
-    if limpio.is_empty() || matches!(limpio.as_str(), "NA" | "N/A" | "NULL") {
-        return true;
+    let recortado = texto.trim();
+    let limpio = recortado.to_uppercase();
+    if limpio.is_empty() {
+        return Some(VALOR_VACIO.to_string());
     }
-    if DIMENSIONES[posicion].0 == "nuevousado" {
-        return !VALORES_NUEVO_USADO.contains(&limpio.as_str());
+    if matches!(limpio.as_str(), "NULL" | "*NA") {
+        return Some(recortado.to_string());
     }
-    false
+    if DIMENSIONES[posicion].0 == "nuevousado" && !VALORES_NUEVO_USADO.contains(&limpio.as_str()) {
+        return Some(recortado.to_string());
+    }
+    None
 }
 
 /// Promedio redondeado a dos decimales. Lista vacía = 0.
@@ -231,17 +252,91 @@ mod pruebas {
     }
 
     #[test]
-    fn na_y_vacio_y_null_fallan() {
-        let mut con_na = COMPLETA;
-        con_na[0] = Some("NA");
+    fn star_na_y_vacio_y_null_fallan() {
+        let mut con_star_na = COMPLETA;
+        con_star_na[0] = Some("*NA");
         let mut con_vacio = COMPLETA;
         con_vacio[1] = Some("   ");
         let mut con_null = COMPLETA;
         con_null[7] = Some("null");
-        let filas = vec![fila("A", con_na), fila("A", con_vacio), fila("A", con_null)];
+        let filas = vec![fila("A", con_star_na), fila("A", con_vacio), fila("A", con_null)];
         let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X")]));
         // Tres ítems fallan (uno por fila) => 5 de 8 => 6.25.
         assert_eq!(veredicto.calificacion, 6.25);
+    }
+
+    #[test]
+    fn el_texto_na_sin_asterisco_es_de_homologacion_y_no_falla_aqui() {
+        let mut con_na = COMPLETA;
+        con_na[1] = Some("NA");
+        con_na[4] = Some("N/A");
+        let filas = vec![fila("A", con_na)];
+        let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X")]));
+        assert_eq!(veredicto.calificacion, 10.0);
+    }
+
+    #[test]
+    fn star_na_en_cliente_falla_aunque_traiga_ventas() {
+        // El cliente «*NA» es el cliente vacío de Artus: la dimensión Cliente falla.
+        let mut sin_cliente = COMPLETA;
+        sin_cliente[2] = Some("*NA");
+        let filas = vec![fila("BYD Interlomas", sin_cliente)];
+        let veredicto = nulls_na_vacios(&filas, &dms(&[("BYD Interlomas", "X")]));
+        let byd = &veredicto.dms[0].servidores[0];
+        let cliente = byd.items.iter().find(|item| item.dimension == "Cliente").expect("Cliente");
+        assert!(!cliente.cumple);
+        assert_eq!(cliente.valores_encontrados, vec!["*NA".to_string()]);
+        assert_eq!(byd.calificacion, 8.75);
+    }
+
+    #[test]
+    fn el_detalle_dice_en_que_dimension_estan_los_problemas_y_que_valor_se_encontro() {
+        // Captura de BYD Interlomas: la versión llega como el texto «null» en dos filas y el cliente como «*NA».
+        let mut version_null = COMPLETA;
+        version_null[4] = Some("null");
+        let mut version_null_y_sin_cliente = COMPLETA;
+        version_null_y_sin_cliente[4] = Some("null");
+        version_null_y_sin_cliente[2] = Some("*NA");
+        let filas = vec![
+            fila("BYD Interlomas", version_null),
+            fila("BYD Interlomas", version_null_y_sin_cliente),
+            fila("BMW", COMPLETA),
+        ];
+        let veredicto = nulls_na_vacios(&filas, &dms(&[("BYD Interlomas", "X"), ("BMW", "X")]));
+
+        let servidores = &veredicto.dms[0].servidores;
+        let byd = servidores.iter().find(|s| s.servidor == "BYD Interlomas").expect("BYD");
+        assert_eq!(byd.calificacion, 7.5);
+        assert!(
+            byd.nota.contains("en: Cliente (1 fila: «*NA»), Versión (2 filas: «null»)"),
+            "nota: {}",
+            byd.nota
+        );
+        assert!(veredicto.motivo.contains("BYD Interlomas (Cliente, Versión)"), "motivo: {}", veredicto.motivo);
+        assert!(!veredicto.motivo.contains("BMW"), "BMW cumple y no se cita: {}", veredicto.motivo);
+
+        let bmw = servidores.iter().find(|s| s.servidor == "BMW").expect("BMW");
+        assert!(bmw.nota.contains("ninguna de sus 8 dimensiones"), "nota: {}", bmw.nota);
+    }
+
+    #[test]
+    fn un_valor_vacio_se_cita_como_vacio() {
+        let mut sin_sucursal = COMPLETA;
+        sin_sucursal[1] = None;
+        let filas = vec![fila("A", sin_sucursal)];
+        let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X")]));
+        let a = &veredicto.dms[0].servidores[0];
+        assert!(a.nota.contains("Sucursal (1 fila: «(vacío)»)"), "nota: {}", a.nota);
+    }
+
+    #[test]
+    fn nuevo_usado_fuera_de_los_valores_permitidos_cita_el_valor() {
+        let mut otro = COMPLETA;
+        otro[5] = Some("SEMINUEVOS");
+        let filas = vec![fila("A", otro)];
+        let veredicto = nulls_na_vacios(&filas, &dms(&[("A", "X")]));
+        let a = &veredicto.dms[0].servidores[0];
+        assert!(a.nota.contains("Nuevo/usado (1 fila: «SEMINUEVOS»)"), "nota: {}", a.nota);
     }
 
     #[test]
