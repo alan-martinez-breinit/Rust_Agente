@@ -177,7 +177,7 @@ mod pruebas {
                 criterio: "Homologación".into(),
                 calificacion: 8.0,
                 motivo: "NA en 2 dimensiones.".into(),
-                dms: vec![DmsDelArchivo { dms: "BPRO".into(), calificacion: 8.0, servidores: vec![] }],
+                dms: vec![DmsDelArchivo { dms: "BPRO".into(), calificacion: Some(8.0), servidores: vec![] }],
             }],
         }
     }

@@ -122,6 +122,31 @@ pub async fn leer_completa(
     Ok(Lectura { filas, completa })
 }
 
+/// Una sola consulta con los filtros ya armados (por ejemplo, una clave de cliente): sus filas y si Artus la dio
+/// exacta. Sirve para consultas que traen pocas filas; no reparte la lectura.
+pub async fn leer_filtrada(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimensiones: &[&str],
+    filtros: &[Value],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Lectura, String> {
+    let consulta = Consulta {
+        http,
+        direccion: format!("{}/query.php", direccion_api.trim_end_matches('/')),
+        token,
+        clave_del_cubo,
+    };
+    let pagina = consulta.leer(dimensiones, filtros, desde, hasta).await?;
+    Ok(Lectura {
+        filas: pagina.filas,
+        completa: pagina.exacta,
+    })
+}
+
 /// Filtro estructurado de Artus: la dimensión de servidor igual a ese nombre exacto.
 fn filtro_de_servidor(dimension: &str, nombre: &str) -> Value {
     json!({ "dimension": dimension, "values": [nombre], "by": "description" })

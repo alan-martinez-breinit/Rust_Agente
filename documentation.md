@@ -65,3 +65,36 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
   - Después recalcula cada DMS tocado (promedio de sus servidores, a dos decimales) y el criterio (promedio de sus DMS). El motivo del criterio nombra a los servidores agregados.
   - Un criterio de cubo, sin DMS (prefijos), no cambia. Si no hay sesión de backend (sin servidores por DMS), no se agrega nada.
 - **Pruebas:** 5 nuevas en `salida.rs` (servidor en cero y recálculo, DMS completo en cero, criterio de cubo intacto, sin nada que agregar, informacion actualizada atrasada). `cargo test`: 90 pasan.
+
+## 7. Prefijos de Clientes: clientes del mes por servidor, todo o nada
+
+- **Fecha y hora:** 2026-12-09 19:10 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** El criterio «Prefijos en claves de Clientes» (6.1 de la rúbrica RUB-DCA-01) dejó de leer el catálogo completo de Clientes y ahora revisa la matriz servidor × Clientes del mes (`src/venta_autos/prefijos_claves/`).
+  - **Qué se revisa:** por servidor, los clientes con unidades vendidas distintas de cero entre el día 1 del mes y hoy. Las filas de un mismo cliente se suman por servidor y clave. La clave es la que Artus muestra junto al nombre (`BDI-107273`, `*NA`).
+  - **Calificación:** por servidor, todo o nada: **10** si todos sus clientes del mes tienen prefijo y **5** si al menos uno no lo tiene, sin importar cuántos fallen. El DMS es el promedio de sus servidores y el cubo el promedio de sus DMS. Los servidores del DMS sin clientes en el mes cuentan como 0 (punto 6).
+  - **Nota por servidor:** el JSON trae `nota`, `clientes_evaluados` y `claves_sin_prefijo` en cada servidor. Ejemplo: «El servidor BYD Interlomas sacó 5 porque tiene un prefijo en *NA».
+  - **Registros con NA:** un registro con prefijo válido cuyo cliente es NA (por ejemplo `S15-NA` en BMW Interlomas) **no entra en la evaluación**: ni sube ni baja la calificación, pero la nota del servidor y el motivo del criterio avisan que se encontró (`registros_na` en el JSON). La clave `*NA`, que no tiene prefijo, sí se evalúa y hace que el servidor saque 5.
+  - **Qué es un prefijo válido (sin cambios):** alfanumérico junto al guion; antes del primer guion en general y después del guion en SUNROAD. Una clave sin guion (`*NA`, `29319`) no es válida.
+  - Ya no se usa el caché de claves de Clientes (`cache/claves_*.json`).
+  - **Motivo corto:** el motivo del criterio es un resumen sin nombres de clientes («N de M servidores sacaron 5 por tener clientes del mes sin prefijo»). Qué clientes fallan va en el detalle de cada servidor (`claves_sin_prefijo`, `registros_na`), que el backend y la modal del DMS leen.
+- **Pruebas:** 17 en `prefijos_claves` (caso BYD Interlomas con `*NA`, caso BMW Interlomas con claves sin prefijo y `S15-NA`, varios clientes sin prefijo, clientes sin unidades, suma por servidor, SUNROAD, DMS y cubo). `cargo test`: 101 pasan. No se corrió contra Artus en vivo.
+
+## 8. Servidores sin datos quedan sin nota (no cuentan como 0)
+
+- **Fecha y hora:** 2026-12-10 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Un servidor que no tiene datos para un criterio (sin registros en el mes, p. ej. «CS Automodena Metepec», o sin unidades en la ventana de «Información actualizada») ya **no cuenta como 0**: queda **sin nota** (`calificacion: null`, `sin_registros: true`). Así no baja el promedio de su DMS ni del criterio.
+  - **DMS:** promedio solo de los servidores con nota. Si ninguno tiene nota, el DMS queda sin calificación (`null`).
+  - **Criterio:** promedio de los DMS con nota; si ninguno tiene nota, el criterio conserva su valor.
+  - **Motivo:** «Sin registros en el mes (sin nota, no cuentan): …».
+  - **Backend y pantalla:** la explicación dice «sin nota, no cuenta en la calificación del DMS». En la lista de puntos por servidor se muestra «—» y se puede abrir el detalle.
+- **Cambia respecto al punto 6:** el punto 6 (servidores en 0) queda reemplazado por este.
+- **Pendiente de confirmar:** en «Información actualizada» un servidor sin unidades en la ventana de 31 días también queda sin nota (antes contaba como atrasado).
+- **Pruebas:** 7 en `salida.rs` (sin nota, promedio solo de notas, DMS sin nota, criterio de cubo, sin cambios, información actualizada). `cargo test`: 112 pasan.
+
+- **Clientes del mes (detalle):** cada servidor de «Prefijos» manda `claves_evaluadas`: todas las claves del mes que se evaluaron (con y sin prefijo), para que la modal del servidor las muestre en tabla y diga por qué salió esa calificación.
+
+- **Regla de prefijos (última):** el prefijo de la clave decide. `*NA` (el cliente sin nombre, mal homologado) sí cuenta como cliente sin prefijo y baja el servidor a 5. Un nombre «NA» con clave que sí tiene prefijo (`GWT-NA`) pasa por su prefijo y se avisa como advertencia (nombre mal homologado), sin bajar la nota. Un nombre que no está en el catálogo se avisa y no se evalúa.
+- **Claves por servidor:** cuando un mismo nombre de cliente tiene varias claves (p. ej. `HYI-…` de Hyundai Interlomas y `S10-HYS-…` de Hyundai Santa Fe), cada servidor solo cuenta las claves que vendieron en él. Antes se tomaba la primera clave del catálogo, sin mirar el servidor. Por eso el prefijo es correcto solo cuando la verificación por servidor se hace; cuesta unas 10 minutos por cliente la primera vez.
+- **Prefijo de la clave:** lo que va antes del primer guion, alfanumérico y no vacío, sin importar si empieza con letra o número. Sin guion no cumple (`C019322`, `29319`, `*NA`). SUNROAD es la excepción: prefijo después del último guion.

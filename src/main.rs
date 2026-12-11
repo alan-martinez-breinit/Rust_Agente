@@ -29,8 +29,6 @@ const AGENTE_DE_USUARIO: &str =
 
 /// Vigencia del caché del DMS por servidor: casi no cambia.
 const VIGENCIA_DE_DMS: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
-/// Vigencia del caché de claves de Clientes.
-const VIGENCIA_DE_CLAVES: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// Días hacia atrás que se consultan desde el día hábil anterior.
 const DIAS_HACIA_ATRAS: u64 = 31;
@@ -178,8 +176,18 @@ async fn evaluar_cliente(
     // Criterios 2 y 5: homologación y nulos salen de una sola lectura.
     let (criterio_homologacion, criterio_nulls) =
         evaluar_homologacion_y_nulls(http, &token, esquema.clave, &cliente.direccion_api, hoy, &dimension, &dms_de).await?;
-    // Criterio 7: prefijos en las claves de Clientes (catálogo del cubo).
-    let criterio_prefijos = evaluar_prefijos(http, &token, &cliente.direccion_api, &cliente.identificador).await?;
+    // Prefijos en las claves de Clientes (6.1 de la rúbrica): clientes del mes por servidor.
+    let criterio_prefijos = evaluar_prefijos(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &cliente.identificador,
+        &dms_de,
+    )
+    .await?;
     // Criterio 6: formato de datos.
     let criterio_formato = evaluar_formato(
         http,
@@ -205,14 +213,14 @@ async fn evaluar_cliente(
         criterio_formato,
         criterio_prefijos,
     ];
-    // Los servidores del DMS que el agente conoce y que un criterio no trajo (sin registros en el mes) cuentan como 0.
+    // Los servidores del DMS que el agente conoce y que un criterio no trajo (sin registros en el mes) quedan sin nota.
     let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (servidor, dms) in &dms_de {
         universo.entry(dms.clone()).or_default().push(servidor.clone());
     }
     let sin_registros = salida::completar_servidores_sin_registros(&mut criterios, &universo);
     if sin_registros > 0 {
-        println!("  Sin registros en el mes: {sin_registros} servidor(es) cuentan como 0 en sus criterios.");
+        println!("  Sin registros en el mes: {sin_registros} servidor(es) quedan sin nota en sus criterios (no cuentan en los promedios).");
     }
     let cubo = salida::cubo("Venta Autos", hoy, fecha_esperada, criterios);
     let archivo = salida::ArchivoDelCliente {
@@ -301,39 +309,53 @@ async fn enviar_al_backend(http: &Client, backend: Option<&SesionDelBackend>, ar
     }
 }
 
-/// Criterio de homologación: dimensiones sin NA en el mes actual (desde el día 1 hasta hoy).
-/// Criterio de prefijos (regla provisional): claves de Clientes con `S` opcional, números y guion.
+/// Criterio de prefijos (6.1 de la rúbrica): los clientes del mes de cada servidor (unidades distintas de cero,
+/// del día 1 a hoy) deben traer prefijo en su clave. Por servidor, todo o nada: 10 si todos lo traen, 5 si alguno no.
 async fn evaluar_prefijos(
     http: &Client,
     token: &str,
+    clave_del_cubo: i64,
     direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
     identificador: &str,
+    dms_de: &BTreeMap<String, String>,
 ) -> Result<CriterioDelArchivo, String> {
-    // Las claves de Clientes cambian poco en un día: se reutilizan 24 horas (unas 10 peticiones por cliente).
-    let nombre_de_cache = format!("claves_{identificador}");
-    let guardadas: Option<Vec<String>> =
-        cache::leer(&nombre_de_cache, VIGENCIA_DE_CLAVES).and_then(|texto| serde_json::from_str(&texto).ok());
-    let claves = match guardadas {
-        Some(claves) => {
-            println!("  Claves de Clientes: tomadas del caché (vigencia de 24 horas).");
-            claves
-        }
-        None => {
-            let nuevas =
-                venta_autos::prefijos_claves::datos::claves_de_clientes(http, direccion_api, token, "venta-autos").await?;
-            if !nuevas.is_empty() {
-                if let Ok(texto) = serde_json::to_string(&nuevas) {
-                    cache::guardar(&nombre_de_cache, &texto);
-                }
-            }
-            nuevas
-        }
-    };
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
     let formato = venta_autos::prefijos_claves::formato_de_cliente(identificador);
-    let veredicto = venta_autos::prefijos_claves::prefijos(&claves, formato);
-    println!("  Clientes › Prefijos de clave ({} claves en el catálogo):", veredicto.total);
-    println!("    válidas: {} · no válidas: {}", veredicto.validas, veredicto.invalidas);
-    println!("  Calificación de prefijos: {:.2} / 10 (proporcional por clave)", veredicto.calificacion);
+    let clientes = venta_autos::prefijos_claves::datos::clientes_con_clave(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        desde,
+        hoy,
+        identificador,
+        formato,
+    )
+    .await?;
+    avisar_si_incompleta("prefijos", clientes.completa);
+    if !clientes.sin_ubicar.is_empty() {
+        println!(
+            "  Aviso: {} nombres de clientes no se encontraron en el catálogo y no entran en la evaluación de prefijos (ej.: {}).",
+            clientes.sin_ubicar.len(),
+            clientes.sin_ubicar.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    let veredicto = venta_autos::prefijos_claves::prefijos(&clientes.filas, formato, dms_de);
+    println!(
+        "  Clientes › Prefijos de clave ({} clientes del mes, desde {}):",
+        clientes.clientes_del_mes, desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    println!("  Calificación de prefijos: {:.2} / 10 (promedio de DMS; por servidor 10 o 5)", veredicto.calificacion);
     println!("  {}", veredicto.motivo);
     Ok(salida::criterio_de_prefijos(&veredicto))
 }

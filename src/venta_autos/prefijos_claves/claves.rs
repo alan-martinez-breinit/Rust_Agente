@@ -1,0 +1,353 @@
+//! La clave real de cada cliente del mes.
+//!
+//! `query.php` devuelve en la dimensión Clientes el **nombre** (la descripción) y no la clave, y el prefijo vive
+//! en la clave (`BDI-107273`, `S15-C013295`). Para saber la clave de cada cliente del mes se usa el catálogo
+//! (`members.php`, que trae clave y descripción) y, cuando un mismo nombre tiene claves con y sin prefijo, un
+//! filtro por clave en `query.php` que dice en qué servidores vendió cada clave.
+//!
+//! Esta parte es pura: recibe lo ya leído y decide la clave de cada cliente de cada servidor.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::venta_autos::prefijos_claves::{FilaDeCliente, Formato, clave_valida};
+
+/// La clave «sin cliente» de Artus (cliente vacío). No es un cliente: no entra en el criterio de prefijos.
+pub const CLAVE_SIN_CLIENTE: &str = "*NA";
+
+
+/// Un cliente de un servidor con las unidades del mes, tal como lo devuelve `query.php`: con su nombre.
+#[derive(Debug, Clone)]
+pub struct ClienteDelMes {
+    pub servidor: String,
+    pub descripcion: String,
+    pub unidades: f64,
+}
+
+/// Mayúsculas, sin comillas de alrededor y con los espacios colapsados: para comparar el nombre de una consulta
+/// con el del catálogo, que a veces trae comillas.
+pub fn normalizar(descripcion: &str) -> String {
+    let sin_comillas = descripcion.trim().trim_matches('"').trim();
+    sin_comillas.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase()
+}
+
+/// Los clientes con unidades distintas de cero en el mes, uno por servidor y nombre (sumando sus filas).
+pub fn clientes_del_mes(filas: &[(Option<String>, Option<String>, f64)]) -> Vec<ClienteDelMes> {
+    let mut sumas: BTreeMap<(String, String), f64> = BTreeMap::new();
+    for (servidor, descripcion, unidades) in filas {
+        let servidor = servidor.clone().unwrap_or_else(|| "(sin servidor)".to_string());
+        let descripcion = descripcion.clone().unwrap_or_else(|| "(sin nombre)".to_string());
+        *sumas.entry((servidor, descripcion)).or_insert(0.0) += unidades;
+    }
+    sumas
+        .into_iter()
+        .filter(|(_, unidades)| unidades.abs() > 1e-9)
+        .map(|((servidor, descripcion), unidades)| ClienteDelMes {
+            servidor,
+            descripcion,
+            unidades,
+        })
+        .collect()
+}
+
+/// Las claves del catálogo cuyo nombre es exactamente `descripcion` (sin repetir).
+pub fn claves_con_la_descripcion(miembros: &[(String, String)], descripcion: &str) -> Vec<String> {
+    let buscada = normalizar(descripcion);
+    let mut claves: Vec<String> = Vec::new();
+    for (clave, nombre) in miembros {
+        if normalizar(nombre) == buscada && !claves.contains(clave) {
+            claves.push(clave.clone());
+        }
+    }
+    claves
+}
+
+/// Un nombre de cliente «NA» está mal homologado: lo que decide es la clave. Si su clave con prefijo cumple, pasa y se avisa.
+pub fn es_nombre_na(descripcion: &str) -> bool {
+    normalizar(descripcion) == "NA"
+}
+
+fn claves_de(descripcion: &str, candidatas: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    if let Some(claves) = candidatas.get(descripcion).filter(|claves| !claves.is_empty()) {
+        return claves.clone();
+    }
+    if descripcion.trim() == CLAVE_SIN_CLIENTE {
+        return vec![CLAVE_SIN_CLIENTE.to_string()];
+    }
+    Vec::new()
+}
+
+/// Si una clave vendió en ese servidor. Una clave sin verificación (el nombre tiene una sola clave) se da por vendida.
+fn vendio_en(clave: &str, servidor: &str, servidores_de_clave: &BTreeMap<String, BTreeSet<String>>) -> bool {
+    match servidores_de_clave.get(clave) {
+        Some(servidores) => servidores.contains(servidor),
+        None => true,
+    }
+}
+
+/// Las claves de los nombres que tienen más de una clave: hay que saber en qué servidores vendió cada una, porque un
+/// mismo nombre puede tener claves de otros servidores (p. ej. «HYI-…» de Hyundai Interlomas en Hyundai Santa Fe).
+pub fn claves_por_verificar(
+    clientes: &[ClienteDelMes],
+    candidatas: &BTreeMap<String, Vec<String>>,
+) -> BTreeSet<String> {
+    let mut por_verificar = BTreeSet::new();
+    for cliente in clientes {
+        let claves = claves_de(&cliente.descripcion, candidatas);
+        if claves.len() > 1 {
+            por_verificar.extend(claves);
+        }
+    }
+    por_verificar
+}
+
+/// Resultado de asignar claves: las filas para la regla y los nombres que no se pudieron ubicar en el catálogo o en el servidor.
+#[derive(Debug, Clone, Default)]
+pub struct ClavesAsignadas {
+    pub filas: Vec<FilaDeCliente>,
+    pub sin_ubicar: Vec<String>,
+}
+
+/// La clave de cada cliente de cada servidor. Solo cuentan las claves que vendieron en ese servidor.
+/// - Un nombre con una sola clave usa esa clave.
+/// - Un nombre con varias claves usa las que vendieron en el servidor; si ninguna vendió ahí, no se le asigna a ese servidor.
+/// - Un nombre «NA» con una clave con prefijo que vendió ahí pasa por su prefijo y queda marcado con advertencia.
+/// - Un nombre que no está en el catálogo se avisa en `sin_ubicar`.
+pub fn asignar_claves(
+    clientes: &[ClienteDelMes],
+    candidatas: &BTreeMap<String, Vec<String>>,
+    servidores_de_clave: &BTreeMap<String, BTreeSet<String>>,
+    formato: Formato,
+) -> ClavesAsignadas {
+    let mut asignadas = ClavesAsignadas::default();
+    for cliente in clientes {
+        let claves = claves_de(&cliente.descripcion, candidatas);
+        if claves.is_empty() {
+            if !asignadas.sin_ubicar.contains(&cliente.descripcion) {
+                asignadas.sin_ubicar.push(cliente.descripcion.clone());
+            }
+            continue;
+        }
+        let vendidas: Vec<String> = claves
+            .into_iter()
+            .filter(|clave| vendio_en(clave, &cliente.servidor, servidores_de_clave))
+            .collect();
+        if vendidas.is_empty() {
+            if !asignadas.sin_ubicar.contains(&cliente.descripcion) {
+                asignadas.sin_ubicar.push(cliente.descripcion.clone());
+            }
+            continue;
+        }
+        if es_nombre_na(&cliente.descripcion) {
+            if let Some(clave) = vendidas.iter().find(|clave| clave_valida(clave, formato)) {
+                asignadas.filas.push(FilaDeCliente {
+                    servidor: Some(cliente.servidor.clone()),
+                    clave: Some(clave.clone()),
+                    unidades: cliente.unidades,
+                    advertencia: true,
+                });
+                continue;
+            }
+        }
+        for clave in vendidas {
+            asignadas.filas.push(FilaDeCliente {
+                servidor: Some(cliente.servidor.clone()),
+                clave: Some(clave),
+                unidades: cliente.unidades,
+                advertencia: false,
+            });
+        }
+    }
+    asignadas
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    fn cliente(servidor: &str, descripcion: &str, unidades: f64) -> ClienteDelMes {
+        ClienteDelMes {
+            servidor: servidor.to_string(),
+            descripcion: descripcion.to_string(),
+            unidades,
+        }
+    }
+
+    fn candidatas(pares: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        pares
+            .iter()
+            .map(|(nombre, claves)| (nombre.to_string(), claves.iter().map(|c| c.to_string()).collect()))
+            .collect()
+    }
+
+    fn claves_de_filas(asignadas: &ClavesAsignadas, servidor: &str) -> Vec<String> {
+        asignadas
+            .filas
+            .iter()
+            .filter(|fila| fila.servidor.as_deref() == Some(servidor))
+            .filter_map(|fila| fila.clave.clone())
+            .collect()
+    }
+
+    #[test]
+    fn normalizar_quita_comillas_espacios_y_mayusculas() {
+        assert_eq!(normalizar("\"Wainer  Diego \""), "WAINER DIEGO");
+        assert_eq!(normalizar("WAINER DIEGO"), "WAINER DIEGO");
+    }
+
+    #[test]
+    fn los_clientes_del_mes_son_los_que_tienen_unidades_distintas_de_cero() {
+        let filas = vec![
+            (Some("A".to_string()), Some("UNO".to_string()), 1.0),
+            (Some("A".to_string()), Some("UNO".to_string()), 2.0),
+            (Some("A".to_string()), Some("DOS".to_string()), 0.0),
+            (Some("A".to_string()), Some("TRES".to_string()), 1.0),
+            (Some("A".to_string()), Some("TRES".to_string()), -1.0),
+            (Some("B".to_string()), Some("UNO".to_string()), -1.0),
+        ];
+
+        let clientes = clientes_del_mes(&filas);
+
+        let nombres: Vec<(&str, &str, f64)> =
+            clientes.iter().map(|c| (c.servidor.as_str(), c.descripcion.as_str(), c.unidades)).collect();
+        assert_eq!(nombres, vec![("A", "UNO", 3.0), ("B", "UNO", -1.0)]);
+    }
+
+    #[test]
+    fn las_claves_del_catalogo_se_buscan_por_nombre_exacto() {
+        let miembros = vec![
+            ("S09-HYP-131910".to_string(), "\"ADMINISTRACION DE PROYECTOS APSA\"".to_string()),
+            ("S09-HYP-26143".to_string(), "\"ADMINISTRACION DE PROYECTOS APSA\"".to_string()),
+            ("S1-9".to_string(), "ADMINISTRACION DE PROYECTOS APSA SA".to_string()),
+        ];
+
+        assert_eq!(
+            claves_con_la_descripcion(&miembros, "ADMINISTRACION DE PROYECTOS APSA"),
+            vec!["S09-HYP-131910".to_string(), "S09-HYP-26143".to_string()]
+        );
+    }
+
+    #[test]
+    fn un_nombre_con_clave_con_prefijo_usa_esa_clave() {
+        let clientes = vec![cliente("BYD Interlomas", "CAMARGO DE LA PEÑA PABLO", 1.0)];
+        let asignadas = asignar_claves(
+            &clientes,
+            &candidatas(&[("CAMARGO DE LA PEÑA PABLO", &["BDI-107426"])]),
+            &BTreeMap::new(),
+            Formato::AlInicio,
+        );
+
+        assert_eq!(claves_de_filas(&asignadas, "BYD Interlomas"), vec!["BDI-107426".to_string()]);
+        assert!(asignadas.sin_ubicar.is_empty());
+    }
+
+    #[test]
+    fn la_clave_sin_cliente_cuenta_como_sin_prefijo() {
+        // «*NA» es una clave mal homologada: sin prefijo, así que el servidor la cuenta.
+        let clientes = vec![cliente("BYD Interlomas", "*NA", 2.0)];
+
+        let asignadas = asignar_claves(&clientes, &BTreeMap::new(), &BTreeMap::new(), Formato::AlInicio);
+
+        assert_eq!(claves_de_filas(&asignadas, "BYD Interlomas"), vec!["*NA".to_string()]);
+        assert!(!asignadas.filas[0].advertencia);
+    }
+
+    #[test]
+    fn un_cliente_llamado_na_con_clave_con_prefijo_pasa_por_su_prefijo() {
+        // «GWT-NA» con cliente «NA»: cumple con el prefijo. El «*NA» del catálogo no cuenta.
+        let clientes = vec![cliente("Hyundai Metepec", "NA", 1.0)];
+        let por_nombre = candidatas(&[("NA", &["*NA", "GWT-NA"])]);
+
+        let asignadas = asignar_claves(&clientes, &por_nombre, &BTreeMap::new(), Formato::AlInicio);
+
+        assert_eq!(claves_de_filas(&asignadas, "Hyundai Metepec"), vec!["GWT-NA".to_string()]);
+        assert!(asignadas.filas[0].advertencia, "el nombre NA queda marcado como mal homologado");
+    }
+
+    #[test]
+    fn un_nombre_solo_con_claves_sin_prefijo_falla_con_todas() {
+        let clientes = vec![cliente("A", "FILSI ARRENDADORA", 1.0)];
+
+        let asignadas = asignar_claves(
+            &clientes,
+            &candidatas(&[("FILSI ARRENDADORA", &["12345", "67890"])]),
+            &BTreeMap::new(),
+            Formato::AlInicio,
+        );
+
+        assert_eq!(claves_de_filas(&asignadas, "A"), vec!["12345".to_string(), "67890".to_string()]);
+    }
+
+    #[test]
+    fn un_nombre_con_clave_buena_y_mala_solo_culpa_al_servidor_donde_vendio_la_mala() {
+        // Mismo cliente con «343945» (sin prefijo) y «S03-TOS-343945» (con prefijo).
+        let clientes = vec![
+            cliente("A", "CENTRO RENACE", 1.0),
+            cliente("B", "CENTRO RENACE", 1.0),
+        ];
+        let por_nombre = candidatas(&[("CENTRO RENACE", &["343945", "S03-TOS-343945"])]);
+        let mut servidores: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        servidores.insert("343945".to_string(), BTreeSet::from(["A".to_string()]));
+        servidores.insert("S03-TOS-343945".to_string(), BTreeSet::from(["B".to_string()]));
+
+        let asignadas = asignar_claves(&clientes, &por_nombre, &servidores, Formato::AlInicio);
+
+        assert_eq!(claves_de_filas(&asignadas, "A"), vec!["343945".to_string()]);
+        assert_eq!(claves_de_filas(&asignadas, "B"), vec!["S03-TOS-343945".to_string()]);
+        assert_eq!(
+            claves_por_verificar(&clientes, &por_nombre),
+            BTreeSet::from(["343945".to_string(), "S03-TOS-343945".to_string()])
+        );
+    }
+
+    #[test]
+    fn un_nombre_que_no_esta_en_el_catalogo_se_avisa_y_no_se_evalua() {
+        let clientes = vec![cliente("A", "NOMBRE RARO", 1.0), cliente("B", "NOMBRE RARO", 1.0)];
+
+        let asignadas = asignar_claves(&clientes, &BTreeMap::new(), &BTreeMap::new(), Formato::AlInicio);
+
+        assert!(asignadas.filas.is_empty());
+        assert_eq!(asignadas.sin_ubicar, vec!["NOMBRE RARO".to_string()]);
+    }
+
+    #[test]
+    fn el_registro_na_con_prefijo_conserva_su_clave() {
+        let clientes = vec![cliente("BMW Interlomas", "NA", 1.0)];
+
+        let asignadas = asignar_claves(
+            &clientes,
+            &candidatas(&[("NA", &["S15-NA"])]),
+            &BTreeMap::new(),
+            Formato::AlInicio,
+        );
+
+        assert_eq!(claves_de_filas(&asignadas, "BMW Interlomas"), vec!["S15-NA".to_string()]);
+    }
+
+    #[test]
+    fn un_nombre_con_varias_claves_usa_la_que_vendio_en_ese_servidor() {
+        // «RIVERA» tiene una clave de Hyundai Interlomas y otra de Hyundai Santa Fe: en Santa Fe solo cuenta la suya.
+        let clientes = vec![cliente("Hyundai Santa Fe", "RIVERA", 1.0)];
+        let por_nombre = candidatas(&[("RIVERA", &["HYI-3705", "S10-HYS-133737"])]);
+        let mut servidores: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        servidores.insert("HYI-3705".to_string(), BTreeSet::from(["Hyundai Interlomas".to_string()]));
+        servidores.insert("S10-HYS-133737".to_string(), BTreeSet::from(["Hyundai Santa Fe".to_string()]));
+
+        let asignadas = asignar_claves(&clientes, &por_nombre, &servidores, Formato::AlInicio);
+
+        assert_eq!(claves_de_filas(&asignadas, "Hyundai Santa Fe"), vec!["S10-HYS-133737".to_string()]);
+    }
+
+    #[test]
+    fn un_nombre_cuyas_claves_no_vendieron_en_ese_servidor_no_se_asigna_ahi() {
+        let clientes = vec![cliente("Hyundai Santa Fe", "RIVERA", 1.0)];
+        let por_nombre = candidatas(&[("RIVERA", &["HYI-3705", "HYI-725"])]);
+        let mut servidores: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        servidores.insert("HYI-3705".to_string(), BTreeSet::from(["Hyundai Interlomas".to_string()]));
+        servidores.insert("HYI-725".to_string(), BTreeSet::from(["Hyundai Interlomas".to_string()]));
+
+        let asignadas = asignar_claves(&clientes, &por_nombre, &servidores, Formato::AlInicio);
+
+        assert!(asignadas.filas.is_empty());
+        assert_eq!(asignadas.sin_ubicar, vec!["RIVERA".to_string()]);
+    }
+}
