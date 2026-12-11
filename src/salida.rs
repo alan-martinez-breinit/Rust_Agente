@@ -594,7 +594,7 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
 pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
         criterio: "Formato de datos".to_string(),
-        regla: "Los campos FECHA deben traer una fecha AAAA-MM-DD o 1900-01-01; los demás no deben traer nulos, vacíos ni *NA. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
+        regla: "Solo se revisan los campos cuyo nombre contiene FECHA: deben traer una fecha AAAA-MM-DD o 1900-01-01. El servidor vale 10 si todos cumplen y 5 si alguno no.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto

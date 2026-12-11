@@ -3,6 +3,7 @@
 //! El login y las credenciales están en `auth`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::RwLock;
 
 use chrono::NaiveDate;
 use reqwest::header::ACCEPT;
@@ -17,6 +18,36 @@ pub const NOMBRE_DEL_CUBO: &str = "VentaAutos";
 pub const SLUG_DEL_CUBO: &str = "venta-autos";
 /// Dimensión de fecha (el `dia`).
 pub const DIMENSION_DEL_DIA: &str = "dia";
+
+/// Dimensiones del cubo que se está leyendo, tal como las tiene Artus para ese cliente.
+static DIMENSIONES_DEL_CUBO: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Nombres alternos de una dimensión según el cubo: el primero que exista en el cubo gana.
+/// Así «companias» y «compania», o «nuevousado» y «nuevo-usado», leen la misma dimensión en cada cliente.
+const ALTERNOS: [(&str, &[&str]); 2] = [
+    ("companias", &["companias", "compania"]),
+    ("nuevousado", &["nuevousado", "nuevo-usado"]),
+];
+
+/// Guarda las dimensiones del cubo que se va a leer (se llama al cargar el esquema de cada cliente).
+pub fn fijar_dimensiones_del_cubo(dimensiones: &[String]) {
+    if let Ok(mut guardadas) = DIMENSIONES_DEL_CUBO.write() {
+        *guardadas = dimensiones.to_vec();
+    }
+}
+
+/// El nombre con el que el cubo actual conoce a una dimensión. Si no hay alterno, se devuelve tal cual.
+pub fn slug_en_cubo(canonico: &str) -> String {
+    let Ok(dimensiones) = DIMENSIONES_DEL_CUBO.read() else {
+        return canonico.to_string();
+    };
+    if let Some((_, alternos)) = ALTERNOS.iter().find(|(nombre, _)| *nombre == canonico) {
+        if let Some(existente) = alternos.iter().find(|alterno| dimensiones.iter().any(|d| d == *alterno)) {
+            return existente.to_string();
+        }
+    }
+    canonico.to_string()
+}
 /// Indicador de unidades vendidas netas.
 pub const INDICADOR_DE_UNIDADES: &str = "uds-vendidas";
 /// Nombres posibles de la dimensión de servidor (Company), según el repositorio.

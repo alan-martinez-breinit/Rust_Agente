@@ -1,14 +1,13 @@
 //! Criterio de formato de datos del cubo «Venta Autos».
 //!
-//! - Los campos cuyo nombre en Artus contiene «FECHA» deben traer una fecha
-//!   válida en formato AAAA-MM-DD, o el valor por defecto `1900-01-01`.
-//! - Los demás campos no deben traer nulos, vacíos ni `*NA`; su valor por defecto
-//!   es `NA`.
+//! - Solo se revisan los campos cuyo nombre en Artus contiene «FECHA»: deben traer
+//!   una fecha válida en formato AAAA-MM-DD, o el valor por defecto `1900-01-01`.
+//!   Los demás campos no se revisan.
 //!
-//! Cada campo es un ítem por servidor: cumple si ninguna fila del servidor en el
-//! periodo lo incumple. Calificación proporcional: servidor = 10 × campos que
-//! cumplen / campos evaluados; DMS = promedio de sus servidores; cubo = promedio
-//! de sus DMS.
+//! Cada campo de fecha es un ítem por servidor: cumple si ninguna fila del servidor
+//! en el periodo lo incumple. Calificación todo o nada por servidor: 10 si todos sus
+//! campos de fecha cumplen; 5 si alguno falla. DMS = promedio de sus servidores;
+//! cubo = promedio de sus DMS.
 //!
 //! La regla es pura: recibe las observaciones ya leídas (ver [`datos`]).
 
@@ -216,20 +215,18 @@ fn tipo_de(campo: &Campo) -> &'static str {
 
 /// Devuelve el valor incumplido, o `None` si el valor cumple la regla del campo.
 pub fn incumple(campo: &Campo, valor: Option<&str>) -> Option<String> {
+    // Los campos que no son de fecha no se revisan, tengan el valor que tengan.
+    if !es_campo_de_fecha(campo) {
+        return None;
+    }
     let Some(texto) = valor else {
         return Some("(nulo)".to_string());
     };
     let limpio = texto.trim();
-    if es_campo_de_fecha(campo) {
-        if limpio == FECHA_POR_DEFECTO || es_fecha_iso(limpio) {
-            None
-        } else {
-            Some(limpio.to_string())
-        }
-    } else if limpio.is_empty() || limpio == "*NA" {
-        Some(if limpio.is_empty() { "(vacío)".to_string() } else { limpio.to_string() })
-    } else {
+    if limpio == FECHA_POR_DEFECTO || es_fecha_iso(limpio) {
         None
+    } else {
+        Some(limpio.to_string())
     }
 }
 
@@ -304,32 +301,39 @@ mod pruebas {
     }
 
     #[test]
-    fn en_un_campo_que_no_es_fecha_el_na_si_cumple() {
+    fn un_campo_que_no_es_fecha_no_se_revisa() {
+        // Ni NA, ni nulo, ni vacío, ni *NA cuentan en campos que no son de fecha.
         assert_eq!(incumple(&campo("Marca"), Some("NA")), None);
-        assert_eq!(incumple(&campo("Marca"), Some("BMW")), None);
+        assert_eq!(incumple(&campo("Marca"), None), None);
+        assert_eq!(incumple(&campo("Marca"), Some("")), None);
+        assert_eq!(incumple(&campo("Marca"), Some("*NA")), None);
     }
 
     #[test]
-    fn nulo_vacio_y_asterisco_na_no_cumplen_en_campos_que_no_son_fecha() {
-        assert!(incumple(&campo("Marca"), None).is_some());
-        assert!(incumple(&campo("Marca"), Some("")).is_some());
-        assert!(incumple(&campo("Marca"), Some("*NA")).is_some());
+    fn un_servidor_con_todas_sus_fechas_validas_vale_diez_aunque_otros_campos_fallen() {
+        let observaciones = vec![
+            obs("A", "Fecha Venta", Some("2026-12-01")),
+            obs("A", "Marca", Some("*NA")),
+            obs("A", "Ciudad", None),
+        ];
+        let veredicto = formato_de_datos(&observaciones, &dms(&[("A", "X")]));
+        assert_eq!(veredicto.calificacion, 10.0);
     }
 
     #[test]
-    fn la_calificacion_del_servidor_es_proporcional_por_campo() {
-        // Dos campos: uno cumple, otro no => 5.
-        let observaciones = vec![obs("A", "Marca", Some("BMW")), obs("A", "Fecha Venta", Some("NA"))];
+    fn la_calificacion_del_servidor_es_todo_o_nada_por_campo_de_fecha() {
+        // Dos campos de fecha: uno cumple, otro no => 5, aunque sea solo uno de dos.
+        let observaciones = vec![obs("A", "Fecha Entrega", Some("2026-12-01")), obs("A", "Fecha Venta", Some("NA"))];
         let veredicto = formato_de_datos(&observaciones, &dms(&[("A", "X")]));
         assert_eq!(veredicto.calificacion, 5.0);
     }
 
     #[test]
     fn el_dms_y_el_cubo_promedian() {
-        // DMS X: servidor A cumple (10). DMS Y: servidor B no cumple (0). Cubo = 5.
+        // DMS X: servidor A con fechas válidas (10). DMS Y: servidor B con una fecha NA (5). Cubo = 7.5.
         let observaciones = vec![
-            obs("A", "Marca", Some("BMW")),
-            obs("B", "Marca", Some("*NA")),
+            obs("A", "Fecha Venta", Some("2026-12-01")),
+            obs("B", "Fecha Venta", Some("NA")),
         ];
         let veredicto = formato_de_datos(&observaciones, &dms(&[("A", "X"), ("B", "Y")]));
         assert_eq!(veredicto.dms.len(), 2);
@@ -345,16 +349,16 @@ mod pruebas {
     #[test]
     fn la_nota_dice_los_campos_exactos_que_fallan_y_con_que_valor() {
         let observaciones = vec![
-            obs("A", "C.P", Some("*NA")),
-            obs("A", "Categoria", Some("*NA")),
-            obs("A", "Categoria", Some("*NA")),
-            obs("A", "Marca", Some("BMW")),
+            obs("A", "Fecha Venta", Some("NA")),
+            obs("A", "Fecha Entrega", Some("NA")),
+            obs("A", "Fecha Entrega", Some("NA")),
+            obs("A", "Marca", Some("*NA")),
         ];
         let veredicto = formato_de_datos(&observaciones, &BTreeMap::new());
         let a = &veredicto.dms[0].servidores[0];
         assert_eq!(a.calificacion, 5.0);
         assert!(
-            a.nota.contains("formato incumplido en 2 campos: «*NA» en C.P (1 fila), Categoria (2 filas)"),
+            a.nota.contains("formato incumplido en 2 campos: «NA» en Fecha Entrega (2 filas), Fecha Venta (1 fila)"),
             "nota: {}",
             a.nota
         );

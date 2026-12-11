@@ -162,6 +162,9 @@ impl Consulta<'_> {
     ) -> Result<Pagina, String> {
         let inicio = formato_iso(desde);
         let fin = formato_iso(hasta);
+        // Cada cubo nombra algunas dimensiones distinto (p. ej. «compania» o «nuevo-usado»): se usa el nombre del cubo.
+        let nombres_en_cubo: Vec<String> = dimensiones.iter().map(|d| crate::artus::slug_en_cubo(d)).collect();
+        let dimensiones: Vec<&str> = nombres_en_cubo.iter().map(String::as_str).collect();
         let mut filas = Vec::new();
         let mut pagina = 1u32;
         let mut exacta = true;

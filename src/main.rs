@@ -77,6 +77,7 @@ fn seleccionar_clientes(todos: Vec<Credenciales>) -> Vec<Credenciales> {
     let Ok(lista) = env::var("SOLO_CLIENTES") else {
         return todos;
     };
+    println!("Aviso: SOLO_CLIENTES={lista} está puesto en esta terminal; solo corre esos clientes. Para correr todos, borra la variable (Remove-Item Env:SOLO_CLIENTES) o abre una terminal nueva.");
     let pedidos: Vec<String> = lista
         .split(',')
         .map(|id| id.trim().to_uppercase())
@@ -126,6 +127,8 @@ async fn evaluar_cliente(
             return Err(format!("al cubo le falta «{requerido}»"));
         }
     }
+
+    artus::fijar_dimensiones_del_cubo(&esquema.dimensiones);
 
     // Criterio 1: información actualizada.
     let desde = fecha_esperada - Days::new(DIAS_HACIA_ATRAS);
@@ -383,7 +386,7 @@ fn nota_o_sin_nota(nota: Option<f64>) -> String {
     }
 }
 
-/// Criterio de formato de datos: campos FECHA válidos o 1900-01-01; el resto sin nulos, vacíos ni *NA.
+/// Criterio de formato de datos: solo los campos FECHA, que deben ser una fecha válida o 1900-01-01.
 #[allow(clippy::too_many_arguments)]
 async fn evaluar_formato(
     http: &Client,
@@ -397,6 +400,7 @@ async fn evaluar_formato(
 ) -> Result<CriterioDelArchivo, String> {
     use venta_autos::formato_datos::{Campo, datos};
 
+    // Solo los campos de fecha: el criterio no revisa los demás.
     let campos: Vec<Campo> = nombres
         .iter()
         .filter(|(slug, _)| slug != dimension_de_servidor)
@@ -404,6 +408,7 @@ async fn evaluar_formato(
             slug: slug.clone(),
             nombre: nombre.clone(),
         })
+        .filter(|campo| venta_autos::formato_datos::es_campo_de_fecha(campo))
         .collect();
     let desde = homologacion::datos::primer_dia_del_mes(hoy);
     let (observaciones, incompletos, peticiones) = datos::observaciones(

@@ -142,3 +142,10 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Descripción:** Igual que prefijos, el servidor es todo o nada: **10** si todo lo evaluado cumple y **5** si algo falla, sin importar cuántas dimensiones o VIN fallen. Aplica a Homologación, Nulls o *NA e Información duplicada (antes era proporcional). El DMS y el cubo siguen siendo promedio. Reemplaza lo proporcional de los puntos 9 y 10.
 - **Todos los criterios:** Formato de datos e Información negativa o positiva también pasaron a 10 o 5. Ahora los siete criterios califican al servidor igual: 10 si todo cumple, 5 si algo falla.
 - **Pruebas:** 143 pasan.
+
+## 13. Formato de datos: solo los campos FECHA
+
+- **Fecha:** 2026-12-11 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** El criterio de formato de datos solo revisa los campos cuyo nombre contiene «FECHA». Cada uno debe traer una fecha AAAA-MM-DD o el valor por defecto 1900-01-01. Los demás campos ya no se revisan, así que nulos, vacíos y *NA en otros campos no bajan la calificación. El servidor vale 10 si todos sus campos de fecha cumplen y 5 si alguno falla.
+- **Pruebas:** 144 pasan.
