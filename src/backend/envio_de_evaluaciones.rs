@@ -173,11 +173,15 @@ mod pruebas {
             nombre: "Venta Autos".into(),
             dia_evaluado: "2026/12/09".into(),
             fecha_esperada: "2026/12/08".into(),
+            tiempo_de_evaluacion: None,
+            tiempo_ms: None,
             criterios: vec![CriterioDelArchivo {
                 criterio: "Homologación".into(),
                 calificacion: Some(8.0),
                 motivo: "NA en 2 dimensiones.".into(),
                 regla: "Cada dimensión debe tener 0 filas con NA.".into(),
+                tiempo_ms: None,
+                tiempo_de_evaluacion: None,
                 dms: vec![DmsDelArchivo { dms: "BPRO".into(), calificacion: Some(8.0), servidores: vec![] }],
             }],
         }

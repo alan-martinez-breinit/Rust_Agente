@@ -29,14 +29,14 @@ const SIN_SERVIDOR: &str = "(sin servidor)";
 const SIN_DMS: &str = "(sin DMS)";
 
 /// Un campo del cubo: slug y nombre en Artus.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Campo {
     pub slug: String,
     pub nombre: String,
 }
 
 /// Un valor leído: servidor, campo y valor (`None` si llega nulo).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Observacion {
     pub servidor: String,
     pub campo: Campo,

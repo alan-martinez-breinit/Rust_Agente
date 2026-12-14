@@ -36,7 +36,7 @@ const SIN_DATO: &str = "(sin dato)";
 const EJEMPLOS: usize = 10;
 
 /// Una fila de la consulta: servidor, VIN, sucursal, compañía, tipo de venta y unidades.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FilaDeUnidades {
     pub servidor: Option<String>,
     pub vin: Option<String>,

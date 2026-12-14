@@ -1,6 +1,7 @@
 //! Fechas del criterio: hoy en México y día hábil anterior.
 
 use chrono::{Datelike, Days, FixedOffset, NaiveDate, Utc, Weekday};
+use std::collections::BTreeSet;
 
 /// Formato del `dia` del cubo (`AAAA/MM/DD`).
 const FORMATO_DIA: &str = "%Y/%m/%d";
@@ -63,4 +64,52 @@ mod pruebas {
         assert_eq!(leer_dia("2026-12-07"), None);
         assert_eq!(leer_dia("sin fecha"), None);
     }
+}
+
+
+/// Ajusta la fecha esperada de "información actualizada" según movimiento real (regla fin de semana).
+///
+/// Regla (cuando hoy es lunes):
+/// - Si domingo tuvo movimiento => fecha esperada = domingo.
+/// - Si domingo no tuvo movimiento pero sábado sí => fecha esperada = sábado.
+/// - Si domingo y sábado no tuvieron movimiento pero viernes sí => fecha esperada = viernes.
+/// - En otro caso, se conserva la fecha esperada de calendario.
+pub fn ajustar_fecha_esperada_por_movimiento(
+    fecha_esperada: NaiveDate,
+    hoy: NaiveDate,
+    dias_con_movimiento: &BTreeSet<NaiveDate>,
+) -> NaiveDate {
+    // Caso explícito lunes (regla de negocio).
+    if hoy.weekday() == Weekday::Mon {
+        let domingo = hoy - Days::new(1);
+        let sabado = hoy - Days::new(2);
+        let viernes = hoy - Days::new(3);
+        if dias_con_movimiento.contains(&domingo) {
+            return domingo;
+        }
+        if dias_con_movimiento.contains(&sabado) {
+            return sabado;
+        }
+        if dias_con_movimiento.contains(&viernes) {
+            return viernes;
+        }
+        return fecha_esperada;
+    }
+
+    // Caso general: si el día esperado no tuvo movimiento (inhábil/sin registros),
+    // retroceder a un día previo con movimiento. Si hubo registros, no ajustar.
+    if dias_con_movimiento.contains(&fecha_esperada) {
+        return fecha_esperada;
+    }
+    let mut candidato = fecha_esperada;
+    for _ in 0..3 {
+        candidato = candidato - Days::new(1);
+        if candidato.weekday() == Weekday::Sun {
+            candidato = candidato - Days::new(1);
+        }
+        if dias_con_movimiento.contains(&candidato) {
+            return candidato;
+        }
+    }
+    fecha_esperada
 }

@@ -20,7 +20,7 @@ pub const SLUG_DEL_CUBO: &str = "venta-autos";
 pub const DIMENSION_DEL_DIA: &str = "dia";
 
 /// Dimensiones del cubo que se está leyendo, tal como las tiene Artus para ese cliente.
-static DIMENSIONES_DEL_CUBO: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static DIMENSIONES_DEL_CUBO: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 
 /// Nombres alternos de una dimensión según el cubo: el primero que exista en el cubo gana.
 /// Así «companias» y «compania», o «nuevousado» y «nuevo-usado», leen la misma dimensión en cada cliente.
@@ -29,24 +29,132 @@ const ALTERNOS: [(&str, &[&str]); 2] = [
     ("nuevousado", &["nuevousado", "nuevo-usado"]),
 ];
 
-/// Guarda las dimensiones del cubo que se va a leer (se llama al cargar el esquema de cada cliente).
-pub fn fijar_dimensiones_del_cubo(dimensiones: &[String]) {
+/// Nombres que Artus muestra para una dimensión (sin acentos y en minúsculas), por si el slug del cubo es otro.
+/// Ej.: la dimensión de compañías se llama «Compañía» en el cubo de algunos clientes.
+const POR_NOMBRE: [(&str, &[&str]); 1] = [("companias", &["compania", "companias"])];
+
+/// Dimensión de compañía de cada cliente, según la rúbrica de homologación. El cubo la llama «compania»,
+/// «companias» o «razon social» (slug «razon-social») según el cliente.
+const COMPANIA_POR_CLIENTE: &[(&str, &str)] = &[
+    ("ACASA", "compania"),
+    ("ADC", "companias"),
+    ("AUTOPOLIS", "razon-social"),
+    ("AUTOSUR", "razon-social"),
+    ("BOURS", "companias"),
+    ("BRAVO", "razon-social"),
+    ("CAJEME", "companias"),
+    ("CARMEN", "companias"),
+    ("CAMPECHANA", "companias"),
+    ("CESLO", "compania"),
+    ("CHARUR", "compania"),
+    ("CHESA", "razon-social"),
+    ("CHEVRIO", "companias"),
+    ("CONTINENTAL", "companias"),
+    ("CR3", "companias"),
+    ("DIFRENOSA", "companias"),
+    ("FAME", "compania"),
+    ("GASME", "compania"),
+    ("GOCAR", "companias"),
+    ("GPA", "companias"),
+    ("GRUPO_CAR", "companias"),
+    ("GRUPO_M", "razon-social"),
+    ("GRUPO_RIO", "companias"),
+    ("HONDA_TEC", "companias"),
+    ("HUERPEL", "razon-social"),
+    ("PEREGRINA", "compania"),
+    ("PLASCENCIA_I", "compania"),
+    ("PLASCENCIA_II", "compania"),
+    ("REFRAN", "compania"),
+    ("SONI", "companias"),
+    ("SUNROAD", "companias"),
+    ("TERSA", "companias"),
+    ("VANGUARDIA", "companias"),
+    ("ZAMA", "razon-social"),
+    ("ZIGA", "razon-social"),
+    ("ZMOTORS", "compania"),
+];
+
+/// Slug de la compañía del cliente que se está evaluando (`None` si el cliente no está en la tabla).
+static COMPANIA_DEL_CLIENTE: RwLock<Option<String>> = RwLock::new(None);
+
+/// Fija la dimensión de compañía del cliente que se va a evaluar, según la tabla de la rúbrica.
+pub fn fijar_compania_del_cliente(identificador: &str) {
+    let slug = COMPANIA_POR_CLIENTE
+        .iter()
+        .find(|(cliente, _)| cliente.eq_ignore_ascii_case(identificador))
+        .map(|(_, slug)| slug.to_string());
+    if let Ok(mut guardado) = COMPANIA_DEL_CLIENTE.write() {
+        *guardado = slug;
+    }
+}
+
+/// Guarda las dimensiones del cubo que se va a leer, como (slug, nombre) del esquema de cada cliente.
+pub fn fijar_dimensiones_del_cubo(dimensiones: &[(String, String)]) {
     if let Ok(mut guardadas) = DIMENSIONES_DEL_CUBO.write() {
         *guardadas = dimensiones.to_vec();
     }
 }
 
-/// El nombre con el que el cubo actual conoce a una dimensión. Si no hay alterno, se devuelve tal cual.
+/// El nombre con el que el cubo actual conoce a una dimensión. Primero busca por slug (alternos); si ninguno
+/// existe, busca la dimensión cuyo nombre en Artus coincide (p. ej. «Compañía»). Si no encuentra nada, devuelve
+/// el nombre canónico tal cual.
 pub fn slug_en_cubo(canonico: &str) -> String {
     let Ok(dimensiones) = DIMENSIONES_DEL_CUBO.read() else {
         return canonico.to_string();
     };
+    // La compañía del cliente, según la rúbrica, manda si el cubo la trae con ese slug.
+    if canonico == "companias" {
+        if let Ok(compania) = COMPANIA_DEL_CLIENTE.read() {
+            if let Some(slug) = compania.as_deref() {
+                if dimensiones.iter().any(|(existente, _)| existente == slug) {
+                    return slug.to_string();
+                }
+            }
+        }
+    }
     if let Some((_, alternos)) = ALTERNOS.iter().find(|(nombre, _)| *nombre == canonico) {
-        if let Some(existente) = alternos.iter().find(|alterno| dimensiones.iter().any(|d| d == *alterno)) {
+        if let Some(existente) = alternos.iter().find(|alterno| dimensiones.iter().any(|(slug, _)| slug == *alterno)) {
             return existente.to_string();
         }
     }
+    if let Some((_, nombres)) = POR_NOMBRE.iter().find(|(nombre, _)| *nombre == canonico) {
+        if let Some((slug, _)) = dimensiones.iter().find(|(_, nombre)| nombres.contains(&sin_acentos(nombre).as_str())) {
+            return slug.clone();
+        }
+    }
     canonico.to_string()
+}
+
+/// Las dimensiones de `pedidas` que el cubo no tiene, cada una con el nombre que le da el esquema de ese cliente
+/// (ver [`slug_en_cubo`]). Los criterios que leen las columnas por posición no deben descartar una dimensión que falta:
+/// las siguientes se correrían un lugar. Con esta lista se avisa cuál falta y el criterio queda sin evaluar.
+pub fn dimensiones_que_faltan(pedidas: &[&str], del_cubo: &[String]) -> Vec<String> {
+    pedidas
+        .iter()
+        .filter(|canonico| {
+            let real = slug_en_cubo(canonico);
+            !del_cubo.iter().any(|existente| *existente == real)
+        })
+        .map(|canonico| canonico.to_string())
+        .collect()
+}
+
+/// Minúsculas y sin acentos ni ñ, para comparar nombres de Artus («Compañía» → «compania»).
+fn sin_acentos(texto: &str) -> String {
+    texto
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' => 'a',
+            'é' => 'e',
+            'í' => 'i',
+            'ó' => 'o',
+            'ú' | 'ü' => 'u',
+            'ñ' => 'n',
+            otro => otro,
+        })
+        .collect()
 }
 /// Indicador de unidades vendidas netas.
 pub const INDICADOR_DE_UNIDADES: &str = "uds-vendidas";
@@ -211,7 +319,7 @@ fn slugs_de(lista: Option<&Value>) -> Vec<String> {
 }
 
 /// Lo que se vio de un servidor en la ventana: sus días con unidades (`AAAA/MM/DD`, sin repetir) y sus unidades netas.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActividadDeServidor {
     pub dias: Vec<String>,
     pub unidades: i64,
@@ -376,6 +484,41 @@ export const Cubos = {
         assert_eq!(cubos[0].clave, 30003);
         assert_eq!(cubos[0].slug, "venta-autos");
         assert_eq!(cubos[1].nombre, "Cxc");
+    }
+
+    #[test]
+    fn la_dimension_de_companias_se_resuelve_por_su_nombre_en_artus() {
+        // Este cubo no trae «companias» ni «compania», pero su dimensión se llama «Compañía».
+        fijar_dimensiones_del_cubo(&[("dia".into(), "Día".into()), ("compania-cliente".into(), "Compañía".into())]);
+        assert_eq!(slug_en_cubo("companias"), "compania-cliente");
+        // Con el slug alterno, gana ese slug.
+        fijar_dimensiones_del_cubo(&[("compania".into(), "Compañía".into())]);
+        assert_eq!(slug_en_cubo("companias"), "compania");
+        // Sin nada que coincida, se devuelve el nombre canónico.
+        fijar_dimensiones_del_cubo(&[("dia".into(), "Día".into())]);
+        assert_eq!(slug_en_cubo("companias"), "companias");
+        // La tabla de la rúbrica manda: AUTOSUR usa «razon-social» para su compañía.
+        fijar_dimensiones_del_cubo(&[("dia".into(), "Día".into()), ("razon-social".into(), "Razon Social".into())]);
+        fijar_compania_del_cliente("AUTOSUR");
+        assert_eq!(slug_en_cubo("companias"), "razon-social");
+        // ACASA usa «compania», pero este cubo no la trae: se cae a «companias» como antes.
+        fijar_compania_del_cliente("ACASA");
+        assert_eq!(slug_en_cubo("companias"), "companias");
+        fijar_compania_del_cliente("");
+
+        // Una dimensión con otro nombre en el cubo NO falta («companias» → «razon-social», «nuevousado» → «nuevo-usado»);
+        // solo falta la que el cubo no trae con ningún nombre. Descartarla corría las columnas siguientes.
+        fijar_dimensiones_del_cubo(&[
+            ("servidor".into(), "Servidor".into()),
+            ("razon-social".into(), "Razon Social".into()),
+            ("nuevo-usado".into(), "Nuevo Usado".into()),
+            ("sucursal".into(), "Sucursal".into()),
+        ]);
+        fijar_compania_del_cliente("AUTOSUR");
+        let del_cubo: Vec<String> = ["servidor", "razon-social", "nuevo-usado", "sucursal"].iter().map(|s| s.to_string()).collect();
+        let pedidas = ["servidor", "companias", "sucursal", "nuevousado", "vin"];
+        assert_eq!(dimensiones_que_faltan(&pedidas, &del_cubo), vec!["vin".to_string()]);
+        fijar_compania_del_cliente("");
     }
 
     #[test]

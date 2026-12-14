@@ -19,11 +19,55 @@ use crate::venta_autos::informacion_negativa_positiva::{
 
 /// Carpeta de salida, relativa al directorio de trabajo.
 const CARPETA_DE_SALIDA: [&str; 2] = ["evaluaciones", "venta autos"];
+fn ser_calificacion_opt<S>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match v {
+        None => s.serialize_none(),
+        Some(n) => {
+            let n = piso_calificacion(*n);
+            ser_calificacion_f64(&n, s)
+        }
+    }
+}
+
+fn ser_calificacion_f64<S>(n: &f64, s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let n = *n;
+    if (n - n.round()).abs() < 1e-9 {
+        s.serialize_i64(n.round() as i64)
+    } else {
+        s.serialize_f64(((n * 100.0).round()) / 100.0)
+    }
+}
+
+fn piso_calificacion(n: f64) -> f64 {
+    n.max(5.0)
+}
+fn piso_calificacion_opt(n: Option<f64>) -> Option<f64> {
+    n.map(piso_calificacion)
+}
+
 
 #[derive(Serialize)]
 pub struct ArchivoDelCliente {
     pub cliente: String,
+    /// Cuánto tardó evaluar el cliente: segundos y, entre paréntesis, 00:00:00 (ver [`formato_de_tiempo`]).
+    pub tiempo_de_evaluacion: String,
     pub cubo: CuboDelArchivo,
+}
+
+/// Tiempo de evaluación para el JSON: los segundos completos y, entre paréntesis, la misma duración como 00:00:00.
+/// Ej.: `312 s (00:05:12)`.
+pub fn formato_de_tiempo(duracion: std::time::Duration) -> String {
+    let total = duracion.as_secs();
+    let horas = total / 3600;
+    let minutos = (total % 3600) / 60;
+    let segundos = total % 60;
+    format!("{total} s ({horas:02}:{minutos:02}:{segundos:02})")
 }
 
 #[derive(Serialize)]
@@ -31,6 +75,11 @@ pub struct CuboDelArchivo {
     pub nombre: String,
     pub dia_evaluado: String,
     pub fecha_esperada: String,
+    /// Tiempo total de evaluación del cubo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiempo_de_evaluacion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiempo_ms: Option<u128>,
     pub criterios: Vec<CriterioDelArchivo>,
 }
 
@@ -38,10 +87,17 @@ pub struct CuboDelArchivo {
 pub struct CriterioDelArchivo {
     pub criterio: String,
     /// `None` (sin nota) si ningún DMS del criterio tiene nota, p. ej. prefijos sin clientes que evaluar.
+    #[serde(serialize_with = "ser_calificacion_opt")]
     pub calificacion: Option<f64>,
     pub motivo: String,
     /// La regla que se aplicó, en una frase (p. ej. «Cada dimensión debe tener 0 filas con NA.»).
     pub regla: String,
+    /// Tiempo que tardó en evaluarse este criterio (milisegundos).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiempo_ms: Option<u128>,
+    /// Tiempo legible del criterio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiempo_de_evaluacion: Option<String>,
     pub dms: Vec<DmsDelArchivo>,
 }
 
@@ -49,6 +105,7 @@ pub struct CriterioDelArchivo {
 pub struct DmsDelArchivo {
     pub dms: String,
     /// `None` si ningún servidor del DMS tiene nota en el criterio.
+    #[serde(serialize_with = "ser_calificacion_opt")]
     pub calificacion: Option<f64>,
     pub servidores: Vec<ServidorDelArchivo>,
 }
@@ -58,6 +115,7 @@ pub struct DmsDelArchivo {
 pub struct ServidorDelArchivo {
     pub servidor: String,
     /// `None` si el servidor no tuvo datos para el criterio: no se califica y no cuenta en el promedio del DMS.
+    #[serde(serialize_with = "ser_calificacion_opt")]
     pub calificacion: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ultimo_dia: Option<String>,
@@ -195,8 +253,11 @@ pub fn completar_servidores_sin_registros(
             let dms = &mut criterio.dms[indice];
             dms.calificacion = promedio_de_notas(dms.servidores.iter().map(|servidor| servidor.calificacion));
         }
-        if let Some(criterio_nuevo) = promedio_de_notas(criterio.dms.iter().map(|dms| dms.calificacion)) {
-            criterio.calificacion = Some(criterio_nuevo);
+        // Información actualizada es todo o nada: un servidor sin nota no cambia el resultado del criterio.
+        if criterio.criterio != "Información actualizada" {
+            if let Some(criterio_nuevo) = promedio_de_notas(criterio.dms.iter().map(|dms| dms.calificacion)) {
+                criterio.calificacion = Some(criterio_nuevo);
+            }
         }
     }
     total
@@ -215,7 +276,15 @@ mod pruebas {
     }
 
     fn criterio(nombre: &str, dms: Vec<DmsDelArchivo>) -> CriterioDelArchivo {
-        CriterioDelArchivo { criterio: nombre.to_string(), calificacion: Some(0.0), motivo: "Motivo.".to_string(), regla: "Regla de prueba.".to_string(), dms }
+        CriterioDelArchivo {
+            criterio: nombre.to_string(),
+            calificacion: Some(0.0),
+            motivo: "Motivo.".to_string(),
+            regla: "Regla de prueba.".to_string(),
+            tiempo_ms: None,
+            tiempo_de_evaluacion: None,
+            dms,
+        }
     }
 
     fn universo(entradas: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
@@ -297,6 +366,23 @@ mod pruebas {
         assert_eq!(agregados, 0);
         assert_eq!((criterios[0].calificacion, criterios[0].dms[0].calificacion), (Some(6.72), Some(6.72)));
         assert_eq!(criterios[0].motivo, "Motivo.");
+    }
+
+    #[test]
+    fn informacion_actualizada_con_un_servidor_atrasado_sigue_en_minimo_tras_completar() {
+        use crate::venta_autos::informacion_actualizada::{ServidorObservado, informacion_actualizada};
+        let observados = vec![
+            ServidorObservado { servidor: "A".to_string(), dias: vec!["2026/12/07".to_string()], unidades: 5, dms: "BPRO".to_string() },
+            ServidorObservado { servidor: "B".to_string(), dias: vec!["2026/12/01".to_string()], unidades: 5, dms: "BPRO".to_string() },
+        ];
+        let esperado = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).expect("fecha");
+        let veredicto = informacion_actualizada(&observados, esperado);
+        let mut criterios = vec![criterio_de_informacion(&veredicto)];
+
+        completar_servidores_sin_registros(&mut criterios, &universo(&[("BPRO", &["A", "B", "C"])]));
+
+        assert_eq!(criterios[0].calificacion, Some(5.0), "un servidor atrasado deja todo el criterio en mínimo (5)");
+        assert_eq!(criterios[0].dms[0].calificacion, Some(7.5), "el DMS es promedio de servidores (10 y 5 mínimo)");
     }
 
     #[test]
@@ -401,7 +487,7 @@ mod pruebas {
         assert_eq!(a["filas_evaluadas"], 7);
         assert_eq!(a["calificacion"], 10.0);
         assert_eq!(a["al_dia"], true);
-        assert!(json["regla"].as_str().expect("regla").starts_with("Un servidor vale 10"));
+        assert!(json["regla"].as_str().expect("regla").starts_with("Todo o nada"));
     }
 }
 
@@ -412,10 +498,13 @@ pub fn cubo(
     fecha_esperada: NaiveDate,
     criterios: Vec<CriterioDelArchivo>,
 ) -> CuboDelArchivo {
+    let tiempo_ms_total: u128 = criterios.iter().filter_map(|c| c.tiempo_ms).sum();
     CuboDelArchivo {
         nombre: nombre.to_string(),
         dia_evaluado: formato_dia(hoy),
         fecha_esperada: formato_dia(fecha_esperada),
+        tiempo_de_evaluacion: Some(formato_de_tiempo(std::time::Duration::from_millis(tiempo_ms_total.min(u64::MAX as u128) as u64))),
+        tiempo_ms: Some(tiempo_ms_total),
         criterios,
     }
 }
@@ -453,8 +542,10 @@ pub fn marcar_lectura_incompleta(criterio: &mut CriterioDelArchivo, lectura: &st
 /// Criterio «Información actualizada»: cubo → criterio → DMS → servidores.
 pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelArchivo {
     CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
         criterio: "Información actualizada".to_string(),
-        regla: "Un servidor vale 10 si su último día con unidades llega al día hábil anterior o después; si no llega, vale 5.".to_string(),
+        regla: "Todo o nada: el criterio vale 10 solo si todos sus servidores tienen su último día con unidades en el día hábil anterior o después. Con uno que no llega, vale 5 (calificación mínima). Un servidor sin información en la ventana no se califica y su nota dice su última fecha de información.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -462,15 +553,16 @@ pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelA
             .iter()
             .map(|dms| DmsDelArchivo {
                 dms: dms.dms.clone(),
-                calificacion: Some(dms.calificacion),
+                calificacion: dms.calificacion,
                 servidores: dms
                     .servidores
                     .iter()
                     .map(|servidor| ServidorDelArchivo {
                         ultimo_dia: servidor.ultimo_dia.map(formato_dia),
-                        al_dia: Some(servidor.al_dia),
-                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
-                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
+                        al_dia: servidor.calificacion.map(|_| servidor.al_dia),
+                        filas_evaluadas: servidor.calificacion.map(|_| Some(servidor.filas_evaluadas)),
+                        nota: servidor.nota.clone(),
+                        ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
             })
@@ -481,6 +573,8 @@ pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelA
 /// Criterio «Homologación»: cubo → criterio → DMS → servidores → ítems.
 pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDelArchivo {
     CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
         criterio: "Homologación".to_string(),
         regla: "Cada dimensión debe tener 0 filas con NA (texto «NA» o «N/A»). Solo se evalúan las filas con unidades distintas de 0. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
         calificacion: Some(veredicto.calificacion),
@@ -509,6 +603,8 @@ pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDe
 /// Criterio «Información duplicada»: cubo → criterio → DMS → servidores → grupos duplicados.
 pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArchivo {
     CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
         criterio: "Información duplicada".to_string(),
         regla: "Un VIN por sucursal y compañía, sin Intercambio, no debe sumar más de 1 unidad. Las filas sin VIN no se evalúan; un VIN «NA» sí se agrupa. El servidor vale 10 si ningún VIN se repite y 5 si alguno sí.".to_string(),
         calificacion: Some(veredicto.calificacion),
@@ -538,8 +634,10 @@ pub fn criterio_de_duplicados(veredicto: &VeredictoDuplicados) -> CriterioDelArc
 /// Criterio «Información negativa o positiva»: cubo → criterio → DMS → servidores → compañías.
 pub fn criterio_de_negativa_o_positiva(veredicto: &VeredictoNegativaPositiva) -> CriterioDelArchivo {
     CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
         criterio: "Información negativa o positiva".to_string(),
-        regla: "La cancelación máxima por compañía es 10 % de sus unidades netas. El servidor vale 10 si todas las compañías cumplen y 5 si alguna no.".to_string(),
+        regla: "Cancelaciones ÷ Total de unidades vendidas netas (todos los movimientos), sin signo: por compañía no debe pasar del 10 %, con tope de 100 %. El servidor vale 10 si todas las compañías cumplen y 5 si alguna no.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -553,6 +651,7 @@ pub fn criterio_de_negativa_o_positiva(veredicto: &VeredictoNegativaPositiva) ->
                     .iter()
                     .map(|servidor| ServidorDelArchivo {
                         companias: Some(servidor.companias.clone()),
+                        nota: Some(servidor.nota.clone()),
                         filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
                         ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
@@ -565,6 +664,8 @@ pub fn criterio_de_negativa_o_positiva(veredicto: &VeredictoNegativaPositiva) ->
 /// Criterio «Nulls, NA o vacíos»: cubo → criterio → DMS → servidores → ítems.
 pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
         criterio: "Nulls, NA o vacíos".to_string(),
         regla: "Cada dimensión debe tener 0 filas con nulo, vacío, «NULL» o *NA; Nuevo/usado solo «AUTOS NUEVOS» o «AUTOS USADOS». Solo se evalúan las filas con unidades distintas de 0. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
         calificacion: Some(veredicto.calificacion),
@@ -593,6 +694,8 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
 /// Criterio «Formato de datos»: cubo → criterio → DMS → servidores → campos.
 pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
         criterio: "Formato de datos".to_string(),
         regla: "Solo se revisan los campos cuyo nombre contiene FECHA: deben traer una fecha AAAA-MM-DD o 1900-01-01. El servidor vale 10 si todos cumplen y 5 si alguno no.".to_string(),
         calificacion: Some(veredicto.calificacion),
@@ -621,6 +724,8 @@ pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredi
 /// Criterio «Prefijos en claves de Clientes»: cubo → criterio → DMS → servidores, con la nota de cada servidor.
 pub fn criterio_de_prefijos(veredicto: &crate::venta_autos::prefijos_claves::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
         criterio: "Prefijos en claves de Clientes".to_string(),
         regla: "Todos los clientes del mes de un servidor deben traer prefijo en su clave (antes del guion; en SUNROAD, después). Si uno no lo trae, el servidor vale 5.".to_string(),
         calificacion: veredicto.calificacion,
@@ -662,4 +767,17 @@ pub fn guardar(cliente: &str, archivo: &ArchivoDelCliente) -> Result<PathBuf, St
     fs::write(&ruta, contenido)
         .map_err(|error| format!("no se pudo escribir '{}': {error}", ruta.display()))?;
     Ok(ruta)
+}
+
+#[cfg(test)]
+mod pruebas_de_tiempo {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn el_tiempo_trae_segundos_y_hora_entre_parentesis() {
+        assert_eq!(formato_de_tiempo(Duration::from_secs(0)), "0 s (00:00:00)");
+        assert_eq!(formato_de_tiempo(Duration::from_secs(312)), "312 s (00:05:12)");
+        assert_eq!(formato_de_tiempo(Duration::from_secs(3725)), "3725 s (01:02:05)");
+    }
 }

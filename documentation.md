@@ -149,3 +149,122 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Quién lo hizo:** alan-martinez-breinit (con Claude)
 - **Descripción:** El criterio de formato de datos solo revisa los campos cuyo nombre contiene «FECHA». Cada uno debe traer una fecha AAAA-MM-DD o el valor por defecto 1900-01-01. Los demás campos ya no se revisan, así que nulos, vacíos y *NA en otros campos no bajan la calificación. El servidor vale 10 si todos sus campos de fecha cumplen y 5 si alguno falla.
 - **Pruebas:** 144 pasan.
+
+## 14. Cubos nuevos: carpetas con información actualizada y formato de datos
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Se crearon en `src/` las carpetas de los cubos que faltaban: `inventario_autos/`, `postventa/`, `inventario_refacciones/`, `cxc/`, `finanzas/`, `lealtad_predictivo/`, `objetivo_autos/`, `objetivo_servicios/`, `venta_servicio/` y `venta_vs_inventario/`. Había carpetas vacías que ya existían (`objetivo_autos/`, `objetivo_servicios/`, `venta_servicio_refacciones/` y `lealtad_predicitivo/`) y se llenaron con los mismos criterios. Después se borraron `venta_servicio_refacciones/` y `lealtad_predicitivo/`, por ser el mismo cubo que `venta_servicio/` y que `lealtad_predictivo/`, y también `objetivos/`, creada por error con un nombre genérico. Cada una tiene su `mod.rs` y los dos criterios que se repiten en todos los cubos: `informacion_actualizada/mod.rs` y `formato_datos/` (`mod.rs` y `datos.rs`). Son copias de los criterios de «Venta Autos» con el nombre del cubo cambiado.
+  - **Pendiente por cubo:** `formato_datos/datos.rs` todavía lee el indicador de unidades de Venta Autos (`crate::artus::INDICADOR_DE_UNIDADES`). Hay que cambiarlo por el indicador de cada cubo antes de usarlo; en cubos como CxC o Finanzas probablemente no exista.
+  - **Sin conectar:** los módulos están declarados en `main.rs`, pero la evaluación todavía no los llama, así que el compilador marca su código como no usado.
+- **Pruebas:** `cargo test` pasa 344 (144 anteriores y 200 de las copias de 10 cubos). No se corrió contra Artus.
+
+## 15. Tiempo de evaluación en el JSON
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** El JSON de cada cliente trae el campo `tiempo_de_evaluacion`: los segundos y, entre paréntesis, la misma duración como 00:00:00 (ej. `312 s (00:05:12)`). Se mide desde que empieza la evaluación del cliente hasta justo antes de guardar el archivo. El envío al backend no entra en la medición, porque ocurre después de guardar. El cubo que se envía al backend no cambia.
+- **Pruebas:** `cargo test` pasa 345. Nueva: el formato del tiempo (`salida::pruebas_de_tiempo`).
+
+## 16. Dimensiones con otro nombre y criterios que no tumban al cliente
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Al correr AUTOSUR, la consulta de duplicados falló con `UNKNOWN_DIMENSION` para «companias». Como el error abortaba al cliente, no se guardó su JSON. Se cambió lo siguiente:
+  - La dimensión de compañías también se busca por el nombre que Artus muestra («Compañía»), si el cubo no tiene ni `companias` ni `compania` (`artus::slug_en_cubo`).
+  - Un criterio que falla queda sin nota con el motivo del error (`sin_evaluar`). El resto de los criterios se evalúa y el JSON se guarda igual.
+  - La consola imprime las dimensiones del cubo (`Dimensiones del cubo: slug (nombre), …`) para diagnosticar cubos distintos.
+- **Pruebas:** `cargo test` pasa 346. Nueva: la resolución por nombre (`artus::pruebas`). No se corrió contra Artus; falta confirmar con AUTOSUR.
+
+## 17. Información actualizada: todo o nada por criterio
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Según la rúbrica (punto 1: «Datekey al día hábil anterior, sobre indicador de unidades vendidas netas. Por Servidor (Company)»), con un servidor que no llega al día hábil anterior está mal todo el criterio. Antes el servidor atrasado valía 5 y el criterio era un promedio. Ahora:
+  - Servidor: 10 si su último día con unidades llega al día hábil anterior; 0 si no.
+  - Criterio: 10 solo si todos sus servidores llegan; 0 si alguno no llega (`venta_autos/informacion_actualizada`).
+  - `salida::completar_servidores_sin_registros` ya no vuelve a promediar este criterio, para que no pise el resultado todo o nada.
+  - La regla que sale en el JSON y el motivo dicen lo mismo.
+- **Confirmado:** un servidor sin unidades en los 31 días sigue sin nota y no cuenta como atrasado.
+- **Pendiente:** las copias de este criterio en las carpetas de los otros cubos no se cambiaron.
+- **Pruebas:** `cargo test` pasa 347. Se ajustaron las pruebas de información actualizada y una de `salida`.
+
+## 18. Información actualizada: servidor sin información en la ventana
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Un servidor del DMS sin información en la ventana de revisión (31 días) no se califica y no cuenta para el criterio. Ahora su nota dice su última fecha de información:
+  - Se busca en el último año (366 días). Si tuvo información, la nota trae esa fecha (`Su última fecha de información es AAAA/MM/DD`); si no, dice que no hay información en el último año.
+  - Su `ultimo_dia` queda en el JSON, `calificacion` queda `null` y `nota` explica el caso.
+  - La consulta del último año solo se hace si hay servidores sin información en la ventana. Si falla, se avisa en consola y el criterio sigue sin esos servidores.
+- **Pruebas:** `cargo test` pasa 349. Nuevas: servidor sin información con fecha y sin fecha en el último año.
+
+## 19. Información actualizada: regla nueva en todas las carpetas de cubos
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** La versión de Información actualizada de Venta Autos (todo o nada, y servidor sin información con su última fecha) se copió a las carpetas `informacion_actualizada/mod.rs` de los demás cubos: `cxc`, `finanzas`, `inventario_autos`, `inventario_refacciones`, `lealtad_predictivo`, `objetivo_autos`, `objetivo_servicios`, `postventa`, `venta_servicio` y `venta_vs_inventario`. Solo cambia el nombre del cubo en el encabezado. Con esto se cierra el pendiente de las secciones 17 y 18.
+- **Pruebas:** `cargo test` pasa 379. Las 30 nuevas son las de las diez copias.
+
+## 20. Compañía por cliente (homologación y demás criterios que la leen)
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** La dimensión de compañía no se llama igual en todos los clientes: «compania», «companias» o «razon social» (slug `razon-social`). Según la tabla que me diste, la compañía de cada cliente quedó en `COMPANIA_POR_CLIENTE` (`src/artus.rs`). Al empezar a evaluar un cliente, `fijar_compania_del_cliente` guarda su slug; cuando un criterio pide `companias`, se usa ese slug si el cubo lo trae. Si no lo trae, se sigue con la búsqueda anterior (alternos y nombre «Compañía»).
+  - Con esto AUTOSUR lee su compañía como `razon-social` en homologación, nulos, duplicados y negativa o positiva.
+  - Los criterios de homologación y nulos siguen leyendo compañía, como pide la rúbrica (puntos 2.1 y 5.1).
+- **Decidido:** VIN se queda en la lista de homologación aunque la rúbrica que me diste no lo mencione.
+- **Pendiente:** la regla «Tipo de venta solo Flotilla o Menudeo» (punto 2.4) no está implementada. Y falta decidir si duplicados y negativa dejan de leer compañía.
+- **Pruebas:** `cargo test` pasa 379. La prueba de la tabla está dentro de `artus::pruebas`.
+
+## 21. Venta Servicio y Refacciones: información actualizada sobre Venta ($)
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Se recreó la carpeta `venta_servicio_refacciones` (antes la había quitado como duplicada de `venta_servicio`). Ahora es un cubo aparte: «Venta Servicio y Refacciones» (`VentaServicioYRefacciones`, slug `venta-servicio-y-refacciones`, clave 30008 en Artus). Su información actualizada se mide con el indicador **Venta ($)** (slug `venta`, `$#,##0`), no con unidades.
+  - Dimensiones confirmadas en el esquema de AUTOSUR: `dia` (Día), `servidor` (Servidor) y `razon-social` (Razon Social).
+  - Regla: datekey al día hábil anterior, por servidor (Company), todo o nada. Un servidor sin información en la ventana no se califica y su nota dice su última fecha, igual que en Venta Autos.
+  - `venta_servicio` no cambió.
+- **Pendiente:** la lectura de Artus (`artus::dias_por_servidor`) pide `uds-vendidas` fijo para Venta Autos. Para este cubo tendrá que pedir `venta`, cuando se conecte. La carpeta solo tiene información actualizada; falta formato de datos.
+- **Pruebas:** `cargo test` pasa 391. Las 12 nuevas son las del módulo de `venta_servicio_refacciones`.
+
+## 22. Formato de datos en Venta Servicio y Refacciones; carpetas que faltan
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:**
+  - `venta_servicio_refacciones` ahora tiene también `formato_datos` (`mod.rs` y `datos.rs`), copia del de Venta Autos. Solo cambia la lectura, que pide el indicador `venta` en vez de `uds-vendidas`.
+  - Las carpetas `postventa` y `venta_servicio` ya no están en `src/` y no hay copia en el proyecto ni en Downloads. Para que el proyecto compile, se quitaron de `main.rs` sus declaraciones `mod`. Se borraron a propósito (lo confirmó el usuario), así que no se recrean.
+- **Información actualizada de Venta Autos:** el código en disco ya aplica la regla todo o nada (un servidor sin llegar al día hábil anterior deja el criterio en 0). Se agregó una prueba de todo el recorrido (criterio, completar servidores sin registros y resultado) que lo confirma.
+- **Pruebas:** `cargo test` pasa 357.
+
+## 23. Base temporal del mes: una lectura de Artus y los criterios se evalúan desde ahí
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:**
+  - Antes, cada criterio consultaba a Artus por su cuenta: homologación, nulos, duplicados, negativa o positiva y prefijos leían el mes cada uno.
+  - Ahora, al empezar cada cliente, se hace una sola lectura del mes con las dimensiones que usan esos criterios: servidor, VIN, sucursal, tipo de vehículo, versión, tipo de venta, marca sucursal, clientes, nuevo/usado, tipo de movimiento y compañía (la que corresponde al cliente). Se guarda en memoria como base temporal de la corrida (`lectura::extraer_base` y `activar_base`).
+  - `leer_completa` resuelve desde esa base: proyecta a las dimensiones que pide cada criterio y suma las unidades de cada grupo. Si la base no cubre el periodo o alguna dimensión, consulta a Artus como antes.
+  - La base se borra al empezar cada cliente, para no usar datos de otro.
+  - Sumar es válido porque Artus ya suma las unidades por combinación: sumar los grupos más finos da el mismo total que pedir el grupo grueso.
+- **Lo que no cambia:** información actualizada (ventana de 31 días, por día), la consulta de última fecha de los servidores sin información y formato de datos (una lectura por campo FECHA). Siguen con sus propias lecturas.
+- **Riesgos sin medir:** la lectura única tiene más dimensiones, así que puede cortarse más veces y pedir más páginas. Si pasa, puede costar más que las lecturas separadas. Y si la base queda incompleta, todos los criterios que la usan quedan marcados como incompletos. Hay que comparar el número de `Peticiones de lectura en este cliente` y el JSON contra una corrida anterior.
+- **Pruebas:** `cargo test` pasa 358. Nueva: la proyección suma unidades por grupo y no resuelve lo que la base no trae.
+
+## 24. Nulos: columnas corridas por la extracción en paralelo; negativa o positiva: base del porcentaje
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Nulos y homologación (AUTOSUR salía con 5 y Nuevo/usado en 952 filas):**
+  - **Causa.** La extracción en paralelo de `main.rs` armaba la lista de dimensiones descartando las que no aparecían con ese nombre exacto en el esquema del cubo. En AUTOSUR la compañía se llama `razon-social` (no `companias`) y Nuevo/usado `nuevo-usado` (no `nuevousado`), así que se descartaban y cada columna siguiente se corría un lugar. Las reglas leen cada columna por su posición, así que evaluaban la dimensión equivocada: Nuevo/usado traía «DEMO», «FLOTILLA» (tipo de venta) o VINs (en AUTOPOLIS), y el contexto «Cliente» traía versiones. Homologación leía lo mismo, con las mismas columnas corridas.
+  - **Arreglo.** Se piden siempre todas las dimensiones y en el orden de sus constantes. Un nombre distinto en el cubo ya lo resuelve `artus::slug_en_cubo`. Si el cubo no trae una dimensión con ningún nombre (`artus::dimensiones_que_faltan`), el criterio queda sin evaluar y el mensaje dice cuál falta, en vez de correr las columnas.
+  - Los JSON de AUTOSUR y AUTOPOLIS anteriores a este arreglo tienen nulos y homologación mal evaluados.
+- **Información negativa o positiva:**
+  - **Fórmula (la del usuario, como en la tabla de Artus).** Porcentaje = |cancelaciones| ÷ Total × 100, donde Total es la suma de las unidades de todos los movimientos (unidades vendidas netas) y cancelaciones es la suma de las unidades de «CANCELACION». Ejemplo: Total 80 (FACTURACION 85, CANCELACION −5): −5 ÷ 80 = −0.0625 × 100 = −6.25 × −1 = 6.25 %, no llega al 10 %. Si el resultado es negativo se multiplica por −1; si es positivo, por 1.
+  - **Error mío, corregido.** En una primera versión de este cambio dividí entre la facturación (sin restarle las cancelaciones) porque entendí mal «venta total de unidades netas». Se restauró el Total neto.
+  - **Los 200 %.** Con esa fórmula, 3 facturadas y 2 canceladas dejan un Total de 1 y dan 200 % (Plasencia II, GAC Américas). También daban más de 100 % Continental (BYD Santa Fe, 233 %), Plasencia I (Kumi, 160 % y 144 %), Plasencia II (Ford Nayarit, 122 %) y Refrán (CH Reynosa, 109 %). No es un error de cálculo: la fórmula da eso.
+  - **Tope de 100 %.** Como un porcentaje de cancelación no debe pasar de 100, se muestra 100 % y no cumple. Con Total ≤ 0 y cancelaciones también vale 100 % (p. ej. 1 facturada y 1 cancelada). La nota del servidor dice las unidades reales y lo que daba la fórmula: «Mingsan (2 canceladas de 1 netas = 100 %, la fórmula da 200 %: tope de 100 %)».
+  - **JSON.** Cada servidor trae ahora su `nota` con las compañías que pasan del 10 % y sus unidades, p. ej. «04. Sureste Motriz SA de CV (4 canceladas de 22 netas = 18.18 %)». Cambió el texto de `regla` y de `motivo`. Los campos de cada compañía son los mismos de antes.
+  - La calificación sigue igual: el servidor vale 10 si todas sus compañías cumplen y 5 si alguna no.
+- **Pruebas:** nuevas: el ejemplo de la tabla (6.25 %), el tope de 100 % con la nota, Total en 0, sin cancelaciones, «Cancelacion» en minúsculas, la nota con las unidades, y que `dimensiones_que_faltan` reconoce `razon-social` y `nuevo-usado` como presentes.

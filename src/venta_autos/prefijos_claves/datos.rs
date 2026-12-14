@@ -37,7 +37,7 @@ pub fn dimensiones(dimension_de_servidor: &str) -> [String; 2] {
 }
 
 /// Los clientes del mes con su clave, lo que no se pudo ubicar en el catálogo y si la lectura quedó completa.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClientesConClave {
     pub filas: Vec<FilaDeCliente>,
     pub sin_ubicar: Vec<String>,

@@ -9,7 +9,8 @@
 //! Lo que aun así no cabe se marca como incompleto (`completa: false`) y no se
 //! presenta como si estuviera completo.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::RwLock;
 
 use chrono::NaiveDate;
 use reqwest::{Client, StatusCode};
@@ -54,9 +55,103 @@ struct Consulta<'a> {
     clave_del_cubo: i64,
 }
 
+/// Base temporal de la corrida: una sola lectura del mes con todas las dimensiones que usan los criterios.
+/// Mientras está activa, [`leer_completa`] resuelve cada criterio desde aquí (sumando unidades por grupo) y no
+/// vuelve a consultar Artus.
+pub struct Extraccion {
+    pub desde: NaiveDate,
+    pub hasta: NaiveDate,
+    /// Dimensiones tal como las tiene el cubo (slugs). La primera es la de servidor.
+    pub dimensiones: Vec<String>,
+    pub filas: Vec<Fila>,
+    /// `false` si la lectura de Artus quedó incompleta.
+    pub completa: bool,
+}
+
+static BASE_TEMPORAL: RwLock<Option<Extraccion>> = RwLock::new(None);
+
+/// Hace una sola lectura del periodo con `dimensiones` (slugs del cubo) y la devuelve como base temporal.
+pub async fn extraer_base(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimensiones: &[String],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Extraccion, String> {
+    let referencias: Vec<&str> = dimensiones.iter().map(String::as_str).collect();
+    let lectura = leer_completa_en_red(http, direccion_api, token, clave_del_cubo, &referencias, desde, hasta).await?;
+    Ok(Extraccion {
+        desde,
+        hasta,
+        dimensiones: dimensiones.to_vec(),
+        filas: lectura.filas,
+        completa: lectura.completa,
+    })
+}
+
+/// Deja activa la base temporal de la corrida.
+pub fn activar_base(extraccion: Extraccion) {
+    if let Ok(mut base) = BASE_TEMPORAL.write() {
+        *base = Some(extraccion);
+    }
+}
+
+/// Quita la base temporal. Se llama al empezar cada cliente, para no usar datos de otro.
+pub fn desactivar_base() {
+    if let Ok(mut base) = BASE_TEMPORAL.write() {
+        *base = None;
+    }
+}
+
+/// Lee `dimensiones` entre `desde` y `hasta`. Si la base temporal cubre ese periodo y esas dimensiones, la lectura
+/// sale de ella (sin consultar Artus); si no, se consulta a Artus como antes.
+pub async fn leer_completa(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimensiones: &[&str],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Lectura, String> {
+    if let Some(lectura) = leer_desde_base(dimensiones, desde, hasta) {
+        return Ok(lectura);
+    }
+    leer_completa_en_red(http, direccion_api, token, clave_del_cubo, dimensiones, desde, hasta).await
+}
+
+/// Proyecta la base temporal a `dimensiones` (en ese orden), sumando las unidades de cada grupo. `None` si la base
+/// no cubre el periodo o si falta alguna dimensión.
+fn leer_desde_base(dimensiones: &[&str], desde: NaiveDate, hasta: NaiveDate) -> Option<Lectura> {
+    let base = BASE_TEMPORAL.read().ok()?;
+    let base = base.as_ref()?;
+    if base.desde != desde || base.hasta != hasta {
+        return None;
+    }
+    let slugs: Vec<String> = dimensiones.iter().map(|d| crate::artus::slug_en_cubo(d)).collect();
+    let posiciones: Vec<usize> = slugs
+        .iter()
+        .map(|slug| base.dimensiones.iter().position(|existente| existente == slug))
+        .collect::<Option<_>>()?;
+    let mut grupos: BTreeMap<Vec<Option<String>>, f64> = BTreeMap::new();
+    for fila in &base.filas {
+        let clave: Vec<Option<String>> = posiciones.iter().map(|&p| fila.valores[p].clone()).collect();
+        *grupos.entry(clave).or_insert(0.0) += fila.unidades;
+    }
+    Some(Lectura {
+        filas: grupos
+            .into_iter()
+            .map(|(valores, unidades)| Fila { valores, unidades })
+            .collect(),
+        completa: base.completa,
+    })
+}
+
 /// Lee `dimensiones` entre `desde` y `hasta`. La primera dimensión debe ser la de
 /// servidor: es la que se usa para repartir la lectura cuando Artus la corta.
-pub async fn leer_completa(
+pub async fn leer_completa_en_red(
     http: &Client,
     direccion_api: &str,
     token: &str,
@@ -291,6 +386,32 @@ fn recortar(texto: &str) -> String {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn la_base_temporal_suma_las_unidades_al_proyectar_y_no_resuelve_lo_que_no_cubre() {
+        let mes = NaiveDate::from_ymd_opt(2026, 12, 1).expect("fecha");
+        let hoy = NaiveDate::from_ymd_opt(2026, 12, 14).expect("fecha");
+        activar_base(Extraccion {
+            desde: mes,
+            hasta: hoy,
+            dimensiones: vec!["servidor".to_string(), "vin".to_string()],
+            filas: vec![
+                Fila { valores: vec![Some("A".to_string()), Some("v1".to_string())], unidades: 1.0 },
+                Fila { valores: vec![Some("A".to_string()), Some("v1".to_string())], unidades: -1.0 },
+                Fila { valores: vec![Some("A".to_string()), Some("v2".to_string())], unidades: 2.0 },
+            ],
+            completa: true,
+        });
+        // Proyectar a servidor suma los grupos de cada VIN: +1 −1 +2 => 2 para A.
+        let lectura = leer_desde_base(&["servidor"], mes, hoy).expect("la base cubre el periodo");
+        assert_eq!(lectura.filas.len(), 1);
+        assert_eq!(lectura.filas[0].unidades, 2.0);
+        assert!(lectura.completa);
+        // Otro periodo, o una dimensión que la base no trae, no se resuelve desde aquí.
+        assert!(leer_desde_base(&["servidor"], mes, mes).is_none());
+        assert!(leer_desde_base(&["clientes"], mes, hoy).is_none());
+        desactivar_base();
+    }
 
     #[test]
     fn el_filtro_de_servidor_usa_la_descripcion_exacta() {

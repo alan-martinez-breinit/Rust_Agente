@@ -44,7 +44,7 @@ const SIN_DMS: &str = "(sin DMS)";
 const SIN_CLAVE: &str = "(sin clave)";
 
 /// Lado de la clave donde va el prefijo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Formato {
     /// Prefijo antes del primer guion.
     AlInicio,
@@ -63,7 +63,7 @@ pub fn formato_de_cliente(identificador: &str) -> Formato {
 
 /// Un cliente del mes de un servidor con su clave. Ya viene filtrado: tiene al menos un registro con unidades
 /// distintas de cero. Un mismo cliente puede llegar en varias filas: cuenta una sola vez por servidor y clave.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FilaDeCliente {
     pub servidor: Option<String>,
     pub clave: Option<String>,

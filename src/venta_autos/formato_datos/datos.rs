@@ -24,6 +24,8 @@ const REINTENTOS: u32 = 5;
 
 /// Observaciones de todos los campos dados, los campos que quedaron incompletos y
 /// cuántas peticiones costó.
+/// Lee campos en paralelo (concurrencia limitada) para reducir tiempo de extracción.
+#[allow(dead_code)]
 pub async fn observaciones(
     http: &Client,
     direccion_api: &str,
@@ -34,21 +36,38 @@ pub async fn observaciones(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<(Vec<Observacion>, Vec<String>, usize), String> {
+    use std::sync::Arc;
+    use tokio::task::JoinSet;
+
+    let http = http.clone();
+    let direccion_api = Arc::new(direccion_api.to_string());
+    let token = Arc::new(token.to_string());
+    let dimension_de_servidor = Arc::new(dimension_de_servidor.to_string());
+    let max_concurrencia: usize = 3;
+
     let mut resultado = Vec::new();
     let mut incompletos = Vec::new();
     let mut peticiones = 0usize;
-    for campo in campos {
-        let (pares, exacto, paginas) = pares_de_campo(
-            http,
-            direccion_api,
-            token,
-            clave_del_cubo,
-            dimension_de_servidor,
-            &campo.slug,
-            desde,
-            hasta,
-        )
-        .await?;
+    let mut pendientes = campos.iter().cloned();
+    let mut join_set: JoinSet<Result<(Campo, Vec<(String, Option<String>)>, bool, usize), String>> = JoinSet::new();
+
+    for _ in 0..max_concurrencia {
+        if let Some(campo) = pendientes.next() {
+            let http = http.clone();
+            let direccion_api = direccion_api.clone();
+            let token = token.clone();
+            let dimension_de_servidor = dimension_de_servidor.clone();
+            let slug = campo.slug.clone();
+            let campo2 = campo.clone();
+            join_set.spawn(async move {
+                let (pares, exacto, paginas) = pares_de_campo(&http, &direccion_api, &token, clave_del_cubo, &dimension_de_servidor, &slug, desde, hasta).await?;
+                Ok((campo2, pares, exacto, paginas))
+            });
+        }
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        let (campo, pares, exacto, paginas) = res.map_err(|e| format!("tarea de formato falló: {e}"))??;
         peticiones += paginas;
         if !exacto {
             incompletos.push(campo.slug.clone());
@@ -60,10 +79,24 @@ pub async fn observaciones(
                 valor,
             });
         }
+        if let Some(campo) = pendientes.next() {
+            let http = http.clone();
+            let direccion_api = direccion_api.clone();
+            let token = token.clone();
+            let dimension_de_servidor = dimension_de_servidor.clone();
+            let slug = campo.slug.clone();
+            let campo2 = campo.clone();
+            join_set.spawn(async move {
+                let (pares, exacto, paginas) = pares_de_campo(&http, &direccion_api, &token, clave_del_cubo, &dimension_de_servidor, &slug, desde, hasta).await?;
+                Ok((campo2, pares, exacto, paginas))
+            });
+        }
     }
+
     Ok((resultado, incompletos, peticiones))
 }
 
+#[allow(dead_code)]
 async fn pares_de_campo(
     http: &Client,
     direccion_api: &str,
@@ -143,6 +176,7 @@ async fn pares_de_campo(
 }
 
 /// POST con reintentos ante 429 (demasiadas peticiones).
+#[allow(dead_code)]
 async fn pedir(http: &Client, direccion: &str, token: &str, cuerpo: &Value) -> Result<Value, String> {
     for intento in 1..=REINTENTOS {
         crate::red::pausa().await;
@@ -172,6 +206,7 @@ async fn pedir(http: &Client, direccion: &str, token: &str, cuerpo: &Value) -> R
     Err("la consulta de formato siguió recibiendo 429 tras los reintentos".to_string())
 }
 
+#[allow(dead_code)]
 fn recortar(texto: &str) -> String {
     let texto = texto.trim();
     if texto.chars().count() > 200 {
