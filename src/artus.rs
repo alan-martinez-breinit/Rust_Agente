@@ -16,6 +16,12 @@ use crate::calendario::formato_iso;
 pub const NOMBRE_DEL_CUBO: &str = "VentaAutos";
 /// Identificador corto del cubo en la API.
 pub const SLUG_DEL_CUBO: &str = "venta-autos";
+/// Nombre interno del cubo «Venta Servicio y Refacciones» en el catálogo.
+pub const NOMBRE_DEL_CUBO_DE_SERVICIO: &str = "VentaServicioYRefacciones";
+/// Identificador corto del cubo «Venta Servicio y Refacciones» en la API.
+pub const SLUG_DEL_CUBO_DE_SERVICIO: &str = "venta-servicio-y-refacciones";
+/// Indicador de Venta ($) del cubo de servicio y refacciones.
+pub const INDICADOR_DE_VENTA: &str = "venta";
 /// Dimensión de fecha (el `dia`).
 pub const DIMENSION_DEL_DIA: &str = "dia";
 
@@ -24,14 +30,18 @@ static DIMENSIONES_DEL_CUBO: RwLock<Vec<(String, String)>> = RwLock::new(Vec::ne
 
 /// Nombres alternos de una dimensión según el cubo: el primero que exista en el cubo gana.
 /// Así «companias» y «compania», o «nuevousado» y «nuevo-usado», leen la misma dimensión en cada cliente.
-const ALTERNOS: [(&str, &[&str]); 2] = [
-    ("companias", &["companias", "compania"]),
+const ALTERNOS: [(&str, &[&str]); 3] = [
+    ("companias", &["companias", "compania", "razon-social"]),
     ("nuevousado", &["nuevousado", "nuevo-usado"]),
+    // Unos cubos llaman a la versión del vehículo «version» y otros «version-del-vehiculo». Con el nombre canónico
+    // solo, Homologación y Nulls quedaban sin evaluar en los cubos que usan el slug largo.
+    ("version", &["version", "version-del-vehiculo"]),
 ];
 
 /// Nombres que Artus muestra para una dimensión (sin acentos y en minúsculas), por si el slug del cubo es otro.
 /// Ej.: la dimensión de compañías se llama «Compañía» en el cubo de algunos clientes.
-const POR_NOMBRE: [(&str, &[&str]); 1] = [("companias", &["compania", "companias"])];
+/// La compañía nunca es «company»: ese es el servidor (ver `DIMENSIONES_DE_SERVIDOR`).
+const POR_NOMBRE: [(&str, &[&str]); 1] = [("companias", &["compania", "companias", "razon social"])];
 
 /// Dimensión de compañía de cada cliente, según la rúbrica de homologación. El cubo la llama «compania»,
 /// «companias» o «razon social» (slug «razon-social») según el cliente.
@@ -249,8 +259,18 @@ pub async fn esquema_venta_autos(
     direccion_api: &str,
     token: &str,
 ) -> Result<Option<EsquemaDelCubo>, String> {
+    esquema_del_cubo(http, direccion_api, token, SLUG_DEL_CUBO).await
+}
+
+/// `GET schema.php?cube=<slug>`. `None` si el repositorio no tiene el cubo.
+pub async fn esquema_del_cubo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    slug_del_cubo: &str,
+) -> Result<Option<EsquemaDelCubo>, String> {
     let direccion = format!(
-        "{}/schema.php?cube={SLUG_DEL_CUBO}",
+        "{}/schema.php?cube={slug_del_cubo}",
         direccion_api.trim_end_matches('/')
     );
     let respuesta = http
@@ -345,6 +365,31 @@ pub async fn dias_por_servidor(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<BTreeMap<String, ActividadDeServidor>, String> {
+    dias_por_servidor_con_indicador(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        INDICADOR_DE_UNIDADES,
+        desde,
+        hasta,
+    )
+    .await
+}
+
+/// Igual que [`dias_por_servidor`] pero sobre el indicador que se indique (p. ej. Venta ($) en servicio y refacciones).
+#[allow(clippy::too_many_arguments)]
+pub async fn dias_por_servidor_con_indicador(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    indicador: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<BTreeMap<String, ActividadDeServidor>, String> {
     let direccion = format!("{}/query.php", direccion_api.trim_end_matches('/'));
     let inicio = formato_iso(desde);
     let fin = formato_iso(hasta);
@@ -357,7 +402,7 @@ pub async fn dias_por_servidor(
         let cuerpo = json!({
             "cubeKey": clave_del_cubo,
             "dimensions": [dimension_de_servidor, DIMENSION_DEL_DIA],
-            "indicators": [INDICADOR_DE_UNIDADES],
+            "indicators": [indicador],
             "period": { "key": PERIODO_DIA, "start": inicio, "end": fin },
             "pageSize": TAMANO_DE_PAGINA,
             "currentPage": pagina,
@@ -402,8 +447,8 @@ pub async fn dias_por_servidor(
             .ok_or_else(|| format!("la respuesta no trae la columna «{DIMENSION_DEL_DIA}»"))?;
         let posicion_unidades = columnas
             .iter()
-            .position(|c| *c == INDICADOR_DE_UNIDADES)
-            .ok_or_else(|| format!("la respuesta no trae la columna «{INDICADOR_DE_UNIDADES}»"))?;
+            .position(|c| *c == indicador)
+            .ok_or_else(|| format!("la respuesta no trae la columna «{indicador}»"))?;
 
         if let Some(filas) = carga.pointer("/payload/rows").and_then(Value::as_array) {
             for fila in filas {
@@ -468,6 +513,14 @@ fn recortar(texto: &str) -> String {
 mod pruebas {
     use super::*;
 
+    /// Las pruebas que tocan las dimensiones o la compañía del cliente comparten estado global; sin turno, una
+    /// pisa a la otra y fallan de forma intermitente.
+    static TURNO_GLOBAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn turno() -> std::sync::MutexGuard<'static, ()> {
+        TURNO_GLOBAL.lock().unwrap_or_else(|envenenado| envenenado.into_inner())
+    }
+
     #[test]
     fn extrae_cubos_del_catalogo() {
         let catalogo = "\
@@ -488,6 +541,7 @@ export const Cubos = {
 
     #[test]
     fn la_dimension_de_companias_se_resuelve_por_su_nombre_en_artus() {
+        let _turno = turno();
         // Este cubo no trae «companias» ni «compania», pero su dimensión se llama «Compañía».
         fijar_dimensiones_del_cubo(&[("dia".into(), "Día".into()), ("compania-cliente".into(), "Compañía".into())]);
         assert_eq!(slug_en_cubo("companias"), "compania-cliente");
@@ -497,13 +551,19 @@ export const Cubos = {
         // Sin nada que coincida, se devuelve el nombre canónico.
         fijar_dimensiones_del_cubo(&[("dia".into(), "Día".into())]);
         assert_eq!(slug_en_cubo("companias"), "companias");
+        // Sin estar en la tabla de clientes, «Razón Social» también es la compañía; «company» (servidor) nunca.
+        fijar_compania_del_cliente("");
+        fijar_dimensiones_del_cubo(&[("company".into(), "Company".into()), ("razon-social".into(), "Razón Social".into())]);
+        assert_eq!(slug_en_cubo("companias"), "razon-social");
+        fijar_dimensiones_del_cubo(&[("company".into(), "Company".into())]);
+        assert_eq!(slug_en_cubo("companias"), "companias");
         // La tabla de la rúbrica manda: AUTOSUR usa «razon-social» para su compañía.
         fijar_dimensiones_del_cubo(&[("dia".into(), "Día".into()), ("razon-social".into(), "Razon Social".into())]);
         fijar_compania_del_cliente("AUTOSUR");
         assert_eq!(slug_en_cubo("companias"), "razon-social");
-        // ACASA usa «compania», pero este cubo no la trae: se cae a «companias» como antes.
+        // ACASA usa «compania», pero este cubo no la trae: la compañía es la que sí tenga («razon-social»).
         fijar_compania_del_cliente("ACASA");
-        assert_eq!(slug_en_cubo("companias"), "companias");
+        assert_eq!(slug_en_cubo("companias"), "razon-social");
         fijar_compania_del_cliente("");
 
         // Una dimensión con otro nombre en el cubo NO falta («companias» → «razon-social», «nuevousado» → «nuevo-usado»);
@@ -519,6 +579,19 @@ export const Cubos = {
         let pedidas = ["servidor", "companias", "sucursal", "nuevousado", "vin"];
         assert_eq!(dimensiones_que_faltan(&pedidas, &del_cubo), vec!["vin".to_string()]);
         fijar_compania_del_cliente("");
+    }
+
+    #[test]
+    fn la_version_del_vehiculo_encuentra_el_slug_largo() {
+        let _turno = turno();
+        // El cubo de AUTOPOLIS llama «version-del-vehiculo» a la versión: sin el alterno, Homologación y Nulls
+        // quedaban sin evaluar por «al cubo le faltan dimensiones: version».
+        fijar_dimensiones_del_cubo(&[("version-del-vehiculo".into(), "Version del Vehiculo".into())]);
+        assert_eq!(slug_en_cubo("version"), "version-del-vehiculo");
+        assert!(dimensiones_que_faltan(&["version"], &["version-del-vehiculo".to_string()]).is_empty());
+        // Si el cubo sí trae «version», se queda con ese.
+        fijar_dimensiones_del_cubo(&[("version".into(), "Versión".into()), ("version-del-vehiculo".into(), "Version del Vehiculo".into())]);
+        assert_eq!(slug_en_cubo("version"), "version");
     }
 
     #[test]

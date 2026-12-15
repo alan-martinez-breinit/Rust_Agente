@@ -1,5 +1,6 @@
 mod almacen_temporal;
 mod artus;
+mod base_ancha;
 mod auth;
 mod backend;
 mod cache;
@@ -88,6 +89,9 @@ async fn main() {
         println!("== {} ==", cliente.identificador);
         if let Err(error) = evaluar_cliente(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
             println!("  ERROR: {error}");
+        }
+        if let Err(error) = evaluar_servicio_y_refacciones(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
+            println!("  ERROR (Venta Servicio y Refacciones): {error}");
         }
         println!();
     }
@@ -214,6 +218,53 @@ async fn evaluar_cliente(
         .filter(|campo| venta_autos::formato_datos::es_campo_de_fecha(campo))
         .collect();
 
+    // ===== Una sola extracción ancha: se consulta Artus una vez y todo se guarda en la BD temporal =====
+    // Los criterios piden sus dimensiones y salen de aquí (con GROUP BY) sin volver a Artus. Si la extracción falla,
+    // cada criterio consulta a Artus por su cuenta, como antes.
+    lectura::desactivar_base();
+    {
+        let mut ancha: Vec<String> = Vec::new();
+        let mut agregar = |slug: &str| {
+            let en_cubo = artus::slug_en_cubo(slug);
+            if esquema.dimensiones.contains(&en_cubo) && !ancha.contains(&en_cubo) {
+                ancha.push(en_cubo);
+            }
+        };
+        agregar(&dimension);
+        for s in slugs_h_ref.iter().chain(slugs_n_ref.iter()) {
+            agregar(s);
+        }
+        for s in venta_autos::informacion_duplicada::datos::dimensiones(&dimension).iter() {
+            agregar(s);
+        }
+        for s in venta_autos::informacion_negativa_positiva::datos::dimensiones(&dimension).iter() {
+            agregar(s);
+        }
+        agregar("clientes");
+        // La clave del cliente viene en la misma fila: el criterio de prefijos sale de aquí sin tocar el catálogo.
+        agregar("clave-cliente");
+        for campo in &campos_fecha {
+            agregar(&campo.slug);
+        }
+        let t = std::time::Instant::now();
+        let p = red::peticiones();
+        match lectura::extraer_base(http, &cliente.direccion_api, &token, esquema.clave, &ancha, &[artus::INDICADOR_DE_UNIDADES], desde_mes, hoy).await {
+            Ok(extraccion) => {
+                let completa = extraccion.completa;
+                let filas = extraccion.filas.len();
+                match lectura::activar_base(extraccion, almacen.ruta()) {
+                    Ok(_) => println!(
+                        "  Extracción ancha: {filas} filas × {} dimensiones en {} ms ({} req){}; los criterios salen de la BD temporal.",
+                        ancha.len(), t.elapsed().as_millis(), red::peticiones().saturating_sub(p),
+                        if completa { "" } else { " · INCOMPLETA (tope de Artus)" }
+                    ),
+                    Err(e) => println!("  Aviso: no se pudo guardar la extracción ancha ({e}); cada criterio consulta a Artus."),
+                }
+            }
+            Err(e) => println!("  Aviso: falló la extracción ancha ({e}); cada criterio consulta a Artus."),
+        }
+    }
+
     // Extracción en paralelo (controlada): todos los datasets a la vez.
     // Reintentos por dataset (3 intentos, backoff) para absorber fallos transitorios.
     macro_rules! reintentar {
@@ -247,12 +298,15 @@ async fn evaluar_cliente(
         async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=reintentar!("negativa_positiva", venta_autos::informacion_negativa_positiva::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy)); println!("  extracción negativa_positiva: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
         async { let t=std::time::Instant::now(); let p=red::peticiones(); let r = if faltan_h.is_empty() { reintentar!("homologación", homologacion::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &slugs_h_ref, desde_mes, hoy)) } else { Err(format!("al cubo le faltan dimensiones: {}", faltan_h.join(", "))) }; println!("  extracción homologacion: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
         async { let t=std::time::Instant::now(); let p=red::peticiones(); let r = if faltan_n.is_empty() { reintentar!("nulls", homologacion::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &slugs_n_ref, desde_mes, hoy)) } else { Err(format!("al cubo le faltan dimensiones: {}", faltan_n.join(", "))) }; println!("  extracción nulls: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
-        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=reintentar!("prefijos", venta_autos::prefijos_claves::datos::clientes_con_clave(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &cliente.identificador, formato_prefijos)); println!("  extracción prefijos: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
+        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r = match lectura::leer_de_la_base(esquema.clave, &[&dimension, "clientes", "clave-cliente"], artus::INDICADOR_DE_UNIDADES, desde_mes, hoy).and_then(|lectura| venta_autos::prefijos_claves::datos::clientes_con_clave_de_la_base(&lectura.filas, formato_prefijos)) { Some(desde_la_base) => Ok(desde_la_base), None => reintentar!("prefijos", venta_autos::prefijos_claves::datos::clientes_con_clave(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &cliente.identificador, formato_prefijos)) }; println!("  extracción prefijos: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
         async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=reintentar!("formato", datos_formato::observaciones(http, &cliente.direccion_api, &token, esquema.clave, &dimension, &campos_fecha, desde_mes, hoy)); println!("  extracción formato: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
     );
     let _ = p0;
 
     let por_servidor = res_por_servidor?;
+
+    // Persistir DMS (viene del backend) en la BD temporal: la evaluación no debe depender de memoria externa.
+    almacen.guardar_json("dms", &serde_json::to_string(&dms_de).map_err(|e| e.to_string())?, true, None)?;
 
     let mut dias_con_movimiento: BTreeSet<NaiveDate> = BTreeSet::new();
     for act in por_servidor.values() {
@@ -358,6 +412,10 @@ async fn evaluar_cliente(
     println!("  Sesión de extracción cerrada: no se harán más consultas a Artus; la evaluación lee solo la BD temporal.");
 
     // ===== Evaluación: cada criterio lee desde la BD temporal (sin API) =====
+
+    // El DMS también se lee de la BD temporal (no de memoria).
+    let dms_de: BTreeMap<String, String> =
+        serde_json::from_str(&almacen.leer_json("dms")?.json).map_err(|e| e.to_string())?;
 
     // Criterio 1
     let t = std::time::Instant::now();
@@ -583,13 +641,350 @@ async fn evaluar_cliente(
         red::peticiones()
     );
 
-    // Limpiar BD temporal
+    // Limpiar BD temporal (primero se cierra la base ancha, que usa el mismo archivo)
+    lectura::desactivar_base();
     let ruta_bd = almacen.ruta().to_path_buf();
     match almacen.borrar() {
         Ok(_) => println!("  BD temporal eliminada: {}", ruta_bd.display()),
         Err(e) => println!("  Aviso: no se pudo eliminar BD temporal {}: {e}", ruta_bd.display()),
     }
 
+    enviar_al_backend(http, backend, &archivo).await;
+    Ok(())
+}
+
+/// Cubo «Venta Servicio y Refacciones»: criterio de información actualizada sobre el indicador de Venta ($).
+/// Todo o nada por servidor (Company): con uno que no llegue al día hábil anterior, el criterio vale 0.
+/// Se guarda en `evaluaciones/venta servicio y refacciones/<CLIENTE>.json`. Aún no se manda al backend: el envío
+/// de este cubo no está definido.
+async fn evaluar_servicio_y_refacciones(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    use venta_servicio_refacciones::informacion_actualizada::{
+        ServidorObservado as ObservadoDeServicio, SinInformacion as SinInformacionDeServicio,
+        informacion_actualizada_con_sin_informacion as actualizada_de_servicio,
+    };
+
+    let inicio = std::time::Instant::now();
+    let token = cliente.iniciar_sesion(http).await?;
+    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
+    let cubos = artus::extraer_cubos(&catalogo);
+    if !cubos.iter().any(|cubo| cubo.nombre == artus::NOMBRE_DEL_CUBO_DE_SERVICIO) {
+        println!("  No tiene el cubo \"Venta Servicio y Refacciones\"; no hay nada que evaluar ahí.");
+        return Ok(());
+    }
+    println!("  Venta Servicio y Refacciones:");
+    let Some(esquema) = artus::esquema_del_cubo(http, &cliente.direccion_api, &token, artus::SLUG_DEL_CUBO_DE_SERVICIO).await?
+    else {
+        return Err("el catálogo trae \"Venta Servicio y Refacciones\" pero el esquema no responde con el cubo".into());
+    };
+    let dimension = esquema
+        .dimension_de_servidor()
+        .ok_or("el cubo de servicio no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .to_string();
+    for requerido in [artus::DIMENSION_DEL_DIA, artus::INDICADOR_DE_VENTA] {
+        let existe = esquema.dimensiones.iter().any(|d| d == requerido)
+            || esquema.indicadores.iter().any(|i| i == requerido);
+        if !existe {
+            return Err(format!("al cubo de servicio le falta \"{requerido}\""));
+        }
+    }
+
+    let peticiones_al_inicio = red::peticiones();
+    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+    let desde = fecha_esperada - Days::new(DIAS_HACIA_ATRAS);
+    let hasta = hoy + Days::new(1);
+    let por_servidor = artus::dias_por_servidor_con_indicador(
+        http,
+        &cliente.direccion_api,
+        &token,
+        esquema.clave,
+        &dimension,
+        artus::INDICADOR_DE_VENTA,
+        desde,
+        hasta,
+    )
+    .await?;
+
+    // Regla de lunes y fin de semana: la fecha esperada se ajusta con los días que tuvieron venta.
+    let mut dias_con_movimiento: BTreeSet<NaiveDate> = BTreeSet::new();
+    for actividad in por_servidor.values() {
+        dias_con_movimiento.extend(actividad.dias.iter().filter_map(|d| calendario::leer_dia(d)));
+    }
+    let fecha_esperada = calendario::ajustar_fecha_esperada_por_movimiento(fecha_esperada, hoy, &dias_con_movimiento);
+    println!("  Fecha esperada efectiva: {fecha_esperada}");
+
+    // Servidores del DMS sin venta en la ventana: no se califican; se busca su última fecha en el último año.
+    let faltantes: Vec<(&String, &String)> = dms_de.iter().filter(|(s, _)| !por_servidor.contains_key(*s)).collect();
+    let historia = if faltantes.is_empty() {
+        BTreeMap::new()
+    } else {
+        artus::dias_por_servidor_con_indicador(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            &dimension,
+            artus::INDICADOR_DE_VENTA,
+            fecha_esperada - Days::new(DIAS_PARA_ULTIMA_FECHA),
+            hasta,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            println!("  Aviso: no se pudo buscar la última fecha de los servidores sin información: {error}");
+            BTreeMap::new()
+        })
+    };
+    let sin_informacion: Vec<SinInformacionDeServicio> = faltantes
+        .into_iter()
+        .map(|(servidor, dms)| SinInformacionDeServicio {
+            servidor: servidor.clone(),
+            dms: dms.clone(),
+            ultimo_dia: historia
+                .get(servidor)
+                .and_then(|a| a.dias.iter().filter_map(|d| calendario::leer_dia(d)).max()),
+        })
+        .collect();
+
+    // Servidores con actividad en la ventana: se reutilizan para partir las lecturas cortadas sin enumerarlos otra vez.
+    let servidores: Vec<String> = por_servidor.keys().cloned().collect();
+    let observados: Vec<ObservadoDeServicio> = por_servidor
+        .into_iter()
+        .map(|(servidor, actividad)| {
+            let dms = dms_de.get(&servidor).cloned().unwrap_or_else(|| "(sin DMS)".to_string());
+            ObservadoDeServicio { servidor, dias: actividad.dias, unidades: actividad.unidades, dms }
+        })
+        .collect();
+    let veredicto = actualizada_de_servicio(&observados, &sin_informacion, fecha_esperada);
+    println!("    Información actualizada (dimensión \"{dimension}\", indicador Venta $):");
+    for dms in &veredicto.dms {
+        println!("      DMS {} -> {}", dms.dms, nota_o_sin_nota(dms.calificacion));
+        for servidor in &dms.servidores {
+            let ultimo = servidor.ultimo_dia.map(|d| d.format("%Y/%m/%d").to_string()).unwrap_or_else(|| "sin fecha válida".to_string());
+            match servidor.calificacion {
+                Some(nota) => {
+                    let estado = if servidor.al_dia { "al día" } else { "ATRASADO" };
+                    println!("        - {}: último día {ultimo} -> {estado} -> {nota:.0}", servidor.servidor);
+                }
+                None => println!("        - {}: sin información en la ventana -> {}", servidor.servidor, servidor.nota.as_deref().unwrap_or("")),
+            }
+        }
+    }
+    println!("    Calificación: {:.2} / 10 · {}", veredicto.calificacion, veredicto.motivo);
+
+    let criterio = con_tiempo(salida::criterio_de_informacion_de_servicio(&veredicto), inicio.elapsed().as_millis());
+
+    // Homologación: seis dimensiones sin NA, sobre Venta ($) del mes. Si falla, queda sin nota y el cliente sigue.
+    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
+    artus::fijar_compania_del_cliente(&cliente.identificador);
+    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+
+    // ===== Los criterios se leen acotados: cada uno pide solo las dimensiones que evalúa y, si una lectura se corta,
+    // se reparte por los servidores ya conocidos (sin extracción ancha). =====
+    let fut_homologacion = async {
+        let t = std::time::Instant::now();
+        let (presentes, omitidas) =
+            venta_servicio_refacciones::homologacion::dimensiones_disponibles(&esquema.dimensiones);
+        let criterio_homologacion = if presentes.is_empty() {
+            sin_evaluar("Homologación", "al cubo le faltan las dimensiones de homologación")
+        } else {
+            match venta_servicio_refacciones::homologacion::filas_de_dimensiones(
+                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &presentes,
+            )
+            .await
+            {
+                Ok((filas, completa)) => {
+                    avisar_si_incompleta("homologación", completa);
+                    let ver = venta_servicio_refacciones::homologacion::homologacion_con_dimensiones(
+                        &filas, &presentes, &omitidas, &dms_de,
+                    );
+                    println!("    Homologación ({} filas, desde {desde_mes}): {:.2} / 10 · {}", filas.len(), ver.calificacion, ver.motivo);
+                    for dms in &ver.dms {
+                        for servidor in &dms.servidores {
+                            println!("        - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                        }
+                    }
+                    let mut c = salida::criterio_de_homologacion(&ver);
+                    if !completa {
+                        salida::marcar_lectura_incompleta(&mut c, "homologación");
+                    }
+                    c
+                }
+                Err(e) => sin_evaluar("Homologación", &e),
+            }
+        };
+        con_tiempo(criterio_homologacion, t.elapsed().as_millis())
+    };
+
+    // Nulos, NA o vacíos: seis dimensiones sobre Venta ($) del mes.
+    let fut_nulos = async {
+        let t = std::time::Instant::now();
+        let mut pedidas_nulos: Vec<&str> = vec![dimension.as_str()];
+        pedidas_nulos.extend(venta_servicio_refacciones::nulls_na_vacios::DIMENSIONES.iter().map(|(slug, _)| *slug));
+        let faltan_nulos = artus::dimensiones_que_faltan(&pedidas_nulos, &esquema.dimensiones);
+        let criterio_nulos = if !faltan_nulos.is_empty() {
+            sin_evaluar("Nulls, NA o vacíos", &format!("al cubo le faltan dimensiones: {}", faltan_nulos.join(", ")))
+        } else {
+            match venta_servicio_refacciones::nulls_na_vacios::filas_por_dimension(
+                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &servidores,
+            )
+            .await
+            {
+                Ok((lecturas, completa)) => {
+                    avisar_si_incompleta("nulos", completa);
+                    let ver = venta_servicio_refacciones::nulls_na_vacios::nulls_por_dimension(&lecturas, &dms_de);
+                    let filas: usize = lecturas.iter().map(|l| l.filas.len()).sum();
+                    println!("    Nulls, NA o vacíos ({} filas por dimensión, desde {desde_mes}): {:.2} / 10 · {}", filas, ver.calificacion, ver.motivo);
+                    for dms in &ver.dms {
+                        for servidor in &dms.servidores {
+                            println!("        - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                        }
+                    }
+                    let mut c = salida::criterio_de_nulls_de_servicio(&ver);
+                    if !completa {
+                        salida::marcar_lectura_incompleta(&mut c, "nulos");
+                    }
+                    c
+                }
+                Err(e) => sin_evaluar("Nulls, NA o vacíos", &e),
+            }
+        };
+        con_tiempo(criterio_nulos, t.elapsed().as_millis())
+    };
+
+    // Formato de datos: campos con FECHA en el nombre, leídos sobre Venta ($) del mes.
+    let fut_formato = async {
+        let t = std::time::Instant::now();
+        let campos_de_fecha: Vec<venta_servicio_refacciones::formato_datos::Campo> = esquema
+            .nombres_de_dimensiones
+            .iter()
+            .filter(|(slug, _)| slug != &dimension)
+            .map(|(slug, nombre)| venta_servicio_refacciones::formato_datos::Campo { slug: slug.clone(), nombre: nombre.clone() })
+            .filter(venta_servicio_refacciones::formato_datos::es_campo_de_fecha)
+            .collect();
+        let criterio_formato = match venta_servicio_refacciones::formato_datos::datos::observaciones(
+            http, &cliente.direccion_api, &token, esquema.clave, &dimension, &campos_de_fecha, desde_mes, hoy,
+        )
+        .await
+        {
+            Ok((observaciones, incompletos, peticiones)) => {
+                let ver = venta_servicio_refacciones::formato_datos::formato_de_datos(&observaciones, &dms_de);
+                println!("    Formato de datos ({} campos de fecha, {} observaciones, {} peticiones, desde {desde_mes}): {:.2} / 10 · {}", campos_de_fecha.len(), observaciones.len(), peticiones, ver.calificacion, ver.motivo);
+                for dms in &ver.dms {
+                    for servidor in &dms.servidores {
+                        println!("        - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                    }
+                }
+                let mut c = salida::criterio_de_formato_de_servicio(&ver);
+                if !incompletos.is_empty() {
+                    println!("    Campos incompletos (tope de 5000 filas): {}", incompletos.join(", "));
+                    salida::marcar_lectura_incompleta(&mut c, "formato de datos");
+                }
+                c
+            }
+            Err(e) => sin_evaluar("Formato de datos", &e),
+        };
+        con_tiempo(criterio_formato, t.elapsed().as_millis())
+    };
+
+    // Prefijos: tres vistas (Clientes y dos de Refacción); toda clave debe traer prefijo antes del primer guion.
+    let fut_prefijos = async {
+        let t = std::time::Instant::now();
+        let criterio_prefijos = if !artus::dimensiones_que_faltan(&["sub-tipo-venta", "tipo-venta-serv-most", "clientes", "refaccion"], &esquema.dimensiones).is_empty() {
+            sin_evaluar("Prefijos en dimensiones claves", "al cubo le faltan dimensiones para las vistas de prefijos")
+        } else {
+            let formato = venta_autos::prefijos_claves::formato_de_cliente(&cliente.identificador);
+            let lecturas = venta_servicio_refacciones::prefijos_claves::leer_vistas(
+                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &cliente.identificador, formato,
+            )
+            .await;
+            let mut leidas = Vec::new();
+            let mut errores = Vec::new();
+            for lectura in lecturas {
+                match lectura {
+                    Ok(l) => leidas.push(l),
+                    Err(e) => errores.push(e),
+                }
+            }
+            if !errores.is_empty() {
+                sin_evaluar("Prefijos en dimensiones claves", &errores.join(" | "))
+            } else {
+                for l in &leidas {
+                    avisar_si_incompleta("prefijos", l.datos.completa);
+                    if !l.datos.sin_ubicar.is_empty() {
+                        println!("  Aviso: {} nombres de «{}» no se encontraron en el catálogo (ej.: {}).", l.datos.sin_ubicar.len(), l.nombre, l.datos.sin_ubicar.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
+                    }
+                }
+                let ver = venta_servicio_refacciones::prefijos_claves::prefijos_de_servicio(&leidas, formato, &dms_de);
+                println!("    Prefijos en claves: {} · {}", match ver.calificacion { Some(n) => format!("{n:.2} / 10"), None => "sin nota".to_string() }, ver.motivo);
+                for dms in &ver.dms {
+                    for servidor in &dms.servidores {
+                        println!("        - {}: {} · {}", servidor.servidor, servidor.calificacion.map(|n| format!("{n:.0}")).unwrap_or_else(|| "sin nota".into()), servidor.nota);
+                    }
+                }
+                let mut c = salida::criterio_de_prefijos_de_servicio(&ver);
+                if leidas.iter().any(|l| !l.datos.completa) {
+                    salida::marcar_lectura_incompleta(&mut c, "prefijos");
+                }
+                c
+            }
+        };
+        con_tiempo(criterio_prefijos, t.elapsed().as_millis())
+    };
+
+    // Información duplicada: Cantidad Ordenes Reparacion Facturadas por compañía, sucursal, folio de orden y de factura.
+    let fut_duplicados = async {
+        let t = std::time::Instant::now();
+        let mut pedidas_dup: Vec<&str> = vec![dimension.as_str()];
+        pedidas_dup.extend(venta_servicio_refacciones::informacion_duplicada::DIMENSIONES);
+        let faltan_dup = artus::dimensiones_que_faltan(&pedidas_dup, &esquema.dimensiones);
+        let criterio_duplicados = if !faltan_dup.is_empty() {
+            sin_evaluar("Información duplicada", &format!("al cubo le faltan dimensiones: {}", faltan_dup.join(", ")))
+        } else if !esquema.indicadores.iter().any(|i| i == venta_servicio_refacciones::informacion_duplicada::INDICADOR) {
+            sin_evaluar("Información duplicada", "al cubo le falta el indicador Cantidad Ordenes Reparacion Facturadas")
+        } else {
+            match venta_servicio_refacciones::informacion_duplicada::filas_de_servidores(
+                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &servidores,
+            )
+            .await
+            {
+                Ok((filas, completa)) => {
+                    avisar_si_incompleta("duplicados", completa);
+                    let ver = venta_servicio_refacciones::informacion_duplicada::duplicados(&filas, &dms_de);
+                    println!("    Información duplicada ({} filas, desde {desde_mes}): {:.2} / 10 · {}", filas.len(), ver.calificacion, ver.motivo);
+                    for dms in &ver.dms {
+                        for servidor in &dms.servidores {
+                            println!("        - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                        }
+                    }
+                    let mut c = salida::criterio_de_duplicados_de_servicio(&ver);
+                    if !completa {
+                        salida::marcar_lectura_incompleta(&mut c, "duplicados");
+                    }
+                    c
+                }
+                Err(e) => sin_evaluar("Información duplicada", &e),
+            }
+        };
+        con_tiempo(criterio_duplicados, t.elapsed().as_millis())
+    };
+
+    let (criterio_homologacion, criterio_nulos, criterio_formato, criterio_prefijos, criterio_duplicados) =
+        tokio::join!(fut_homologacion, fut_nulos, fut_formato, fut_prefijos, fut_duplicados);
+
+    let cubo = salida::cubo("Venta Servicio y Refacciones", hoy, fecha_esperada, vec![criterio, criterio_homologacion, criterio_nulos, criterio_formato, criterio_prefijos, criterio_duplicados]);
+    let archivo = salida::ArchivoDelCliente {
+        cliente: cliente.identificador.clone(),
+        tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
+        cubo,
+    };
+    let ruta = salida::guardar_en(&salida::CARPETA_DE_SERVICIO, &cliente.identificador, &archivo)?;
+    println!("  Archivo guardado: {} ({} peticiones)", ruta.display(), red::peticiones() - peticiones_al_inicio);
+    // Se manda al backend con el nombre del cubo «Venta Servicio y Refacciones» (el backend crea una evaluación por DMS).
     enviar_al_backend(http, backend, &archivo).await;
     Ok(())
 }

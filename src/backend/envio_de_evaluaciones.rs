@@ -26,11 +26,21 @@ const VARIABLE_DE_ENVIO: &str = "ENVIAR_EVALUACIONES";
 /// Lo que se manda: el cliente tal como lo conoce el agente, la cuenta del backend si se
 /// resolvió, y el cubo con sus criterios.
 #[derive(Serialize)]
-struct Solicitud<'a> {
+struct Solicitud<'a, T: Serialize> {
     cliente: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     cuenta: Option<&'a str>,
-    cubo: &'a CuboDelArchivo,
+    cubo: &'a T,
+}
+
+/// El cubo tal como se manda: sin los criterios sin nota (`calificacion: null`). El backend exige un número en cada
+/// criterio y rechazaría toda la evaluación (422) por uno solo sin nota, p. ej. prefijos sin claves que evaluar.
+pub fn cubo_para_enviar(cubo: &CuboDelArchivo) -> Result<serde_json::Value, String> {
+    let mut valor = serde_json::to_value(cubo).map_err(|e| format!("no se pudo preparar el cubo: {e}"))?;
+    if let Some(criterios) = valor.get_mut("criterios").and_then(|c| c.as_array_mut()) {
+        criterios.retain(|criterio| !criterio.get("calificacion").is_some_and(|c| c.is_null()));
+    }
+    Ok(valor)
 }
 
 /// Lo que responde el backend (`201` si creó alguna evaluación, `200` si todas ya existían y las actualizó).
@@ -123,12 +133,13 @@ impl SesionDelBackend {
         cubo: &CuboDelArchivo,
     ) -> Result<EvaluacionGuardada, String> {
         let direccion = format!("{}{RUTA_DE_EVALUACIONES}", self.direccion);
+        let cubo = cubo_para_enviar(cubo)?;
         let respuesta = http
             .post(&direccion)
             .header(ACCEPT, "application/json")
             .header(COOKIE, &self.cookie)
             .timeout(TIEMPO_MAXIMO_DEL_ENVIO)
-            .json(&Solicitud { cliente, cuenta, cubo })
+            .json(&Solicitud { cliente, cuenta, cubo: &cubo })
             .send()
             .await
             .map_err(|error| format!("error de red al enviar la evaluación: {error}"))?;
@@ -197,6 +208,23 @@ mod pruebas {
         assert_eq!(cuerpo["cubo"]["dia_evaluado"], "2026/12/09");
         assert_eq!(cuerpo["cubo"]["criterios"][0]["criterio"], "Homologación");
         assert_eq!(cuerpo["cubo"]["criterios"][0]["dms"][0]["dms"], "BPRO");
+    }
+
+    #[test]
+    fn los_criterios_sin_nota_no_se_mandan() {
+        let mut cubo = cubo_de_prueba();
+        cubo.criterios.push(CriterioDelArchivo {
+            criterio: "Prefijos en dimensiones claves".into(),
+            calificacion: None,
+            motivo: "Sin nota.".into(),
+            regla: "x".into(),
+            tiempo_ms: None,
+            tiempo_de_evaluacion: None,
+            dms: vec![],
+        });
+        let valor = cubo_para_enviar(&cubo).unwrap();
+        let nombres: Vec<&str> = valor["criterios"].as_array().unwrap().iter().map(|c| c["criterio"].as_str().unwrap()).collect();
+        assert_eq!(nombres, ["Homologación"]);
     }
 
     #[test]

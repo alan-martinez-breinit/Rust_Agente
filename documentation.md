@@ -268,3 +268,82 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
   - **JSON.** Cada servidor trae ahora su `nota` con las compañías que pasan del 10 % y sus unidades, p. ej. «04. Sureste Motriz SA de CV (4 canceladas de 22 netas = 18.18 %)». Cambió el texto de `regla` y de `motivo`. Los campos de cada compañía son los mismos de antes.
   - La calificación sigue igual: el servidor vale 10 si todas sus compañías cumplen y 5 si alguna no.
 - **Pruebas:** nuevas: el ejemplo de la tabla (6.25 %), el tope de 100 % con la nota, Total en 0, sin cancelaciones, «Cancelacion» en minúsculas, la nota con las unidades, y que `dimensiones_que_faltan` reconoce `razon-social` y `nuevo-usado` como presentes.
+
+## 25. Venta Servicio y Refacciones: información actualizada y homologación conectadas al agente
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:**
+  - Después de evaluar Venta Autos, el agente evalúa el cubo `VentaServicioYRefacciones` (si el cliente lo tiene) en `main::evaluar_servicio_y_refacciones` y guarda `evaluaciones/venta servicio y refacciones/<CLIENTE>.json`. **No se manda al backend**: el envío de este cubo no está definido.
+  - **Información actualizada:** sobre el indicador Venta ($) (`venta`), por servidor, todo o nada (10 si todos llegan al día hábil anterior, 0 si uno no). Usa la misma regla de lunes y fin de semana y la nota de última fecha para servidores sin información.
+  - **Homologación** (`venta_servicio_refacciones/homologacion`): sin NA en Compañía, Sucursal, Marca sucursal, Clase Tipo Orden, Sub tipo venta y Tipo venta Serv/Most. Solo filas con Venta ($) distinta de 0; servidor 10 o 5; DMS y cubo promedian. Comparte los tipos de resultado con la homologación de Venta Autos. Si el cubo no trae alguna dimensión, queda sin evaluar y el mensaje la nombra.
+  - Para leer Venta ($) se agregaron `artus::esquema_del_cubo`, `artus::dias_por_servidor_con_indicador` y `lectura::leer_completa_con_indicador`; las funciones de Venta Autos siguen igual.
+- **Sin validar con datos reales:** solo pruebas (`cargo test` pasa 370). Falta correrlo con un cliente que tenga el cubo.
+
+## 26. Venta Servicio y Refacciones: información duplicada
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** `venta_servicio_refacciones/informacion_duplicada`. Sobre el indicador Cantidad Ordenes Reparacion Facturadas (`cantidad-ordenes-reparacion-facturadas`), agrupado por compañía, sucursal, folio de orden (`folio-orden-reparacion`) y folio de factura (`folio-factura`); la suma de cada grupo no debe ser mayor a 1. Las filas sin folio de orden o de factura no se pueden agrupar y no se evalúan; un folio «NA» sí se agrupa. Servidor 10 si ningún grupo se repite, 5 si alguno sí; DMS y cubo promedian. La nota cita folios, sucursal y compañía de los grupos repetidos. El JSON trae `ordenes_duplicadas` por servidor. Va en el mismo archivo de Venta Servicio y Refacciones; si al cubo le falta una dimensión o el indicador, queda sin evaluar y lo dice.
+- **Sin validar con datos reales:** solo pruebas.
+
+## 27. Venta Servicio y Refacciones: nulls, NA o vacíos
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** `venta_servicio_refacciones/nulls_na_vacios`. Sobre Venta ($) del mes (filas con venta distinta de 0), por servidor: Compañía, Sucursal, Cliente, Tipo de vehículo, Tipo venta Serv/Most y Sub tipo venta no deben tener nulo, vacío, «NULL» ni `*NA`. Tipo venta Serv/Most solo permite SERVICIO, REFACCIONES, MOSTRADOR y HOJALATERIA; Sub tipo venta solo NA, MANO OBRA, TOT y REFACCION (comparación sin acentos ni mayúsculas). Servidor 10 o 5; DMS y cubo promedian. Reusa los tipos de Venta Autos.
+- **Excepción de Sub tipo venta:** «NA» es válido solo en Venta Servicio y Refacciones. Por eso la homologación de este cubo no cuenta «NA» como error en Sub tipo venta (en Venta Autos no hay tal excepción).
+- **Sin validar con datos reales:** solo pruebas.
+
+## 28. Venta Servicio y Refacciones: formato de datos
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** se conectó `venta_servicio_refacciones/formato_datos`. Solo se revisan las dimensiones del cubo cuyo nombre en Artus contiene «FECHA»; cada una debe traer una fecha válida AAAA-MM-DD o el valor por defecto `1900-01-01`. Se leen por servidor sobre Venta ($) del mes. Servidor 10 si todos sus campos de fecha cumplen y 5 si alguno no; DMS y cubo promedian. Campos que llegan al tope de 5000 filas se marcan como lectura incompleta. Va en el mismo JSON de Venta Servicio y Refacciones.
+- **Sin validar con datos reales:** solo pruebas.
+
+## 29. Venta Servicio y Refacciones: prefijos en claves
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** `venta_servicio_refacciones/prefijos_claves`. Tres vistas del mes con Venta ($): (1) Clientes con Sub tipo venta MANO OBRA/REFACCION/TOT y Tipo venta Serv/Most SERVICIO; (2) Refacción con Sub tipo REFACCION y SERVICIO; (3) Refacción con Sub tipo REFACCION (sin filtrar tipo de venta). En todas, la clave debe traer prefijo antes del primer guion, igual que Venta Autos (una clave sin guion, como `406571` o `5/68565698AA`, está mal). Servidor 10 si las tres cumplen y 5 si alguna falla; **la nota y `claves_sin_prefijo` dicen en cuál vista falló y qué claves** (aunque otra vista esté bien). DMS y cubo promedian los servidores con nota.
+- **Cómo se obtiene la clave:** las consultas de Artus devuelven el nombre, no la clave; se busca en el catálogo (`members.php`) como en Venta Autos, con caché de 24 h. Para eso `venta_autos::prefijos_claves::datos` se generalizó con `Vista` (cubo, dimensión, indicador, filtros) y `lectura` ganó `leer_completa_filtrada` y `leer_filtrada_con_indicador`.
+- **Pendiente de medir:** el costo en peticiones de Refacción (muchos nombres, algunos con varias claves) no se ha probado con datos reales.
+
+## 30. Cuellos de botella de tiempo (corrida de CONTINENTAL)
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Hallazgos:**
+  - Cada consulta a Artus tarda ~0.5–1 s; la pausa de 150 ms por petición se suma. Venta Autos de CONTINENTAL tardó 13:29.
+  - **Los 429 (demasiadas peticiones) congelaban todo:** al recibir un 429 se esperaba con `std::thread::sleep` (3, 6, 9… s), que bloquea el hilo y detiene a TODAS las lecturas que corren en paralelo en `tokio::join!`, y las demás seguían golpeando a Artus. Ahora `red::esperar_por_429` espera sin bloquear y detiene a todas las lecturas durante ese lapso.
+  - **Venta Servicio y Refacciones corría sus criterios uno tras otro:** ahora corren a la vez (`tokio::join!`).
+  - **Prefijos de Refacción es lo más caro del cubo de servicio:** CONTINENTAL tiene más de 5000 pares servidor–refacción en el mes, y la clave solo se obtiene buscando cada nombre en el catálogo (≈0.7 s por nombre). Ahora se buscan 4 a la vez y lo encontrado se guarda en caché 24 h (aunque una búsqueda falle), así que solo la primera corrida paga el costo completo.
+- **Pendiente:** medir con una corrida real; las líneas «extracción … ms (req)» de la consola dicen cuánto tardó cada dataset de Venta Autos.
+
+## 31. Extracción ancha en la BD temporal (Venta Autos y Venta Servicio y Refacciones)
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Idea:** se consulta Artus **una sola vez** por cliente y cubo, y todo se guarda en la BD temporal (SQLite); los criterios ya no consultan Artus: piden sus dimensiones y salen de ahí con `GROUP BY`.
+- **Cómo:** `lectura::extraer_base` lee el mes con la unión de las dimensiones de todos los criterios (y de los indicadores: Venta ($) y Cantidad Ordenes Reparacion Facturadas en servicio), repartiendo por servidor y por día si Artus corta en 5000 filas. `lectura::activar_base` la guarda en la tabla `base` del archivo del almacén (`base_ancha.rs`). `leer_completa`, `leer_completa_con_indicador` y `leer_completa_filtrada` (con filtros fijos como un subtipo de venta, aplicados con `WHERE`) la usan primero; formato de datos también (`leer_de_la_base`). Se identifica por cubo, periodo, dimensiones e indicador: si algo no está, se consulta a Artus como antes.
+- **Qué sigue en red:** DMS, información actualizada (ventana de 31 días), las claves de Clientes/Refacción (catálogo) y la verificación de claves por servidor.
+- **Carpeta:** la BD temporal ahora se crea en `temp/` dentro del proyecto (ignorada por git) y se borra al terminar el cliente.
+- **Si la extracción ancha falla o queda incompleta:** falla → cada criterio consulta a Artus (comportamiento anterior); incompleta → la consola lo avisa y los criterios marcan lectura incompleta.
+- **Sin medir con datos reales.** La consola imprime «Extracción ancha: N filas × M dimensiones en X ms (R req)».
+
+## 32. Venta Servicio y Refacciones se envía al backend
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** después de guardar el JSON, `evaluar_servicio_y_refacciones` llama a `enviar_al_backend` con el cubo «Venta Servicio y Refacciones» (`POST /api/load-evaluations/agent`, una evaluación por DMS). Respeta `ENVIAR_EVALUACIONES=no`. El backend (`ProyectoIADCA/backend`) acepta cualquier nombre de cubo y asigna cada criterio a su columna por nombre, así que no hizo falta cambiarlo; el criterio de prefijos se manda como «Prefijos en dimensiones claves», que el backend reconoce (con «Prefijos en claves» no lo habría ubicado y su nota se habría perdido). Los demás nombres ya coinciden: Información actualizada, Homologación, Nulls NA o vacíos, Formato de datos, Información duplicada.
+- **Sin probar contra el backend real.**
+
+## 33. Correcciones tras la primera corrida de ACASA con envío al backend
+
+- **Fecha:** 2026-12-14 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **422 del backend:** el backend exige un número en la `calificacion` de cada criterio y rechazó toda la evaluación porque prefijos venía sin nota (`null`). Ahora `cubo_para_enviar` quita del envío los criterios sin nota (siguen en el JSON local).
+- **Prefijos de servicio salía con 0 servidores:** los filtros de las vistas usaban «REFACCION», «MANO OBRA», «TOT», «SERVICIO», pero cada cliente escribe distinto el valor (en ACASA: «Refaccion», «Mano Obra», «Servicio»), así que el `WHERE` de la base ancha no encontraba nada. Ahora el filtro no distingue mayúsculas.
+- **Pendiente:** si la base ancha falla y se vuelve a la lectura por red, el filtro por clave exacta puede dar `UNKNOWN_MEMBER` en clientes con otra escritura.
+- **Dato a revisar de ACASA:** su Sub tipo venta trae valores de financiamiento (BANORTE, CONTADO…), así que nulos marcará esos valores como no permitidos.

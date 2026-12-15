@@ -14,24 +14,68 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 
 use crate::artus::SLUG_DEL_CUBO;
-use crate::lectura::{leer_completa, leer_filtrada};
+use crate::lectura::{leer_completa, leer_completa_filtrada, leer_filtrada_con_indicador};
+use crate::artus::INDICADOR_DE_UNIDADES;
 use crate::venta_autos::prefijos_claves::claves::{
-    ClienteDelMes, asignar_claves, claves_con_la_descripcion, claves_por_verificar, clientes_del_mes, normalizar,
-    unidades_distintas_de_cero, CLAVE_SIN_CLIENTE,
+    ClienteDelMes, asignar_claves, claves_con_la_descripcion, claves_por_verificar, clientes_del_mes, es_nombre_na,
+    normalizar, unidades_distintas_de_cero, CLAVE_SIN_CLIENTE,
 };
-use crate::venta_autos::prefijos_claves::{FilaDeCliente, Formato};
+use crate::venta_autos::prefijos_claves::{FilaDeCliente, Formato, clave_valida};
 
 /// Dimensión de clientes del cubo.
 const DIMENSION_DE_CLIENTES: &str = "clientes";
-/// Miembros por página del catálogo.
-const TAMANO_DE_PAGINA: u32 = 500;
-/// Páginas que se recorren buscando un nombre: Artus corta el catálogo en 5000 miembros.
-const MAXIMO_DE_PAGINAS: u32 = 10;
+/// Búsquedas de nombres en el catálogo que corren a la vez.
+const BUSQUEDAS_EN_PARALELO: usize = 4;
+/// Miembros por página del catálogo. La API devuelve como máximo 1000 por página.
+const TAMANO_DE_PAGINA: u32 = 1000;
+/// Páginas que se recorren buscando un nombre: la API corta el catálogo en 5000 miembros.
+const MAXIMO_DE_PAGINAS: u32 = 5;
+/// Páginas que se recorren para bajar el catálogo completo (5 × 1000 = el tope de la API).
+const PAGINAS_DEL_CATALOGO: u32 = 5;
+/// Largo mínimo de un token para usarlo como búsqueda compartida. Los cortos («DE», «LA») coinciden con miles de
+/// nombres y no agrupan nada.
+const LARGO_MINIMO_DEL_TOKEN: usize = 5;
 const REINTENTOS: u32 = 5;
-/// Cuánto vale lo guardado del catálogo.
-const VIGENCIA_DEL_CATALOGO: Duration = Duration::from_secs(24 * 3600);
+/// Cuánto vale lo guardado del catálogo. Resolver un nombre cuesta una petición y el límite es de 120 por minuto:
+/// con cientos de clientes y refacciones, rehacerlo cada día cuesta minutos. El catálogo casi no cambia, así que
+/// dura medio año; `RECARGAR_CATALOGO=si` lo ignora y vuelve a resolver todo.
+const VIGENCIA_DEL_CATALOGO: Duration = Duration::from_secs(180 * 24 * 3600);
 
-/// Dimensiones que se piden, en este orden: servidor y clientes.
+/// `RECARGAR_CATALOGO=si` descarta lo guardado y vuelve a resolver todos los nombres contra `members.php`.
+pub fn recargar_el_catalogo() -> bool {
+    matches!(
+        std::env::var("RECARGAR_CATALOGO").ok().map(|valor| valor.trim().to_lowercase()).as_deref(),
+        Some("si" | "sí" | "1" | "true" | "yes" | "verdadero")
+    )
+}
+
+/// Qué se lee: el cubo, la dimensión cuya clave lleva el prefijo (Clientes o Refacción), el indicador y los filtros
+/// fijos de la vista. Venta Autos usa [`Vista::autos`].
+#[derive(Debug, Clone)]
+pub struct Vista {
+    pub slug_del_cubo: String,
+    pub dimension: String,
+    pub indicador: String,
+    pub filtros: Vec<Value>,
+    /// Prefijo del nombre del caché del catálogo.
+    pub cache: String,
+    pub es_autos: bool,
+}
+
+impl Vista {
+    pub fn autos() -> Self {
+        Self {
+            slug_del_cubo: SLUG_DEL_CUBO.to_string(),
+            dimension: DIMENSION_DE_CLIENTES.to_string(),
+            indicador: INDICADOR_DE_UNIDADES.to_string(),
+            filtros: Vec::new(),
+            cache: "clientes_claves".to_string(),
+            es_autos: true,
+        }
+    }
+}
+
+/// Dimensiones que se piden, en este orden: servidor y la dimensión de la clave.
 pub fn dimensiones(dimension_de_servidor: &str) -> [String; 2] {
     [dimension_de_servidor.to_string(), DIMENSION_DE_CLIENTES.to_string()]
 }
@@ -59,20 +103,80 @@ pub async fn clientes_con_clave(
     identificador: &str,
     formato: Formato,
 ) -> Result<ClientesConClave, String> {
-    let dims = dimensiones(dimension_de_servidor);
-    let referencias: Vec<&str> = dims.iter().map(String::as_str).collect();
-    let lectura = leer_completa(http, direccion_api, token, clave_del_cubo, &referencias, desde, hasta).await?;
+    clientes_con_clave_de_vista(
+        http, direccion_api, token, clave_del_cubo, dimension_de_servidor, desde, hasta, identificador, formato, &Vista::autos(),
+    )
+    .await
+}
+
+/// Igual que [`clientes_con_clave`] para la vista que se indique (otro cubo, otra dimensión, otros filtros).
+#[allow(clippy::too_many_arguments)]
+pub async fn clientes_con_clave_de_vista(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    identificador: &str,
+    formato: Formato,
+    vista: &Vista,
+) -> Result<ClientesConClave, String> {
+    let referencias: Vec<&str> = vec![dimension_de_servidor, vista.dimension.as_str()];
+    let lectura = if vista.es_autos {
+        leer_completa(http, direccion_api, token, clave_del_cubo, &referencias, desde, hasta).await?
+    } else {
+        leer_completa_filtrada(
+            http, direccion_api, token, clave_del_cubo, &vista.indicador, &vista.filtros, &referencias, desde, hasta,
+        )
+        .await?
+    };
     let filas: Vec<(Option<String>, Option<String>, f64)> = lectura
         .filas
         .into_iter()
         .map(|fila| (fila.valores[0].clone(), fila.valores[1].clone(), fila.unidades))
         .collect();
-    let clientes = clientes_del_mes(&filas);
+    clientes_con_clave_de_lectura(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        desde,
+        hasta,
+        identificador,
+        formato,
+        vista,
+        &filas,
+        lectura.completa,
+    )
+    .await
+}
 
-    let candidatas = claves_de_los_nombres(http, direccion_api, token, identificador, &clientes).await?;
+/// Resuelve la clave de cada cliente del mes a partir de filas ya leídas (servidor, nombre, indicador): evita repetir
+/// la lectura cuando dos vistas comparten la misma consulta.
+#[allow(clippy::too_many_arguments)]
+pub async fn clientes_con_clave_de_lectura(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    identificador: &str,
+    formato: Formato,
+    vista: &Vista,
+    filas: &[(Option<String>, Option<String>, f64)],
+    completa: bool,
+) -> Result<ClientesConClave, String> {
+    let clientes = clientes_del_mes(filas);
+
+    let candidatas = claves_de_los_nombres(http, direccion_api, token, identificador, &clientes, vista).await?;
 
     let mut servidores_de_clave: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for clave in claves_por_verificar(&clientes, &candidatas) {
+    for clave in claves_por_verificar(&clientes, &candidatas, formato) {
         let servidores = servidores_que_vendieron(
             http,
             direccion_api,
@@ -82,6 +186,7 @@ pub async fn clientes_con_clave(
             &clave,
             desde,
             hasta,
+            vista,
         )
         .await?;
         servidores_de_clave.insert(clave, servidores);
@@ -91,46 +196,336 @@ pub async fn clientes_con_clave(
     Ok(ClientesConClave {
         filas: asignadas.filas,
         sin_ubicar: asignadas.sin_ubicar,
-        completa: lectura.completa,
+        completa,
         clientes_del_mes: clientes.len(),
     })
 }
 
-/// Las claves que el catálogo tiene para cada nombre de cliente del mes. Lo ya buscado se toma del caché.
+/// La misma respuesta, pero leída de una extracción que ya trae la **clave del cliente en cada fila** (dimensión
+/// `clave-cliente`). Evita el catálogo: con cientos de clientes, resolver cada nombre a mano cuesta una petición
+/// por nombre y el límite de Artus es de 120 por minuto.
+///
+/// Devuelve `None` si alguna fila con unidades no trae clave (el cubo no la tenga, o venga vacía): en ese caso hay
+/// que resolver por catálogo, porque darlo por bueno dejaría clientes sin evaluar y el servidor saldría en 10 sin
+/// motivo.
+pub fn clientes_con_clave_de_la_base(filas: &[crate::lectura::Fila], formato: Formato) -> Option<ClientesConClave> {
+    let mut claves_de_cada_cliente: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for fila in filas {
+        if !unidades_distintas_de_cero(fila.unidades) {
+            continue;
+        }
+        let servidor = fila.valores.first().cloned().flatten().unwrap_or_else(|| "(sin servidor)".to_string());
+        let descripcion = fila.valores.get(1).cloned().flatten().unwrap_or_else(|| "(sin nombre)".to_string());
+        let clave_de_la_fila = fila.valores.get(2).cloned().flatten().unwrap_or_default();
+        let clave = if descripcion.trim() == CLAVE_SIN_CLIENTE {
+            // Igual que en [`claves::claves_de`]: el cliente vacío de Artus no tiene clave propia y se evalúa tal cual.
+            CLAVE_SIN_CLIENTE.to_string()
+        } else if clave_de_la_fila.trim().is_empty() {
+            return None;
+        } else {
+            clave_de_la_fila.trim().to_string()
+        };
+        claves_de_cada_cliente.entry((servidor, descripcion)).or_default().insert(clave);
+    }
+    let clientes_del_mes = claves_de_cada_cliente.len();
+    let mut vistas: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut filas_del_criterio = Vec::new();
+    for ((servidor, descripcion), claves) in claves_de_cada_cliente {
+        for clave in claves {
+            if !vistas.insert((servidor.clone(), clave.clone())) {
+                continue;
+            }
+            filas_del_criterio.push(FilaDeCliente {
+                servidor: Some(servidor.clone()),
+                clave: Some(clave.clone()),
+                advertencia: es_nombre_na(&descripcion) && clave_valida(&clave, formato),
+            });
+        }
+    }
+    if filas_del_criterio.is_empty() {
+        return None;
+    }
+    Some(ClientesConClave {
+        filas: filas_del_criterio,
+        sin_ubicar: Vec::new(),
+        completa: true,
+        clientes_del_mes,
+    })
+}
+
+/// Las claves que el catálogo tiene para cada nombre de cliente del mes.
+///
+/// El catálogo se pide de tres maneras, de la más barata a la más cara, porque cada petición cuenta: Artus acepta 120
+/// por minuto y un cliente con cientos de nombres agota la ventana. Primero lo ya resuelto (caché de medio año);
+/// después el **catálogo completo**, que son 5 peticiones y resuelve de golpe todos los nombres que caen en la cabeza
+/// ordenada; luego **una búsqueda por token compartido**, que resuelve varios nombres a la vez; y solo lo que quede
+/// se busca por su nombre completo, uno por uno.
 async fn claves_de_los_nombres(
     http: &Client,
     direccion_api: &str,
     token: &str,
     identificador: &str,
     clientes: &[ClienteDelMes],
+    vista: &Vista,
 ) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let nombre_de_cache = format!("clientes_claves_{identificador}");
-    let mut candidatas: BTreeMap<String, Vec<String>> = crate::cache::leer(&nombre_de_cache, VIGENCIA_DEL_CATALOGO)
-        .and_then(|texto| serde_json::from_str(&texto).ok())
-        .unwrap_or_default();
+    let nombre_de_cache = format!("{}_{identificador}", vista.cache);
+    let nombre_del_catalogo = format!("{}_catalogo_{identificador}", vista.cache);
+    let recargar = recargar_el_catalogo();
+    let mut candidatas: BTreeMap<String, Vec<String>> = if recargar {
+        BTreeMap::new()
+    } else {
+        crate::cache::leer(&nombre_de_cache, VIGENCIA_DEL_CATALOGO)
+            .and_then(|texto| serde_json::from_str(&texto).ok())
+            .unwrap_or_default()
+    };
 
     let nombres: BTreeSet<&str> = clientes
         .iter()
         .map(|cliente| cliente.descripcion.as_str())
         .filter(|nombre| nombre.trim() != CLAVE_SIN_CLIENTE)
         .collect();
-    let mut buscados = 0usize;
-    for nombre in nombres {
-        if candidatas.contains_key(nombre) {
-            continue;
+    let pendientes: Vec<&str> = nombres.into_iter().filter(|nombre| !candidatas.contains_key(*nombre)).collect();
+    if pendientes.is_empty() {
+        return Ok(candidatas);
+    }
+
+    // El catálogo completo resuelve sin una petición por nombre. Si la descarga falla, se sigue por nombre: es más
+    // lento, pero el criterio se evalúa igual.
+    let guardado: BTreeMap<String, Vec<String>> = if recargar {
+        BTreeMap::new()
+    } else {
+        crate::cache::leer(&nombre_del_catalogo, VIGENCIA_DEL_CATALOGO)
+            .and_then(|texto| serde_json::from_str(&texto).ok())
+            .unwrap_or_default()
+    };
+    let (catalogo, recien_descargado) = if guardado.is_empty() {
+        match catalogo_completo(http, direccion_api, token, vista).await {
+            Ok(mapa) => (mapa, true),
+            Err(error) => {
+                println!("  Aviso: no se pudo bajar el catálogo de {} ({error}); se busca nombre por nombre.", vista.dimension);
+                (BTreeMap::new(), false)
+            }
         }
-        let claves = claves_en_el_catalogo(http, direccion_api, token, nombre).await?;
-        buscados += 1;
-        if !claves.is_empty() {
-            candidatas.insert(nombre.to_string(), claves);
+    } else {
+        (guardado, false)
+    };
+
+    let mut faltantes: Vec<&str> = Vec::new();
+    for nombre in pendientes {
+        match catalogo.get(&normalizar(nombre)).filter(|claves| !claves.is_empty()) {
+            Some(claves) => {
+                candidatas.insert(nombre.to_string(), claves.clone());
+            }
+            None => faltantes.push(nombre),
         }
     }
-    if buscados > 0 {
-        if let Ok(texto) = serde_json::to_string(&candidatas) {
-            crate::cache::guardar(&nombre_de_cache, &texto);
+
+    // Lo que el catálogo no trajo, por token compartido: una búsqueda resuelve a todos los que llevan ese apellido.
+    let mut tokens: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut por_buscar: Vec<&str> = faltantes.clone();
+    loop {
+        let Some((token, grupo)) = token_mas_compartido(&por_buscar) else { break };
+        tokens.push((token.clone(), grupo.clone()));
+        por_buscar.retain(|nombre| !grupo.contains(nombre));
+    }
+
+    let mut primer_error: Option<String> = None;
+    use futures_util::stream::{self, StreamExt};
+    if !tokens.is_empty() {
+        let resultados: Vec<(Vec<&str>, Result<Vec<(String, String)>, String>)> = stream::iter(tokens)
+            .map(|(token_del_grupo, grupo)| async move {
+                let miembros =
+                    miembros_del_catalogo(http, direccion_api, token, vista, Some(&token_del_grupo), 1).await;
+                (grupo, miembros)
+            })
+            .buffer_unordered(BUSQUEDAS_EN_PARALELO)
+            .collect()
+            .await;
+        for (grupo, resultado) in resultados {
+            match resultado {
+                Ok(miembros) => {
+                    for nombre in grupo {
+                        let claves = claves_con_la_descripcion(&miembros, nombre);
+                        if !claves.is_empty() {
+                            candidatas.insert(nombre.to_string(), claves);
+                        }
+                    }
+                }
+                Err(error) => println!("  Aviso: una búsqueda por token falló: {error}"),
+            }
         }
+    }
+    let por_buscar: Vec<&str> = faltantes.iter().copied().filter(|nombre| !candidatas.contains_key(*nombre)).collect();
+
+    // Y lo que sigue faltando, por nombre completo. Al primer error se corta: seguir con los cientos que faltan,
+    // cuando Artus ya respondió 429, solo alarga la corrida minutos sin cambiar el resultado.
+    let mut busquedas = stream::iter(por_buscar)
+        .map(|nombre| async move { (nombre, claves_en_el_catalogo(http, direccion_api, token, nombre, vista).await) })
+        .buffer_unordered(BUSQUEDAS_EN_PARALELO);
+    while let Some((nombre, resultado)) = busquedas.next().await {
+        match resultado {
+            Ok(claves) if !claves.is_empty() => {
+                candidatas.insert(nombre.to_string(), claves);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                primer_error = Some(error);
+                break;
+            }
+        }
+    }
+
+    // Lo encontrado se guarda aunque alguna búsqueda haya fallado: la siguiente corrida solo repite lo que falta.
+    if let Ok(texto) = serde_json::to_string(&candidatas) {
+        crate::cache::guardar(&nombre_de_cache, &texto);
+    }
+    if recien_descargado && !catalogo.is_empty() {
+        if let Ok(texto) = serde_json::to_string(&catalogo) {
+            crate::cache::guardar(&nombre_del_catalogo, &texto);
+        }
+    }
+    if let Some(error) = primer_error {
+        return Err(error);
     }
     Ok(candidatas)
+}
+
+/// El token que más nombres pendientes comparte, con esos nombres. `None` si ningún token lo comparten dos: entonces
+/// no hay nada que agrupar y cada nombre se busca por separado.
+fn token_mas_compartido<'a>(pendientes: &[&'a str]) -> Option<(String, Vec<&'a str>)> {
+    let mut frecuencia: BTreeMap<String, Vec<&'a str>> = BTreeMap::new();
+    for nombre in pendientes {
+        for token in tokens_del_nombre(nombre) {
+            let grupo = frecuencia.entry(token).or_default();
+            if !grupo.contains(nombre) {
+                grupo.push(nombre);
+            }
+        }
+    }
+    frecuencia.into_iter().max_by_key(|(_, grupo)| grupo.len()).filter(|(_, grupo)| grupo.len() > 1)
+}
+
+/// Los tokens con los que se puede buscar un nombre: palabras de cinco letras o más, sin acentos ni signos, para que
+/// Artus las encuentre igual que el nombre completo.
+fn tokens_del_nombre(nombre: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for palabra in normalizar(nombre).split(|caracter: char| !caracter.is_ascii_alphanumeric()) {
+        if palabra.len() >= LARGO_MINIMO_DEL_TOKEN && !tokens.iter().any(|token| token == palabra) {
+            tokens.push(palabra.to_string());
+        }
+    }
+    tokens
+}
+
+
+/// El catálogo del cubo por nombre normalizado, con sus claves: la cabeza ordenada que la API deja bajar
+/// (`PAGINAS_DEL_CATALOGO` × 1000). Para los clientes cuyo catálogo cabe en ese tope, resolver cada nombre a mano
+/// deja de ser necesario.
+async fn catalogo_completo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    vista: &Vista,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let miembros = miembros_del_catalogo(http, direccion_api, token, vista, None, PAGINAS_DEL_CATALOGO).await?;
+    let mut catalogo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (clave, descripcion) in miembros {
+        let nombre = normalizar(&descripcion);
+        if nombre.is_empty() {
+            continue;
+        }
+        let claves = catalogo.entry(nombre).or_default();
+        if !claves.contains(&clave) {
+            claves.push(clave);
+        }
+    }
+    Ok(catalogo)
+}
+
+/// Todos los miembros (clave, descripción) de una dimensión de un cubo, recorriendo las páginas del tope de Artus.
+pub async fn miembros_del_cubo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    slug_del_cubo: &str,
+    dimension: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let vista = Vista {
+        slug_del_cubo: slug_del_cubo.to_string(),
+        dimension: dimension.to_string(),
+        indicador: String::new(),
+        filtros: Vec::new(),
+        cache: "miembros".to_string(),
+        es_autos: false,
+    };
+    miembros_del_catalogo(http, direccion_api, token, &vista, None, PAGINAS_DEL_CATALOGO).await
+}
+
+/// Los miembros que devuelve `members.php` con esa búsqueda (o la cabeza del catálogo si no hay búsqueda), recorriendo
+/// como mucho `maximo_de_paginas` páginas.
+async fn miembros_del_catalogo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    vista: &Vista,
+    busqueda: Option<&str>,
+    maximo_de_paginas: u32,
+) -> Result<Vec<(String, String)>, String> {
+    let mut miembros = Vec::new();
+    let mut pagina = 1u32;
+    loop {
+        let (de_la_pagina, total_de_paginas) =
+            pagina_del_catalogo(http, direccion_api, token, vista, pagina, busqueda).await?;
+        let vacia = de_la_pagina.is_empty();
+        miembros.extend(de_la_pagina);
+        if vacia || pagina >= total_de_paginas || pagina >= maximo_de_paginas {
+            break;
+        }
+        pagina += 1;
+    }
+    Ok(miembros)
+}
+
+/// Una página de `members.php`: los miembros como (clave, descripción) y cuántas páginas tiene la consulta.
+async fn pagina_del_catalogo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    vista: &Vista,
+    pagina: u32,
+    busqueda: Option<&str>,
+) -> Result<(Vec<(String, String)>, u32), String> {
+    let direccion = format!("{}/members.php", direccion_api.trim_end_matches('/'));
+    let mut consulta = vec![
+        ("cube", vista.slug_del_cubo.clone()),
+        ("dimension", vista.dimension.clone()),
+        ("pageSize", TAMANO_DE_PAGINA.to_string()),
+        ("currentPage", pagina.to_string()),
+    ];
+    if let Some(texto) = busqueda {
+        consulta.push(("search", texto.to_string()));
+    }
+    let carga = pedir(http, &direccion, token, &consulta).await?;
+
+    let miembros: Vec<(String, String)> = carga
+        .pointer("/payload/members")
+        .and_then(Value::as_array)
+        .map(|lista| {
+            lista
+                .iter()
+                .filter_map(|miembro| {
+                    let clave = miembro.get("key").and_then(Value::as_str).unwrap_or_default().trim();
+                    let descripcion = miembro.get("description").and_then(Value::as_str).unwrap_or_default();
+                    (!clave.is_empty()).then(|| (clave.to_string(), descripcion.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let total_de_paginas = carga
+        .pointer("/payload/infoPagination/totalPages")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as u32;
+    Ok((miembros, total_de_paginas))
 }
 
 /// Las claves de los miembros de Clientes cuyo nombre es exactamente `nombre`. La búsqueda del catálogo es «contiene»
@@ -140,45 +535,21 @@ async fn claves_en_el_catalogo(
     direccion_api: &str,
     token: &str,
     nombre: &str,
+    vista: &Vista,
 ) -> Result<Vec<String>, String> {
-    let direccion = format!("{}/members.php", direccion_api.trim_end_matches('/'));
     let mut coincidencias: Vec<(String, String)> = Vec::new();
     let buscado = normalizar(nombre);
     let mut pagina = 1u32;
 
     loop {
-        let carga = pedir(
-            http,
-            &direccion,
-            token,
-            &[
-                ("cube", SLUG_DEL_CUBO.to_string()),
-                ("dimension", DIMENSION_DE_CLIENTES.to_string()),
-                ("pageSize", TAMANO_DE_PAGINA.to_string()),
-                ("currentPage", pagina.to_string()),
-                ("search", nombre.to_string()),
-            ],
-        )
-        .await?;
+        let (miembros, total_de_paginas) =
+            pagina_del_catalogo(http, direccion_api, token, vista, pagina, Some(nombre)).await?;
+        coincidencias.extend(miembros.iter().cloned());
 
-        let miembros = carga.pointer("/payload/members").and_then(Value::as_array).cloned().unwrap_or_default();
-        for miembro in &miembros {
-            let clave = miembro.get("key").and_then(Value::as_str).unwrap_or_default();
-            let descripcion = miembro.get("description").and_then(Value::as_str).unwrap_or_default();
-            if !clave.trim().is_empty() {
-                coincidencias.push((clave.trim().to_string(), descripcion.to_string()));
-            }
-        }
-
-        let total_de_paginas = carga
-            .pointer("/payload/infoPagination/totalPages")
-            .and_then(Value::as_u64)
-            .unwrap_or(1) as u32;
         // Ya hay coincidencias y la página terminó en un nombre distinto: no hay más adelante.
         let termino_en_otro = miembros
             .last()
-            .and_then(|ultimo| ultimo.get("description").and_then(Value::as_str))
-            .is_some_and(|descripcion| normalizar(descripcion) != buscado);
+            .is_some_and(|(_, descripcion)| normalizar(descripcion) != buscado);
         let hay_coincidencias = coincidencias.iter().any(|(_, descripcion)| normalizar(descripcion) == buscado);
         if pagina >= total_de_paginas || pagina >= MAXIMO_DE_PAGINAS || (hay_coincidencias && termino_en_otro) {
             break;
@@ -200,11 +571,13 @@ async fn servidores_que_vendieron(
     clave: &str,
     desde: NaiveDate,
     hasta: NaiveDate,
+    vista: &Vista,
 ) -> Result<BTreeSet<String>, String> {
-    let dims = dimensiones(dimension_de_servidor);
-    let referencias: Vec<&str> = dims.iter().map(String::as_str).collect();
-    let filtro = json!({ "dimension": DIMENSION_DE_CLIENTES, "values": [clave], "by": "key" });
-    let lectura = leer_filtrada(http, direccion_api, token, clave_del_cubo, &referencias, &[filtro], desde, hasta).await?;
+    let referencias: Vec<&str> = vec![dimension_de_servidor, vista.dimension.as_str()];
+    let mut filtros = vista.filtros.clone();
+    filtros.push(json!({ "dimension": vista.dimension, "values": [clave], "by": "key" }));
+    let lectura =
+        leer_filtrada_con_indicador(http, direccion_api, token, clave_del_cubo, &vista.indicador, &referencias, &filtros, desde, hasta).await?;
 
     // Vendió en el servidor si tiene al menos un registro con unidades distintas de cero (sin sumar ni restar).
     let mut servidores: BTreeSet<String> = BTreeSet::new();
@@ -233,7 +606,7 @@ async fn pedir(http: &Client, direccion: &str, token: &str, consulta: &[(&str, S
 
         let estado = respuesta.status();
         if estado == StatusCode::TOO_MANY_REQUESTS && intento < REINTENTOS {
-            std::thread::sleep(Duration::from_secs(u64::from(3 * intento)));
+            crate::red::esperar_por_429(intento).await;
             continue;
         }
         if !estado.is_success() {
@@ -267,5 +640,75 @@ mod pruebas {
         let dims = dimensiones("company");
         assert_eq!(dims[0], "company");
         assert_eq!(dims[1], "clientes");
+    }
+
+    /// Una fila de la base ancha: servidor, nombre del cliente y su clave.
+    fn fila(servidor: &str, cliente: &str, clave: &str, unidades: f64) -> crate::lectura::Fila {
+        crate::lectura::Fila {
+            valores: vec![Some(servidor.to_string()), Some(cliente.to_string()), Some(clave.to_string())],
+            unidades,
+            mas: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn la_clave_de_la_fila_evita_el_catalogo() {
+        let filas = vec![
+            fila("ACASA", "ANA LOPEZ", "S01-70035", 1.0),
+            fila("ACASA", "ANA LOPEZ", "S01-70035", 2.0),
+            fila("ACASA", "LUIS DIAZ", "75189", 1.0),
+            fila("ACASA", "SIN VENTA", "12345", 0.0),
+        ];
+        let clientes = clientes_con_clave_de_la_base(&filas, Formato::AlInicio).expect("sale de la base");
+
+        // El cliente repetido por día cuenta una sola vez; el de unidades 0 no es cliente del mes.
+        assert_eq!(clientes.clientes_del_mes, 2);
+        assert_eq!(clientes.filas.len(), 2);
+        assert!(clientes.sin_ubicar.is_empty());
+        assert!(clientes.completa);
+        let claves: Vec<&str> = clientes.filas.iter().filter_map(|f| f.clave.as_deref()).collect();
+        assert!(claves.contains(&"S01-70035"));
+        assert!(claves.contains(&"75189"));
+    }
+
+    #[test]
+    fn una_fila_sin_clave_obliga_a_usar_el_catalogo() {
+        // Si el cubo no trae la clave en alguna fila, darlo por bueno dejaría ese cliente sin evaluar: se devuelve
+        // None para que se resuelva por catálogo, como antes.
+        let filas = vec![fila("ACASA", "ANA LOPEZ", "", 1.0)];
+        assert!(clientes_con_clave_de_la_base(&filas, Formato::AlInicio).is_none());
+    }
+
+    #[test]
+    fn un_nombre_na_con_clave_valida_pasa_con_advertencia() {
+        let filas = vec![fila("ACASA", "NA", "S15-NA1", 1.0), fila("ACASA", "NA", "S15-NA2", 1.0)];
+        let clientes = clientes_con_clave_de_la_base(&filas, Formato::AlInicio).expect("sale de la base");
+        assert_eq!(clientes.filas.len(), 2);
+        assert!(clientes.filas.iter().all(|f| f.advertencia));
+    }
+
+    #[test]
+    fn el_token_de_busqueda_ignora_palabras_cortas_y_signos() {
+        // Las palabras cortas coinciden con miles de nombres y no agrupan nada; los signos no se buscan.
+        assert_eq!(tokens_del_nombre("JORGE HERNANDEZ"), vec!["JORGE".to_string(), "HERNANDEZ".to_string()]);
+        assert_eq!(tokens_del_nombre("JOSE DE LA CRUZ"), Vec::<String>::new());
+        // Los acentos y las comillas no forman parte del token con el que se busca.
+        assert_eq!(tokens_del_nombre("\"ANGEL MUÑOZ\" TREVIÑO"), vec!["ANGEL".to_string(), "TREVI".to_string()]);
+        assert_eq!(tokens_del_nombre("ANA LOPEZ"), vec!["LOPEZ".to_string()]);
+    }
+
+    #[test]
+    fn el_token_mas_compartido_junta_a_los_que_llevan_el_mismo_apellido() {
+        let pendientes = ["ANA HERNANDEZ RUIZ", "LUIS HERNANDEZ SOTO", "MARIA SOLIS", "PEDRO SOLIS"];
+        // Con dos y dos, gana el primero que aparezca al ordenar; lo importante es que agrupa de a dos.
+        let (_, grupo) = token_mas_compartido(&pendientes).expect("hay un apellido compartido");
+        assert_eq!(grupo.len(), 2);
+        assert!(grupo.contains(&"ANA HERNANDEZ RUIZ") || grupo.contains(&"MARIA SOLIS"));
+    }
+
+    #[test]
+    fn sin_apellido_compartido_no_hay_nada_que_agrupar() {
+        let pendientes = ["ANA LOPEZ", "LUIS PEREZ"];
+        assert!(token_mas_compartido(&pendientes).is_none());
     }
 }

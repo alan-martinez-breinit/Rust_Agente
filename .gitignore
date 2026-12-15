@@ -10,3 +10,6 @@ evaluaciones/
 
 # Caché en disco (DMS por servidor, claves de Clientes). No versionar.
 cache/
+
+# Bases SQLite temporales de cada corrida. No versionar.
+temp/

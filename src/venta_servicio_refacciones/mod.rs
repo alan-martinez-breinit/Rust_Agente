@@ -5,4 +5,8 @@
 //! Su lectura en Artus debe pedir ese indicador, no las unidades de Venta Autos.
 
 pub mod formato_datos;
+pub mod homologacion;
+pub mod informacion_duplicada;
+pub mod nulls_na_vacios;
+pub mod prefijos_claves;
 pub mod informacion_actualizada;

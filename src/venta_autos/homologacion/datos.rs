@@ -55,6 +55,7 @@ mod pruebas {
         Fila {
             valores: vec![Some(valor.to_string())],
             unidades,
+            mas: Vec::new(),
         }
     }
 

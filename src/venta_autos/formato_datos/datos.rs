@@ -107,6 +107,15 @@ async fn pares_de_campo(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<(Vec<(String, Option<String>)>, bool, usize), String> {
+    // Si la base ancha de la corrida ya trae el campo, sale de ella (sin consultar Artus).
+    if let Some(lectura) = crate::lectura::leer_de_la_base(clave_del_cubo, &[dimension_de_servidor, slug], crate::artus::INDICADOR_DE_UNIDADES, desde, hasta) {
+        let pares = lectura
+            .filas
+            .into_iter()
+            .map(|fila| (fila.valores[0].clone().unwrap_or_default(), fila.valores[1].clone()))
+            .collect();
+        return Ok((pares, lectura.completa, 0));
+    }
     let direccion = format!("{}/query.php", direccion_api.trim_end_matches('/'));
     let inicio = formato_iso(desde);
     let fin = formato_iso(hasta);
@@ -191,7 +200,7 @@ async fn pedir(http: &Client, direccion: &str, token: &str, cuerpo: &Value) -> R
 
         let estado = respuesta.status();
         if estado == StatusCode::TOO_MANY_REQUESTS && intento < REINTENTOS {
-            std::thread::sleep(std::time::Duration::from_secs(u64::from(3 * intento)));
+            crate::red::esperar_por_429(intento).await;
             continue;
         }
         if !estado.is_success() {

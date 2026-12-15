@@ -9,8 +9,9 @@
 //! Lo que aun así no cabe se marca como incompleto (`completa: false`) y no se
 //! presenta como si estuviera completo.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Mutex;
 
 use chrono::NaiveDate;
 use reqwest::{Client, StatusCode};
@@ -18,6 +19,7 @@ use reqwest::header::ACCEPT;
 use serde_json::{Value, json};
 
 use crate::artus::INDICADOR_DE_UNIDADES;
+use crate::base_ancha::BaseAncha;
 use crate::calendario::formato_iso;
 
 const TAMANO_DE_PAGINA: u32 = 1000;
@@ -26,12 +28,19 @@ const MAXIMO_DE_PAGINAS: u32 = 5;
 /// Clave del periodo «día».
 const PERIODO_DIA: u8 = 1;
 const REINTENTOS: u32 = 5;
+/// Peticiones que se aceptan para repartir una lectura que Artus cortó (por servidor y, si hace falta, por día).
+/// Cuando el reparto pide más, se abandona: es preferible que cada criterio lea lo suyo —angosto y exacto— a
+/// encadenar decenas de peticiones día por día con el límite de 120 por minuto.
+const MAXIMO_AL_REPARTIR: usize = 12;
 
 /// Una fila: el valor de cada dimensión pedida (en orden) y las unidades.
 #[derive(Debug, Clone)]
 pub struct Fila {
     pub valores: Vec<Option<String>>,
+    /// El primer indicador pedido (las unidades, o Venta ($)).
     pub unidades: f64,
+    /// Los demás indicadores pedidos, en orden (solo en la extracción ancha).
+    pub mas: Vec<f64>,
 }
 
 /// Resultado de leer un periodo: `completa` es falso si algo no cupo.
@@ -53,14 +62,18 @@ struct Consulta<'a> {
     direccion: String,
     token: &'a str,
     clave_del_cubo: i64,
+    /// Indicadores que se piden (unidades vendidas netas; Venta ($) en servicio y refacciones).
+    indicadores: Vec<&'a str>,
 }
 
 /// Base temporal de la corrida: una sola lectura del mes con todas las dimensiones que usan los criterios.
 /// Mientras está activa, [`leer_completa`] resuelve cada criterio desde aquí (sumando unidades por grupo) y no
 /// vuelve a consultar Artus.
 pub struct Extraccion {
+    pub clave_del_cubo: i64,
     pub desde: NaiveDate,
     pub hasta: NaiveDate,
+    pub indicadores: Vec<String>,
     /// Dimensiones tal como las tiene el cubo (slugs). La primera es la de servidor.
     pub dimensiones: Vec<String>,
     pub filas: Vec<Fila>,
@@ -68,7 +81,7 @@ pub struct Extraccion {
     pub completa: bool,
 }
 
-static BASE_TEMPORAL: RwLock<Option<Extraccion>> = RwLock::new(None);
+static BASE_TEMPORAL: Mutex<Option<BaseAncha>> = Mutex::new(None);
 
 /// Hace una sola lectura del periodo con `dimensiones` (slugs del cubo) y la devuelve como base temporal.
 pub async fn extraer_base(
@@ -77,30 +90,47 @@ pub async fn extraer_base(
     token: &str,
     clave_del_cubo: i64,
     dimensiones: &[String],
+    indicadores: &[&str],
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<Extraccion, String> {
     let referencias: Vec<&str> = dimensiones.iter().map(String::as_str).collect();
-    let lectura = leer_completa_en_red(http, direccion_api, token, clave_del_cubo, &referencias, desde, hasta).await?;
+    let lectura =
+        leer_completa_multi(http, direccion_api, token, clave_del_cubo, indicadores, &[], &referencias, desde, hasta).await?;
     Ok(Extraccion {
+        clave_del_cubo,
         desde,
         hasta,
-        dimensiones: dimensiones.to_vec(),
+        indicadores: indicadores.iter().map(|i| i.to_string()).collect(),
+        dimensiones: dimensiones.iter().map(|d| crate::artus::slug_en_cubo(d)).collect(),
         filas: lectura.filas,
         completa: lectura.completa,
     })
 }
 
-/// Deja activa la base temporal de la corrida.
-pub fn activar_base(extraccion: Extraccion) {
-    if let Ok(mut base) = BASE_TEMPORAL.write() {
-        *base = Some(extraccion);
+/// Guarda la extracción en una tabla del archivo SQLite de `ruta` (el almacén temporal) y la deja activa: desde aquí
+/// los criterios se resuelven con consultas a esa tabla, sin volver a Artus.
+pub fn activar_base(extraccion: Extraccion, ruta: &Path) -> Result<usize, String> {
+    let base = BaseAncha::crear(
+        ruta,
+        extraccion.clave_del_cubo,
+        &extraccion.dimensiones,
+        &extraccion.indicadores,
+        extraccion.desde,
+        extraccion.hasta,
+        &extraccion.filas,
+        extraccion.completa,
+    )?;
+    let filas = base.filas;
+    if let Ok(mut activa) = BASE_TEMPORAL.lock() {
+        *activa = Some(base);
     }
+    Ok(filas)
 }
 
 /// Quita la base temporal. Se llama al empezar cada cliente, para no usar datos de otro.
 pub fn desactivar_base() {
-    if let Ok(mut base) = BASE_TEMPORAL.write() {
+    if let Ok(mut base) = BASE_TEMPORAL.lock() {
         *base = None;
     }
 }
@@ -116,37 +146,49 @@ pub async fn leer_completa(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<Lectura, String> {
-    if let Some(lectura) = leer_desde_base(dimensiones, desde, hasta) {
+    if let Some(lectura) = leer_desde_base(clave_del_cubo, dimensiones, INDICADOR_DE_UNIDADES, &[], desde, hasta) {
         return Ok(lectura);
     }
     leer_completa_en_red(http, direccion_api, token, clave_del_cubo, dimensiones, desde, hasta).await
 }
 
+/// Lo que la base ancha activa resuelve para `dimensiones` sumando `indicador` (sin filtros); `None` si no la cubre.
+pub fn leer_de_la_base(
+    clave_del_cubo: i64,
+    dimensiones: &[&str],
+    indicador: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Option<Lectura> {
+    leer_desde_base(clave_del_cubo, dimensiones, indicador, &[], desde, hasta)
+}
+
 /// Proyecta la base temporal a `dimensiones` (en ese orden), sumando las unidades de cada grupo. `None` si la base
 /// no cubre el periodo o si falta alguna dimensión.
-fn leer_desde_base(dimensiones: &[&str], desde: NaiveDate, hasta: NaiveDate) -> Option<Lectura> {
-    let base = BASE_TEMPORAL.read().ok()?;
-    let base = base.as_ref()?;
-    if base.desde != desde || base.hasta != hasta {
+fn leer_desde_base(
+    clave_del_cubo: i64,
+    dimensiones: &[&str],
+    indicador: &str,
+    filtros: &[Value],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Option<Lectura> {
+    let activa = BASE_TEMPORAL.lock().ok()?;
+    let base = activa.as_ref()?;
+    if base.clave_del_cubo != clave_del_cubo || base.desde != desde || base.hasta != hasta {
         return None;
     }
     let slugs: Vec<String> = dimensiones.iter().map(|d| crate::artus::slug_en_cubo(d)).collect();
-    let posiciones: Vec<usize> = slugs
-        .iter()
-        .map(|slug| base.dimensiones.iter().position(|existente| existente == slug))
-        .collect::<Option<_>>()?;
-    let mut grupos: BTreeMap<Vec<Option<String>>, f64> = BTreeMap::new();
-    for fila in &base.filas {
-        let clave: Vec<Option<String>> = posiciones.iter().map(|&p| fila.valores[p].clone()).collect();
-        *grupos.entry(clave).or_insert(0.0) += fila.unidades;
+    // Los filtros fijos de una vista (por ejemplo, un subtipo de venta) se aplican aquí con un WHERE.
+    let mut condiciones: Vec<(String, Vec<String>)> = Vec::new();
+    for filtro in filtros {
+        let dimension = crate::artus::slug_en_cubo(filtro.get("dimension")?.as_str()?);
+        let valores: Vec<String> =
+            filtro.get("values")?.as_array()?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        condiciones.push((dimension, valores));
     }
-    Some(Lectura {
-        filas: grupos
-            .into_iter()
-            .map(|(valores, unidades)| Fila { valores, unidades })
-            .collect(),
-        completa: base.completa,
-    })
+    let filas = base.proyectar(&slugs, indicador, &condiciones)?;
+    Some(Lectura { filas, completa: base.completa })
 }
 
 /// Lee `dimensiones` entre `desde` y `hasta`. La primera dimensión debe ser la de
@@ -160,15 +202,126 @@ pub async fn leer_completa_en_red(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<Lectura, String> {
+    leer_completa_multi(http, direccion_api, token, clave_del_cubo, &[INDICADOR_DE_UNIDADES], &[], dimensiones, desde, hasta).await
+}
+
+/// Igual que [`leer_completa_en_red`] pero sobre el indicador que se indique (no usa la base temporal).
+#[allow(clippy::too_many_arguments)]
+pub async fn leer_completa_con_indicador(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicador: &str,
+    dimensiones: &[&str],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Lectura, String> {
+    leer_completa_filtrada(http, direccion_api, token, clave_del_cubo, indicador, &[], dimensiones, desde, hasta).await
+}
+
+/// Igual que [`leer_completa_con_indicador`] pero con filtros fijos en todas las consultas (por ejemplo, un subtipo de venta).
+#[allow(clippy::too_many_arguments)]
+pub async fn leer_completa_filtrada(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicador: &str,
+    filtros_base: &[Value],
+    dimensiones: &[&str],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Lectura, String> {
+    if let Some(lectura) = leer_desde_base(clave_del_cubo, dimensiones, indicador, filtros_base, desde, hasta) {
+        return Ok(lectura);
+    }
+    leer_completa_multi(http, direccion_api, token, clave_del_cubo, &[indicador], filtros_base, dimensiones, desde, hasta).await
+}
+
+/// Igual que [`leer_completa_con_indicador`], usando los servidores ya conocidos para repartir una lectura cortada
+/// sin gastar una petición en enumerarlos.
+#[allow(clippy::too_many_arguments)]
+pub async fn leer_completa_con_indicador_y_servidores(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicador: &str,
+    dimensiones: &[&str],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    servidores: &[String],
+) -> Result<Lectura, String> {
+    leer_completa_multi_con_servidores(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        &[indicador],
+        &[],
+        dimensiones,
+        desde,
+        hasta,
+        Some(servidores),
+    )
+    .await
+}
+
+/// La lectura de red con todos los indicadores que se pidan a la vez: el primero va en `unidades` y los demás en `mas`.
+/// Reparte por servidor y por día cuando Artus corta la consulta.
+#[allow(clippy::too_many_arguments)]
+pub async fn leer_completa_multi(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicadores: &[&str],
+    filtros_base: &[Value],
+    dimensiones: &[&str],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Lectura, String> {
+    leer_completa_multi_con_servidores(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        indicadores,
+        filtros_base,
+        dimensiones,
+        desde,
+        hasta,
+        None,
+    )
+    .await
+}
+
+/// Igual que [`leer_completa_multi`], pero con los servidores ya conocidos: si Artus corta la consulta, se pide
+/// directamente el detalle de cada servidor sin la petición que enumera los servidores.
+#[allow(clippy::too_many_arguments)]
+pub async fn leer_completa_multi_con_servidores(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicadores: &[&str],
+    filtros_base: &[Value],
+    dimensiones: &[&str],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    servidores_conocidos: Option<&[String]>,
+) -> Result<Lectura, String> {
     let consulta = Consulta {
         http,
         direccion: format!("{}/query.php", direccion_api.trim_end_matches('/')),
         token,
         clave_del_cubo,
+        indicadores: indicadores.to_vec(),
     };
 
     // 1. El periodo completo.
-    let completo = consulta.leer(dimensiones, &[], desde, hasta).await?;
+    let completo = consulta.leer(dimensiones, filtros_base, desde, hasta).await?;
     if completo.exacta {
         return Ok(Lectura {
             filas: completo.filas,
@@ -176,18 +329,33 @@ pub async fn leer_completa_en_red(
         });
     }
 
-    // 2. Artus lo cortó: se reparte por servidor.
-    let servidores = consulta.leer(&dimensiones[..1], &[], desde, hasta).await?;
-    let nombres: BTreeSet<String> = servidores
-        .filas
-        .iter()
-        .filter_map(|fila| fila.valores.first().cloned().flatten())
-        .collect();
-
+    // 2. Artus lo cortó: se reparte por servidor (de la lista conocida o enumerándolos).
+    let mut peticiones = 1usize; // la lectura completa cortada
+    let mut completa = true;
+    let nombres: BTreeSet<String> = match servidores_conocidos {
+        Some(lista) => lista.iter().cloned().collect(),
+        None => {
+            let servidores = consulta.leer(&dimensiones[..1], filtros_base, desde, hasta).await?;
+            peticiones += 1;
+            completa = servidores.exacta;
+            servidores
+                .filas
+                .iter()
+                .filter_map(|fila| fila.valores.first().cloned().flatten())
+                .collect()
+        }
+    };
     let mut filas = Vec::new();
-    let mut completa = servidores.exacta;
     for nombre in nombres {
-        let filtro = [filtro_de_servidor(dimensiones[0], &nombre)];
+        if peticiones >= MAXIMO_AL_REPARTIR {
+            return Err(format!(
+                "la lectura de {} dimensiones no cabe en {MAXIMO_AL_REPARTIR} peticiones: Artus la corta en 5000 filas",
+                dimensiones.len()
+            ));
+        }
+        peticiones += 1;
+        let mut filtro: Vec<Value> = filtros_base.to_vec();
+        filtro.push(filtro_de_servidor(dimensiones[0], &nombre));
         match consulta.leer(dimensiones, &filtro, desde, hasta).await {
             Ok(del_servidor) => {
                 if del_servidor.exacta {
@@ -197,6 +365,13 @@ pub async fn leer_completa_en_red(
                 // 3. Ese servidor sigue cortado: día por día.
                 let mut dia = desde;
                 while dia <= hasta {
+                    if peticiones >= MAXIMO_AL_REPARTIR {
+                        return Err(format!(
+                            "la lectura de {} dimensiones no cabe en {MAXIMO_AL_REPARTIR} peticiones (el servidor «{nombre}» la pasa de 5000 filas)",
+                            dimensiones.len()
+                        ));
+                    }
+                    peticiones += 1;
                     match consulta.leer(dimensiones, &filtro, dia, dia).await {
                         Ok(del_dia) => {
                             if !del_dia.exacta {
@@ -229,11 +404,28 @@ pub async fn leer_filtrada(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<Lectura, String> {
+    leer_filtrada_con_indicador(http, direccion_api, token, clave_del_cubo, INDICADOR_DE_UNIDADES, dimensiones, filtros, desde, hasta).await
+}
+
+/// Igual que [`leer_filtrada`] sobre el indicador que se indique.
+#[allow(clippy::too_many_arguments)]
+pub async fn leer_filtrada_con_indicador(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicador: &str,
+    dimensiones: &[&str],
+    filtros: &[Value],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Lectura, String> {
     let consulta = Consulta {
         http,
         direccion: format!("{}/query.php", direccion_api.trim_end_matches('/')),
         token,
         clave_del_cubo,
+        indicadores: vec![indicador],
     };
     let pagina = consulta.leer(dimensiones, filtros, desde, hasta).await?;
     Ok(Lectura {
@@ -268,7 +460,7 @@ impl Consulta<'_> {
             let mut cuerpo = json!({
                 "cubeKey": self.clave_del_cubo,
                 "dimensions": dimensiones,
-                "indicators": [INDICADOR_DE_UNIDADES],
+                "indicators": self.indicadores,
                 "period": { "key": PERIODO_DIA, "start": inicio, "end": fin },
                 "pageSize": TAMANO_DE_PAGINA,
                 "currentPage": pagina,
@@ -290,12 +482,14 @@ impl Consulta<'_> {
                     .ok_or_else(|| format!("la respuesta no trae la columna «{nombre}»"))
             };
             let posiciones: Vec<usize> = dimensiones.iter().map(|d| posicion(d)).collect::<Result<_, _>>()?;
-            let pos_unidades = posicion(INDICADOR_DE_UNIDADES)?;
+            let pos_indicadores: Vec<usize> =
+                self.indicadores.iter().map(|i| posicion(i)).collect::<Result<_, _>>()?;
 
             for fila in carga.pointer("/payload/rows").and_then(Value::as_array).into_iter().flatten() {
                 filas.push(Fila {
                     valores: posiciones.iter().map(|&p| valor_de(fila.get(p))).collect(),
-                    unidades: unidades_de(fila.get(pos_unidades)),
+                    unidades: unidades_de(fila.get(pos_indicadores[0])),
+                    mas: pos_indicadores[1..].iter().map(|&p| unidades_de(fila.get(p))).collect(),
                 });
             }
 
@@ -308,7 +502,13 @@ impl Consulta<'_> {
                 .and_then(|i| i.get("totalExact"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if !es_exacto || total_de_paginas > MAXIMO_DE_PAGINAS {
+            // Si Artus corta la consulta en su tope, el resultado no sirve como lectura exacta y quien llamó la
+            // repartirá; se corta aquí para no gastar otras cuatro páginas que se iban a descartar.
+            if !es_exacto {
+                exacta = false;
+                break;
+            }
+            if total_de_paginas > MAXIMO_DE_PAGINAS {
                 exacta = false;
             }
             if pagina >= total_de_paginas || pagina >= MAXIMO_DE_PAGINAS {
@@ -336,7 +536,7 @@ impl Consulta<'_> {
 
             let estado = respuesta.status();
             if estado == StatusCode::TOO_MANY_REQUESTS && intento < REINTENTOS {
-                std::thread::sleep(std::time::Duration::from_secs(u64::from(3 * intento)));
+                crate::red::esperar_por_429(intento).await;
                 continue;
             }
             if !estado.is_success() {
@@ -391,26 +591,43 @@ mod pruebas {
     fn la_base_temporal_suma_las_unidades_al_proyectar_y_no_resuelve_lo_que_no_cubre() {
         let mes = NaiveDate::from_ymd_opt(2026, 12, 1).expect("fecha");
         let hoy = NaiveDate::from_ymd_opt(2026, 12, 14).expect("fecha");
-        activar_base(Extraccion {
-            desde: mes,
-            hasta: hoy,
-            dimensiones: vec!["servidor".to_string(), "vin".to_string()],
-            filas: vec![
-                Fila { valores: vec![Some("A".to_string()), Some("v1".to_string())], unidades: 1.0 },
-                Fila { valores: vec![Some("A".to_string()), Some("v1".to_string())], unidades: -1.0 },
-                Fila { valores: vec![Some("A".to_string()), Some("v2".to_string())], unidades: 2.0 },
-            ],
-            completa: true,
-        });
-        // Proyectar a servidor suma los grupos de cada VIN: +1 −1 +2 => 2 para A.
-        let lectura = leer_desde_base(&["servidor"], mes, hoy).expect("la base cubre el periodo");
+        let ruta = std::env::temp_dir().join(format!("prueba_base_ancha_{}.sqlite", std::process::id()));
+        let fila = |srv: &str, vin: &str, a: f64, b: f64| Fila {
+            valores: vec![Some(srv.to_string()), Some(vin.to_string())],
+            unidades: a,
+            mas: vec![b],
+        };
+        activar_base(
+            Extraccion {
+                clave_del_cubo: 7,
+                desde: mes,
+                hasta: hoy,
+                indicadores: vec!["uds".to_string(), "venta".to_string()],
+                dimensiones: vec!["servidor".to_string(), "vin".to_string()],
+                filas: vec![fila("A", "v1", 1.0, 10.0), fila("A", "v1", -1.0, 5.0), fila("A", "v2", 2.0, 1.0)],
+                completa: true,
+            },
+            &ruta,
+        )
+        .expect("se guarda en SQLite");
+        // Proyectar a servidor suma los grupos de cada VIN: +1 −1 +2 => 2 para A; el otro indicador, 16.
+        let lectura = leer_desde_base(7, &["servidor"], "uds", &[], mes, hoy).expect("la base cubre el periodo");
         assert_eq!(lectura.filas.len(), 1);
         assert_eq!(lectura.filas[0].unidades, 2.0);
         assert!(lectura.completa);
-        // Otro periodo, o una dimensión que la base no trae, no se resuelve desde aquí.
-        assert!(leer_desde_base(&["servidor"], mes, mes).is_none());
-        assert!(leer_desde_base(&["clientes"], mes, hoy).is_none());
+        let venta = leer_desde_base(7, &["servidor"], "venta", &[], mes, hoy).expect("segundo indicador");
+        assert_eq!(venta.filas[0].unidades, 16.0);
+        // Un filtro fijo se aplica con WHERE.
+        let filtro = [json!({ "dimension": "vin", "values": ["V2"], "by": "key" })];
+        let filtrada = leer_desde_base(7, &["servidor"], "uds", &filtro, mes, hoy).expect("filtrada");
+        assert_eq!(filtrada.filas[0].unidades, 2.0);
+        // Otro periodo, otro cubo, una dimensión o un indicador que la base no trae, no se resuelven desde aquí.
+        assert!(leer_desde_base(7, &["servidor"], "uds", &[], mes, mes).is_none());
+        assert!(leer_desde_base(8, &["servidor"], "uds", &[], mes, hoy).is_none());
+        assert!(leer_desde_base(7, &["clientes"], "uds", &[], mes, hoy).is_none());
+        assert!(leer_desde_base(7, &["servidor"], "otro", &[], mes, hoy).is_none());
         desactivar_base();
+        let _ = std::fs::remove_file(&ruta);
     }
 
     #[test]

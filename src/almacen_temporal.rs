@@ -33,7 +33,8 @@ pub struct AlmacenTemporal {
 impl AlmacenTemporal {
     /// Crea un almacén temporal nuevo para el cliente/cubo indicado.
     pub fn crear(cliente: &str, cubo: &str) -> Result<Self, String> {
-        let carpeta = std::env::temp_dir().join("rust_agente_tmp");
+        // En la carpeta `temp/` del proyecto (junto a `cache/`): ahí se ve y se limpia fácil.
+        let carpeta = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("temp");
         fs::create_dir_all(&carpeta).map_err(|e| format!("no se pudo crear carpeta temporal: {e}"))?;
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let nombre = format!("{}_{}_{}_{}.sqlite", limpiar(cliente), limpiar(cubo), std::process::id(), ts);
@@ -133,6 +134,7 @@ impl AlmacenTemporal {
 
     /// Elimina el archivo temporal. Se llama también en Drop.
     pub fn borrar(mut self) -> Result<(), String> {
+        crate::lectura::desactivar_base();
         let ruta = self.ruta.clone();
         self.conexion.take(); // cierra conexión
         borrar_archivo(&ruta)
@@ -141,6 +143,8 @@ impl AlmacenTemporal {
 
 impl Drop for AlmacenTemporal {
     fn drop(&mut self) {
+        // La base ancha (misma BD) tiene su propia conexión: se cierra primero o Windows no deja borrar el archivo.
+        crate::lectura::desactivar_base();
         let ruta = self.ruta.clone();
         self.conexion.take(); // cierra conexión antes de borrar
         let _ = fs::remove_file(&ruta);

@@ -129,6 +129,9 @@ pub struct ServidorDelArchivo {
     pub duplicados: Option<Vec<GrupoDuplicado>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companias: Option<Vec<CompaniaEvaluada>>,
+    /// Servicio y refacciones: grupos compañía-sucursal-folio orden-folio factura con más de 1 orden facturada.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordenes_duplicadas: Option<Vec<crate::venta_servicio_refacciones::informacion_duplicada::OrdenDuplicada>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub campos: Option<Vec<crate::venta_autos::formato_datos::CampoFormato>>,
     /// Prefijos: cuántos clientes del mes se revisaron en el servidor.
@@ -174,6 +177,7 @@ impl ServidorDelArchivo {
             grupos_evaluados: None,
             duplicados: None,
             companias: None,
+            ordenes_duplicadas: None,
             campos: None,
             clientes_evaluados: None,
             claves_sin_prefijo: None,
@@ -570,6 +574,72 @@ pub fn criterio_de_informacion(veredicto: &VeredictoInformacion) -> CriterioDelA
     }
 }
 
+/// Criterio «Información actualizada» de Venta Servicio y Refacciones (sobre Venta $): misma forma que el de Venta Autos.
+pub fn criterio_de_informacion_de_servicio(
+    veredicto: &crate::venta_servicio_refacciones::informacion_actualizada::Veredicto,
+) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: "Información actualizada".to_string(),
+        regla: "Todo o nada, sobre el indicador de Venta ($): el criterio vale 10 solo si todos sus servidores tienen su último día con venta en el día hábil anterior o después. Con uno que no llega, vale 0. Un servidor sin información en la ventana no se califica y su nota dice su última fecha de información.".to_string(),
+        calificacion: Some(veredicto.calificacion),
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.calificacion,
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        ultimo_dia: servidor.ultimo_dia.map(formato_dia),
+                        al_dia: servidor.calificacion.map(|_| servidor.al_dia),
+                        filas_evaluadas: servidor.calificacion.map(|_| Some(servidor.filas_evaluadas)),
+                        nota: servidor.nota.clone(),
+                        ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.calificacion)
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Criterio «Información duplicada» de Venta Servicio y Refacciones.
+pub fn criterio_de_duplicados_de_servicio(
+    veredicto: &crate::venta_servicio_refacciones::informacion_duplicada::Veredicto,
+) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: "Información duplicada".to_string(),
+        regla: "Sobre Cantidad Ordenes Reparacion Facturadas, agrupado por compañía, sucursal, folio de orden y folio de factura, la suma no debe ser mayor a 1. Las filas sin folio de orden o de factura no se evalúan. El servidor vale 10 si ningún grupo se repite y 5 si alguno sí.".to_string(),
+        calificacion: Some(veredicto.calificacion),
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: Some(dms.calificacion),
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        grupos_evaluados: Some(servidor.grupos_evaluados),
+                        ordenes_duplicadas: Some(servidor.duplicados.clone()),
+                        nota: Some(servidor.nota.clone()),
+                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
+                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
 /// Criterio «Homologación»: cubo → criterio → DMS → servidores → ítems.
 pub fn criterio_de_homologacion(veredicto: &VeredictoHomologacion) -> CriterioDelArchivo {
     CriterioDelArchivo {
@@ -691,6 +761,14 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
     }
 }
 
+/// Criterio «Nulls, NA o vacíos» de Venta Servicio y Refacciones.
+pub fn criterio_de_nulls_de_servicio(veredicto: &crate::venta_autos::nulls_na_vacios::Veredicto) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        regla: "Cada dimensión debe tener 0 filas con nulo, vacío, «NULL» o *NA. Tipo venta Serv/Most solo permite SERVICIO, REFACCIONES, MOSTRADOR y HOJALATERIA; Sub tipo venta solo NA, MANO OBRA, TOT y REFACCION. Solo se evalúan las filas con Venta ($) distinta de 0. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
+        ..criterio_de_nulls(veredicto)
+    }
+}
+
 /// Criterio «Formato de datos»: cubo → criterio → DMS → servidores → campos.
 pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
@@ -718,6 +796,61 @@ pub fn criterio_de_formato(veredicto: &crate::venta_autos::formato_datos::Veredi
                     .collect(),
             })
             .collect(),
+    }
+}
+
+/// Criterio «Formato de datos» de Venta Servicio y Refacciones (mismo formato de salida que Venta Autos).
+pub fn criterio_de_formato_de_servicio(
+    veredicto: &crate::venta_servicio_refacciones::formato_datos::Veredicto,
+) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: "Formato de datos".to_string(),
+        regla: "Solo se revisan los campos cuyo nombre contiene FECHA: deben traer una fecha válida AAAA-MM-DD o el valor por defecto 1900-01-01. Se leen sobre Venta ($) del mes. El servidor vale 10 si todos cumplen y 5 si alguno no.".to_string(),
+        calificacion: Some(veredicto.calificacion),
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: Some(dms.calificacion),
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        campos: Some(
+                            servidor
+                                .campos
+                                .iter()
+                                .map(|c| crate::venta_autos::formato_datos::CampoFormato {
+                                    campo: c.campo.clone(),
+                                    nombre: c.nombre.clone(),
+                                    tipo: c.tipo.clone(),
+                                    valores_incumplidos: c.valores_incumplidos,
+                                    ejemplo_incumplido: c.ejemplo_incumplido.clone(),
+                                    cumple: c.cumple,
+                                    filas_evaluadas: c.filas_evaluadas,
+                                })
+                                .collect(),
+                        ),
+                        nota: Some(servidor.nota.clone()),
+                        filas_evaluadas: Some(Some(servidor.filas_evaluadas)),
+                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Criterio «Prefijos en claves» de Venta Servicio y Refacciones (tres vistas por servidor).
+pub fn criterio_de_prefijos_de_servicio(veredicto: &crate::venta_autos::prefijos_claves::Veredicto) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        criterio: "Prefijos en dimensiones claves".to_string(),
+        regla: "En tres vistas del mes (Clientes con Sub tipo MANO OBRA/REFACCION/TOT y SERVICIO; Refacción con Sub tipo REFACCION y SERVICIO; Refacción con Sub tipo REFACCION) toda clave debe traer prefijo antes del primer guion. El servidor vale 10 si las tres cumplen y 5 si alguna falla; la nota dice en cuál vista y qué claves.".to_string(),
+        ..criterio_de_prefijos(veredicto)
     }
 }
 
@@ -757,7 +890,15 @@ pub fn criterio_de_prefijos(veredicto: &crate::venta_autos::prefijos_claves::Ver
 
 /// Escribe `<CLIENTE>.json` en `evaluaciones/venta autos/` y devuelve su ruta.
 pub fn guardar(cliente: &str, archivo: &ArchivoDelCliente) -> Result<PathBuf, String> {
-    let carpeta: PathBuf = CARPETA_DE_SALIDA.iter().collect();
+    guardar_en(&CARPETA_DE_SALIDA, cliente, archivo)
+}
+
+/// Carpeta de salida de Venta Servicio y Refacciones.
+pub const CARPETA_DE_SERVICIO: [&str; 2] = ["evaluaciones", "venta servicio y refacciones"];
+
+/// Escribe `<CLIENTE>.json` en la carpeta indicada y devuelve su ruta.
+pub fn guardar_en(carpeta: &[&str], cliente: &str, archivo: &ArchivoDelCliente) -> Result<PathBuf, String> {
+    let carpeta: PathBuf = carpeta.iter().collect();
     fs::create_dir_all(&carpeta)
         .map_err(|error| format!("no se pudo crear '{}': {error}", carpeta.display()))?;
 

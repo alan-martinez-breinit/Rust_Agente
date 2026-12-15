@@ -69,8 +69,17 @@ pub fn es_nombre_na(descripcion: &str) -> bool {
     normalizar(descripcion) == "NA"
 }
 
-fn claves_de(descripcion: &str, candidatas: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+fn claves_de(descripcion: &str, candidatas: &BTreeMap<String, Vec<String>>, formato: Formato) -> Vec<String> {
     if let Some(claves) = candidatas.get(descripcion).filter(|claves| !claves.is_empty()) {
+        // Si todas las claves del nombre coinciden en validez (todas con prefijo o todas sin él), saber cuál vendió
+        // en cada servidor no cambia el veredicto: se usa una sola representativa. Así un nombre con 158 claves no
+        // gasta 158 peticiones de verificación (con 668 claves ambiguas eran 334 s de la corrida).
+        if claves.len() > 1 {
+            let validez = clave_valida(&claves[0], formato);
+            if claves.iter().all(|clave| clave_valida(clave, formato) == validez) {
+                return vec![claves[0].clone()];
+            }
+        }
         return claves.clone();
     }
     if descripcion.trim() == CLAVE_SIN_CLIENTE {
@@ -92,10 +101,11 @@ fn vendio_en(clave: &str, servidor: &str, servidores_de_clave: &BTreeMap<String,
 pub fn claves_por_verificar(
     clientes: &[ClienteDelMes],
     candidatas: &BTreeMap<String, Vec<String>>,
+    formato: Formato,
 ) -> BTreeSet<String> {
     let mut por_verificar = BTreeSet::new();
     for cliente in clientes {
-        let claves = claves_de(&cliente.descripcion, candidatas);
+        let claves = claves_de(&cliente.descripcion, candidatas, formato);
         if claves.len() > 1 {
             por_verificar.extend(claves);
         }
@@ -123,7 +133,7 @@ pub fn asignar_claves(
 ) -> ClavesAsignadas {
     let mut asignadas = ClavesAsignadas::default();
     for cliente in clientes {
-        let claves = claves_de(&cliente.descripcion, candidatas);
+        let claves = claves_de(&cliente.descripcion, candidatas, formato);
         if claves.is_empty() {
             if !asignadas.sin_ubicar.contains(&cliente.descripcion) {
                 asignadas.sin_ubicar.push(cliente.descripcion.clone());
@@ -295,7 +305,9 @@ mod pruebas {
             Formato::AlInicio,
         );
 
-        assert_eq!(claves_de_filas(&asignadas, "A"), vec!["12345".to_string(), "67890".to_string()]);
+        // Todas las claves son inválidas: da igual cuál vendió, se usa la representativa y el cliente falla igual.
+        assert_eq!(claves_de_filas(&asignadas, "A"), vec!["12345".to_string()]);
+        assert!(asignadas.sin_ubicar.is_empty());
     }
 
     #[test]
@@ -315,9 +327,27 @@ mod pruebas {
         assert_eq!(claves_de_filas(&asignadas, "A"), vec!["343945".to_string()]);
         assert_eq!(claves_de_filas(&asignadas, "B"), vec!["S03-TOS-343945".to_string()]);
         assert_eq!(
-            claves_por_verificar(&clientes, &por_nombre),
+            claves_por_verificar(&clientes, &por_nombre, Formato::AlInicio),
             BTreeSet::from(["343945".to_string(), "S03-TOS-343945".to_string()])
         );
+    }
+
+    #[test]
+    fn un_nombre_con_todas_sus_claves_iguales_no_gasta_verificacion() {
+        // Si todas las claves del nombre cumplen (o ninguna cumple), no hace falta saber cuál vendió en cada
+        // servidor: se colapsan a una representativa y no se pide verificación.
+        let clientes = vec![cliente("A", "XK MEDIA S.A. DE C.V."), cliente("B", "XK MEDIA S.A. DE C.V.")];
+        let solo_malas = candidatas(&[("XK MEDIA S.A. DE C.V.", &["3848", "38660", "39238"])]);
+        assert!(claves_por_verificar(&clientes, &solo_malas, Formato::AlInicio).is_empty());
+        let asignadas = asignar_claves(&clientes, &solo_malas, &BTreeMap::new(), Formato::AlInicio);
+        assert_eq!(claves_de_filas(&asignadas, "A"), vec!["3848".to_string()]);
+        assert_eq!(claves_de_filas(&asignadas, "B"), vec!["3848".to_string()]);
+
+        let solo_buenas = candidatas(&[("XK MEDIA S.A. DE C.V.", &["SA1-3848", "S2-38660", "PS-9"])]);
+        assert!(claves_por_verificar(&clientes, &solo_buenas, Formato::AlInicio).is_empty());
+        let asignadas = asignar_claves(&clientes, &solo_buenas, &BTreeMap::new(), Formato::AlInicio);
+        assert_eq!(claves_de_filas(&asignadas, "A"), vec!["SA1-3848".to_string()]);
+        assert!(asignadas.sin_ubicar.is_empty());
     }
 
     #[test]
@@ -346,25 +376,31 @@ mod pruebas {
 
     #[test]
     fn un_nombre_con_varias_claves_usa_la_que_vendio_en_ese_servidor() {
-        // «RIVERA» tiene una clave de Hyundai Interlomas y otra de Hyundai Santa Fe: en Santa Fe solo cuenta la suya.
+        // «RIVERA» tiene una clave buena en Hyundai Interlomas y una sin prefijo en Hyundai Santa Fe: como discrepan
+        // en validez, se verifica cuál vendió en cada servidor y en Santa Fe solo cuenta la suya.
         let clientes = vec![cliente("Hyundai Santa Fe", "RIVERA")];
-        let por_nombre = candidatas(&[("RIVERA", &["HYI-3705", "S10-HYS-133737"])]);
+        let por_nombre = candidatas(&[("RIVERA", &["HYI-3705", "133737"])]);
         let mut servidores: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         servidores.insert("HYI-3705".to_string(), BTreeSet::from(["Hyundai Interlomas".to_string()]));
-        servidores.insert("S10-HYS-133737".to_string(), BTreeSet::from(["Hyundai Santa Fe".to_string()]));
+        servidores.insert("133737".to_string(), BTreeSet::from(["Hyundai Santa Fe".to_string()]));
 
         let asignadas = asignar_claves(&clientes, &por_nombre, &servidores, Formato::AlInicio);
 
-        assert_eq!(claves_de_filas(&asignadas, "Hyundai Santa Fe"), vec!["S10-HYS-133737".to_string()]);
+        assert_eq!(claves_de_filas(&asignadas, "Hyundai Santa Fe"), vec!["133737".to_string()]);
+        assert_eq!(
+            claves_por_verificar(&clientes, &por_nombre, Formato::AlInicio),
+            BTreeSet::from(["HYI-3705".to_string(), "133737".to_string()])
+        );
     }
 
     #[test]
     fn un_nombre_cuyas_claves_no_vendieron_en_ese_servidor_no_se_asigna_ahi() {
+        // Claves que discrepan en validez (una con prefijo y otra sin él): se verifica y ninguna vendió en Santa Fe.
         let clientes = vec![cliente("Hyundai Santa Fe", "RIVERA")];
-        let por_nombre = candidatas(&[("RIVERA", &["HYI-3705", "HYI-725"])]);
+        let por_nombre = candidatas(&[("RIVERA", &["HYI-3705", "999"])]);
         let mut servidores: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         servidores.insert("HYI-3705".to_string(), BTreeSet::from(["Hyundai Interlomas".to_string()]));
-        servidores.insert("HYI-725".to_string(), BTreeSet::from(["Hyundai Interlomas".to_string()]));
+        servidores.insert("999".to_string(), BTreeSet::from(["Hyundai Interlomas".to_string()]));
 
         let asignadas = asignar_claves(&clientes, &por_nombre, &servidores, Formato::AlInicio);
 
