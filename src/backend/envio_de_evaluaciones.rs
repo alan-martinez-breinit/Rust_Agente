@@ -295,7 +295,13 @@ mod pruebas {
     }
 
     fn sesion_en(direccion: String) -> SesionDelBackend {
-        SesionDelBackend { direccion, cookie: "dca_sesion=token-de-prueba".into(), cuentas: vec![], erps: vec![] }
+        SesionDelBackend {
+            direccion,
+            cookie: "dca_sesion=token-de-prueba".into(),
+            cuentas: vec![],
+            erps: vec![],
+            cargas_de_noche: std::sync::Mutex::new(None),
+        }
     }
 
     #[tokio::test]

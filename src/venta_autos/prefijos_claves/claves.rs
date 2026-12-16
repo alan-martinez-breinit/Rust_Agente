@@ -113,6 +113,191 @@ pub fn claves_por_verificar(
     por_verificar
 }
 
+/// Las claves que hay que verificar de cada nombre (solo los nombres con más de una clave, ver `claves_por_verificar`).
+/// El nombre va normalizado y sus claves ordenadas y sin repetir.
+pub fn claves_a_verificar_por_nombre(
+    clientes: &[ClienteDelMes],
+    candidatas: &BTreeMap<String, Vec<String>>,
+    formato: Formato,
+) -> BTreeMap<String, Vec<String>> {
+    let mut por_nombre: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for cliente in clientes {
+        let claves = claves_de(&cliente.descripcion, candidatas, formato);
+        if claves.len() > 1 {
+            por_nombre.entry(normalizar(&cliente.descripcion)).or_default().extend(claves);
+        }
+    }
+    por_nombre.into_iter().map(|(nombre, claves)| (nombre, claves.into_iter().collect())).collect()
+}
+
+/// Reparte las verificaciones en lotes de como mucho `tamano` claves. Cada lote lleva UNA clave por nombre: en una
+/// consulta la dimensión de Clientes sale con su nombre, no con su clave, así que con una sola clave por nombre cada
+/// fila del resultado es de esa clave. Por ronda se toma la clave número r de cada nombre. Devuelve (clave, nombre).
+pub fn lotes_de_verificacion(por_nombre: &BTreeMap<String, Vec<String>>, tamano: usize) -> Vec<Vec<(String, String)>> {
+    let mut lotes = Vec::new();
+    let maximo = por_nombre.values().map(Vec::len).max().unwrap_or(0);
+    for ronda in 0..maximo {
+        let de_la_ronda: Vec<(String, String)> = por_nombre
+            .iter()
+            .filter_map(|(nombre, claves)| claves.get(ronda).map(|clave| (clave.clone(), nombre.clone())))
+            .collect();
+        lotes.extend(de_la_ronda.chunks(tamano.max(1)).map(<[(String, String)]>::to_vec));
+    }
+    lotes
+}
+
+/// Los servidores donde vendió cada clave de un lote, a partir de sus filas (servidor, descripción del cliente,
+/// unidades). Solo cuentan las filas con unidades distintas de cero. Una clave sin filas queda con un conjunto vacío.
+pub fn servidores_de_lote(
+    filas: &[(Option<String>, Option<String>, f64)],
+    lote: &[(String, String)],
+) -> BTreeMap<String, BTreeSet<String>> {
+    let por_nombre: BTreeMap<String, &str> = lote.iter().map(|(clave, nombre)| (normalizar(nombre), clave.as_str())).collect();
+    let mut resultado: BTreeMap<String, BTreeSet<String>> =
+        lote.iter().map(|(clave, _)| (clave.clone(), BTreeSet::new())).collect();
+    for (servidor, descripcion, unidades) in filas {
+        let (Some(servidor), Some(descripcion)) = (servidor, descripcion) else {
+            continue;
+        };
+        if !unidades_distintas_de_cero(*unidades) {
+            continue;
+        }
+        if let Some(clave) = por_nombre.get(&normalizar(descripcion)) {
+            resultado.entry((*clave).to_string()).or_default().insert(servidor.clone());
+        }
+    }
+    resultado
+}
+
+#[cfg(test)]
+mod pruebas_de_lotes {
+    use super::*;
+
+    fn lista(pares: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        pares
+            .iter()
+            .map(|(nombre, claves)| (nombre.to_string(), claves.iter().map(|c| c.to_string()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn cada_ronda_lleva_una_clave_por_nombre() {
+        let por_nombre = lista(&[("a", &["c1", "c2", "c3"]), ("b", &["c4"])]);
+        let lotes = lotes_de_verificacion(&por_nombre, 10);
+        assert_eq!(lotes.len(), 3);
+        assert_eq!(lotes[0], vec![("c1".to_string(), "a".to_string()), ("c4".to_string(), "b".to_string())]);
+        assert_eq!(lotes[1], vec![("c2".to_string(), "a".to_string())]);
+        assert_eq!(lotes[2], vec![("c3".to_string(), "a".to_string())]);
+        // Ningún lote repite un nombre.
+        for lote in &lotes {
+            let nombres: BTreeSet<&str> = lote.iter().map(|(_, n)| n.as_str()).collect();
+            assert_eq!(nombres.len(), lote.len());
+        }
+    }
+
+    #[test]
+    fn un_lote_no_pasa_de_su_tamano() {
+        let por_nombre = lista(&[("a", &["c1"]), ("b", &["c2"]), ("c", &["c3"])]);
+        let lotes = lotes_de_verificacion(&por_nombre, 2);
+        assert_eq!(lotes.len(), 2);
+        assert!(lotes.iter().all(|l| l.len() <= 2));
+    }
+
+    #[test]
+    fn sin_nombres_no_hay_lotes() {
+        assert!(lotes_de_verificacion(&BTreeMap::new(), 10).is_empty());
+    }
+
+    #[test]
+    fn cada_fila_se_atribuye_a_la_clave_de_su_nombre() {
+        let lote = vec![("c1".to_string(), "a".to_string()), ("c4".to_string(), "b".to_string())];
+        let filas = vec![
+            (Some("S1".to_string()), Some("A".to_string()), 5.0),
+            (Some("S2".to_string()), Some("A".to_string()), 0.0),
+            (Some("S3".to_string()), Some("b".to_string()), -2.0),
+            (None, Some("a".to_string()), 1.0),
+        ];
+        let servidores = servidores_de_lote(&filas, &lote);
+        assert_eq!(servidores["c1"], BTreeSet::from(["S1".to_string()]));
+        assert_eq!(servidores["c4"], BTreeSet::from(["S3".to_string()]));
+    }
+
+    #[test]
+    fn una_clave_sin_filas_queda_vacia() {
+        let lote = vec![("c9".to_string(), "z".to_string())];
+        let servidores = servidores_de_lote(&[], &lote);
+        assert!(servidores["c9"].is_empty());
+    }
+}
+
+/// Los servidores donde vendió cada clave de un lote, a partir de filas con la dimensión de tipo de venta (servidor,
+/// descripción del cliente, tipo, unidades). Con `tipos` (descripciones de tipo permitidas) solo cuentan las filas de
+/// esos tipos; sin él, todas. Las unidades de cada (servidor, clave) se suman antes de mirar si son distintas de cero,
+/// igual que Artus al agrupar: así una sola consulta sirve a una vista con filtro de tipo y a otra sin él.
+pub fn servidores_de_lote_con_tipo(
+    filas: &[(Option<String>, Option<String>, Option<String>, f64)],
+    lote: &[(String, String)],
+    tipos: Option<&BTreeSet<String>>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let por_nombre: BTreeMap<String, &str> = lote.iter().map(|(clave, nombre)| (normalizar(nombre), clave.as_str())).collect();
+    let mut resultado: BTreeMap<String, BTreeSet<String>> =
+        lote.iter().map(|(clave, _)| (clave.clone(), BTreeSet::new())).collect();
+    let mut sumas: BTreeMap<(String, String), f64> = BTreeMap::new();
+    for (servidor, descripcion, tipo, unidades) in filas {
+        let (Some(servidor), Some(descripcion)) = (servidor, descripcion) else {
+            continue;
+        };
+        if let Some(permitidos) = tipos {
+            let Some(tipo) = tipo else {
+                continue;
+            };
+            if !permitidos.contains(&normalizar(tipo)) {
+                continue;
+            }
+        }
+        if let Some(clave) = por_nombre.get(&normalizar(descripcion)) {
+            *sumas.entry((servidor.clone(), (*clave).to_string())).or_insert(0.0) += unidades;
+        }
+    }
+    for ((servidor, clave), suma) in sumas {
+        if unidades_distintas_de_cero(suma) {
+            resultado.entry(clave).or_default().insert(servidor);
+        }
+    }
+    resultado
+}
+
+#[cfg(test)]
+mod pruebas_de_tipo {
+    use super::*;
+
+    #[test]
+    fn la_vista_con_tipo_solo_suma_sus_tipos_y_la_otra_suma_todo() {
+        let lote = vec![("c1".to_string(), "a".to_string())];
+        // S1: SERVICIO +5 y MOSTRADOR −5. Sin tipo suma 0 (no cuenta); con SERVICIO suma 5 (sí).
+        // S2: solo MOSTRADOR +3. Sin tipo cuenta; con SERVICIO no.
+        let filas = vec![
+            (Some("S1".to_string()), Some("A".to_string()), Some("SERVICIO".to_string()), 5.0),
+            (Some("S1".to_string()), Some("A".to_string()), Some("MOSTRADOR".to_string()), -5.0),
+            (Some("S2".to_string()), Some("A".to_string()), Some("MOSTRADOR".to_string()), 3.0),
+        ];
+        let tipos = BTreeSet::from(["SERVICIO".to_string()]);
+        let con = servidores_de_lote_con_tipo(&filas, &lote, Some(&tipos));
+        let sin = servidores_de_lote_con_tipo(&filas, &lote, None);
+        assert_eq!(con["c1"], BTreeSet::from(["S1".to_string()]));
+        assert_eq!(sin["c1"], BTreeSet::from(["S2".to_string()]));
+    }
+
+    #[test]
+    fn una_fila_sin_tipo_no_cuenta_para_la_vista_con_tipo() {
+        let lote = vec![("c1".to_string(), "a".to_string())];
+        let filas = vec![(Some("S1".to_string()), Some("A".to_string()), None, 4.0)];
+        let tipos = BTreeSet::from(["SERVICIO".to_string()]);
+        assert!(servidores_de_lote_con_tipo(&filas, &lote, Some(&tipos))["c1"].is_empty());
+        assert_eq!(servidores_de_lote_con_tipo(&filas, &lote, None)["c1"], BTreeSet::from(["S1".to_string()]));
+    }
+}
+
 /// Resultado de asignar claves: las filas para la regla y los nombres que no se pudieron ubicar en el catálogo o en el servidor.
 #[derive(Debug, Clone, Default)]
 pub struct ClavesAsignadas {

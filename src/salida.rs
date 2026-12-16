@@ -110,6 +110,18 @@ pub struct DmsDelArchivo {
     pub servidores: Vec<ServidorDelArchivo>,
 }
 
+/// Una sucursal de un servidor en «Información actualizada» de Inventario Autos.
+#[derive(Serialize)]
+pub struct SucursalDelArchivo {
+    pub sucursal: String,
+    /// La fecha de la sucursal que cuenta (`AAAA/MM/DD`): con FechaFinOP, la de hoy o la del día hábil anterior (no se
+    /// manda si no tiene ninguna); con Fecha Entrada Inventario, su última fecha.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ultimo_movimiento: Option<String>,
+    /// `true` si llega al día hábil anterior (o después).
+    pub al_dia: bool,
+}
+
 /// Un servidor. Cada criterio llena solo los campos que le corresponden.
 #[derive(Serialize)]
 pub struct ServidorDelArchivo {
@@ -149,6 +161,9 @@ pub struct ServidorDelArchivo {
     /// Prefijos: registros con prefijo cuyo cliente es NA (`S15-NA`); no entran en la evaluación.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registros_na: Option<Vec<String>>,
+    /// Inventario Autos: cada sucursal del servidor con su último movimiento y si llega al día hábil anterior.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sucursales: Option<Vec<SucursalDelArchivo>>,
     /// Por qué el servidor sacó esa calificación (la dicen los criterios que la explican por servidor).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nota: Option<String>,
@@ -184,6 +199,7 @@ impl ServidorDelArchivo {
             claves_evaluadas: None,
             claves_con_advertencia: None,
             registros_na: None,
+            sucursales: None,
             nota: None,
             sin_registros: None,
             filas_evaluadas: None,
@@ -476,6 +492,66 @@ mod pruebas {
         assert!(json["motivo"].as_str().expect("motivo").contains("quedó incompleta"));
     }
 
+    fn filas_de_inventario() -> Vec<crate::inventario_autos::informacion_actualizada::FilaDeInventario> {
+        use crate::inventario_autos::informacion_actualizada::FilaDeInventario;
+        let fila = |sucursal: &str, fecha: &str, unidades: f64| FilaDeInventario {
+            servidor: "A".into(),
+            sucursal: Some(sucursal.into()),
+            fecha: fecha.into(),
+            unidades,
+        };
+        vec![fila("Norte", "2026-12-10", 12.0), fila("Sur", "2026-11-30", 4.0)]
+    }
+
+    #[test]
+    fn inventario_autos_con_fin_op_manda_el_servidor_y_las_sucursales_en_el_criterio() {
+        use crate::inventario_autos::informacion_actualizada::{informacion_actualizada_fin_op, observar};
+        let dms = std::collections::BTreeMap::from([("A".to_string(), "BPRO".to_string())]);
+        let hoy = NaiveDate::from_ymd_opt(2026, 12, 10).expect("fecha");
+        let esperada = NaiveDate::from_ymd_opt(2026, 12, 9).expect("fecha");
+        let veredicto = informacion_actualizada_fin_op(
+            &observar(&filas_de_inventario(), &dms),
+            &[],
+            esperada,
+            hoy,
+            &std::collections::BTreeMap::new(),
+        );
+        let json = serde_json::to_value(criterio_de_informacion_de_inventario(&veredicto)).expect("json");
+        let a = &json["dms"][0]["servidores"][0];
+        // La FechaFinOP de hoy vale 10; solo cuentan las unidades de esa fecha.
+        assert_eq!(a["filas_evaluadas"], 12);
+        assert_eq!(a["calificacion"], 10.0);
+        assert_eq!(a["al_dia"], true);
+        assert_eq!(a["ultimo_dia"], "2026/12/10");
+        assert_eq!(a["sucursales"][0]["sucursal"], "Norte");
+        assert_eq!(a["sucursales"][0]["ultimo_movimiento"], "2026/12/10");
+        assert_eq!(a["sucursales"][0]["al_dia"], true);
+        assert_eq!(a["sucursales"][1]["sucursal"], "Sur");
+        assert!(a["sucursales"][1].get("ultimo_movimiento").is_none(), "la ruta A no manda una fecha máxima");
+        assert_eq!(a["sucursales"][1]["al_dia"], false);
+        assert!(a["nota"].as_str().expect("nota").contains("Sucursales atrasadas: Sur."));
+        let regla = json["regla"].as_str().expect("regla");
+        assert!(regla.starts_with("Se usa FechaFinOP"), "{regla}");
+        assert!(regla.contains("Cargas de noche"), "{regla}");
+    }
+
+    #[test]
+    fn inventario_autos_sin_fin_op_manda_la_fecha_maxima_por_servidor() {
+        use crate::inventario_autos::informacion_actualizada::{informacion_actualizada_entrada_inv, observar};
+        let dms = std::collections::BTreeMap::from([("A".to_string(), "BPRO".to_string())]);
+        let hoy = NaiveDate::from_ymd_opt(2026, 12, 10).expect("fecha");
+        let veredicto = informacion_actualizada_entrada_inv(&observar(&filas_de_inventario(), &dms), &[], hoy, hoy);
+        let json = serde_json::to_value(criterio_de_informacion_de_inventario(&veredicto)).expect("json");
+        let a = &json["dms"][0]["servidores"][0];
+        assert_eq!(a["filas_evaluadas"], 12);
+        assert_eq!(a["calificacion"], 10.0);
+        assert_eq!(a["ultimo_dia"], "2026/12/10");
+        assert_eq!(a["sucursales"][1]["ultimo_movimiento"], "2026/11/30");
+        assert!(a["nota"].as_str().expect("nota").contains("Sur (última fecha 2026/11/30)"));
+        let regla = json["regla"].as_str().expect("regla");
+        assert!(regla.starts_with("Se usa Fecha Entrada Inventario"), "{regla}");
+    }
+
     #[test]
     fn informacion_actualizada_manda_las_unidades_de_la_ventana_como_filas_evaluadas() {
         use crate::venta_autos::informacion_actualizada::{ServidorObservado, informacion_actualizada};
@@ -599,6 +675,74 @@ pub fn criterio_de_informacion_de_servicio(
                         al_dia: servidor.calificacion.map(|_| servidor.al_dia),
                         filas_evaluadas: servidor.calificacion.map(|_| Some(servidor.filas_evaluadas)),
                         nota: servidor.nota.clone(),
+                        ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.calificacion)
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Texto de la regla de «Información actualizada» de Inventario Autos, según las rutas que usaron los servidores.
+fn regla_de_informacion_de_inventario(
+    rutas: &std::collections::BTreeSet<crate::inventario_autos::informacion_actualizada::Ruta>,
+) -> &'static str {
+    use crate::inventario_autos::informacion_actualizada::Ruta;
+    match (rutas.contains(&Ruta::FechaFinOp), rutas.contains(&Ruta::FechaEntradaInv)) {
+        (true, false) => REGLA_FECHA_FIN_OP,
+        (false, true) => REGLA_FECHA_ENTRADA,
+        _ => REGLA_MIXTA,
+    }
+}
+
+/// Las rutas que usaron los servidores del veredicto.
+fn rutas_de(
+    veredicto: &crate::inventario_autos::informacion_actualizada::Veredicto,
+) -> std::collections::BTreeSet<crate::inventario_autos::informacion_actualizada::Ruta> {
+    veredicto.dms.iter().flat_map(|dms| dms.servidores.iter().map(|servidor| servidor.ruta)).collect()
+}
+
+const REGLA_FECHA_FIN_OP: &str = "Se usa FechaFinOP, con existencia distinta de 0. Por servidor: 10 si su FechaFinOP es hoy. Si es la del día hábil anterior: 10 si el servidor corre antes de medianoche y 5 si corre después o no hay dato de su horario. Cualquier otra fecha: 5. El horario sale de «Cargas de noche» del backend (cuenta el tramo con más ejecuciones). El DMS y el cubo promedian. Un servidor sin movimientos en el último año no se califica.";
+const REGLA_FECHA_ENTRADA: &str = "Se usa Fecha Entrada Inventario, con existencia distinta de 0 y la fecha máxima por servidor. 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en cualquier otro caso. El DMS y el cubo promedian. Un servidor sin movimientos en el último año no se califica.";
+const REGLA_MIXTA: &str = "Cada servidor usa la ruta de su DMS. SIA, QUITER e INTEGRAL van por Fecha Entrada Inventario; los demás van por FechaFinOP si el cubo la trae, y por Fecha Entrada Inventario si no. Con FechaFinOP: 10 si es hoy; si es el día hábil anterior, 10 si el servidor corre antes de medianoche y 5 si corre después o no hay dato; cualquier otra fecha, 5. Con Fecha Entrada Inventario (fecha máxima por servidor): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso. El DMS y el cubo promedian. Un servidor sin movimientos en el último año no se califica.";
+
+/// Criterio «Información actualizada» de Inventario Autos: calificación del servidor por la ruta del cubo (FechaFinOP o
+/// Fecha Entrada Inventario), con el detalle por sucursal en las notas.
+pub fn criterio_de_informacion_de_inventario(
+    veredicto: &crate::inventario_autos::informacion_actualizada::Veredicto,
+) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: "Información actualizada".to_string(),
+        regla: regla_de_informacion_de_inventario(&rutas_de(veredicto)).to_string(),
+        calificacion: Some(veredicto.calificacion),
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.calificacion,
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        ultimo_dia: servidor.ultimo_dia.map(formato_dia),
+                        al_dia: servidor.calificacion.map(|_| servidor.al_dia),
+                        filas_evaluadas: servidor.calificacion.map(|_| Some(servidor.unidades)),
+                        nota: servidor.nota.clone(),
+                        sucursales: (!servidor.sucursales.is_empty()).then(|| {
+                            servidor
+                                .sucursales
+                                .iter()
+                                .map(|sucursal| SucursalDelArchivo {
+                                    sucursal: sucursal.sucursal.clone(),
+                                    ultimo_movimiento: sucursal.ultimo_movimiento.map(formato_dia),
+                                    al_dia: sucursal.al_dia,
+                                })
+                                .collect()
+                        }),
                         ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
@@ -895,6 +1039,9 @@ pub fn guardar(cliente: &str, archivo: &ArchivoDelCliente) -> Result<PathBuf, St
 
 /// Carpeta de salida de Venta Servicio y Refacciones.
 pub const CARPETA_DE_SERVICIO: [&str; 2] = ["evaluaciones", "venta servicio y refacciones"];
+
+/// Carpeta de salida de Inventario Autos.
+pub const CARPETA_DE_INVENTARIO_AUTOS: [&str; 2] = ["evaluaciones", "inventario autos"];
 
 /// Escribe `<CLIENTE>.json` en la carpeta indicada y devuelve su ruta.
 pub fn guardar_en(carpeta: &[&str], cliente: &str, archivo: &ArchivoDelCliente) -> Result<PathBuf, String> {

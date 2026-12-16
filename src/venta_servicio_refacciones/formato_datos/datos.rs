@@ -8,6 +8,7 @@
 //! de CONTINENTAL), así que no se agrupa.
 
 use chrono::NaiveDate;
+use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use reqwest::StatusCode;
 use reqwest::header::ACCEPT;
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 /// Indicador de Venta ($) del cubo Venta Servicio y Refacciones.
 const INDICADOR_DE_VENTA: &str = "venta";
 use crate::calendario::formato_iso;
+use crate::lectura::SIMULTANEAS;
 use super::{Campo, Observacion};
 
 const TAMANO_DE_PAGINA: u32 = 1000;
@@ -35,21 +37,19 @@ pub async fn observaciones(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<(Vec<Observacion>, Vec<String>, usize), String> {
+    // Cada campo es una lectura aparte: se piden en paralelo y las observaciones salen en el orden de `campos`.
+    let lecturas: Vec<Result<(Vec<(String, Option<String>)>, bool, usize), String>> = stream::iter(campos.iter().map(|campo| {
+        pares_de_campo(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, &campo.slug, desde, hasta)
+    }))
+    .buffered(SIMULTANEAS)
+    .collect()
+    .await;
+
     let mut resultado = Vec::new();
     let mut incompletos = Vec::new();
     let mut peticiones = 0usize;
-    for campo in campos {
-        let (pares, exacto, paginas) = pares_de_campo(
-            http,
-            direccion_api,
-            token,
-            clave_del_cubo,
-            dimension_de_servidor,
-            &campo.slug,
-            desde,
-            hasta,
-        )
-        .await?;
+    for (campo, lectura) in campos.iter().zip(lecturas) {
+        let (pares, exacto, paginas) = lectura?;
         peticiones += paginas;
         if !exacto {
             incompletos.push(campo.slug.clone());

@@ -5,6 +5,7 @@ mod auth;
 mod backend;
 mod cache;
 mod calendario;
+mod redaccion;
 mod cxc;
 mod finanzas;
 mod inventario_autos;
@@ -29,6 +30,7 @@ use reqwest::Client;
 use artus::NOMBRE_DEL_CUBO;
 use auth::Credenciales;
 use backend::SesionDelBackend;
+use backend::cargas_de_noche::{ProgramacionDeCarga, programacion_de_los_servidores};
 use backend::resolucion_de_cuenta::resolver_cuenta_del_backend;
 use salida::CriterioDelArchivo;
 use venta_autos::homologacion;
@@ -83,18 +85,57 @@ async fn main() {
 
     let hoy = calendario::hoy_en_mexico();
     let fecha_esperada = calendario::dia_habil_anterior(hoy);
-    println!("Hoy: {hoy} · día hábil anterior (esperado): {fecha_esperada}\n");
+    println!("Hoy: {hoy} · día hábil anterior (esperado): {fecha_esperada}");
+    let cubos = cubos_a_evaluar();
+    println!("Cubos a evaluar: {}\n", cubos.iter().cloned().collect::<Vec<_>>().join(", "));
 
     for cliente in &clientes {
         println!("== {} ==", cliente.identificador);
-        if let Err(error) = evaluar_cliente(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
-            println!("  ERROR: {error}");
+        if cubos.contains(CUBO_VENTA_AUTOS) {
+            if let Err(error) = evaluar_cliente(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
+                println!("  ERROR: {error}");
+            }
         }
-        if let Err(error) = evaluar_servicio_y_refacciones(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
-            println!("  ERROR (Venta Servicio y Refacciones): {error}");
+        if cubos.contains(CUBO_VENTA_SERVICIO) {
+            if let Err(error) = evaluar_servicio_y_refacciones(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
+                println!("  ERROR (Venta Servicio y Refacciones): {error}");
+            }
+        }
+        if cubos.contains(CUBO_INVENTARIO_AUTOS) {
+            if let Err(error) = evaluar_inventario_autos(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
+                println!("  ERROR (Inventario Autos): {error}");
+            }
         }
         println!();
     }
+}
+
+const CUBO_VENTA_AUTOS: &str = "venta-autos";
+const CUBO_VENTA_SERVICIO: &str = "venta-servicio";
+const CUBO_INVENTARIO_AUTOS: &str = "inventario-autos";
+
+/// `CUBOS=inventario-autos` (o `CUBOS=venta-autos,inventario-autos`, o `CUBOS=todos`) elige qué cubos se evalúan. Sin la
+/// variable corren Venta Autos y Venta Servicio y Refacciones.
+fn cubos_a_evaluar() -> BTreeSet<String> {
+    let conocidos = [CUBO_VENTA_AUTOS, CUBO_VENTA_SERVICIO, CUBO_INVENTARIO_AUTOS];
+    let pedidos: BTreeSet<String> = env::var("CUBOS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|cubo| cubo.trim().to_lowercase())
+        .filter(|cubo| !cubo.is_empty())
+        .collect();
+    if pedidos.is_empty() {
+        return [CUBO_VENTA_AUTOS, CUBO_VENTA_SERVICIO].iter().map(|cubo| cubo.to_string()).collect();
+    }
+    if pedidos.contains("todos") {
+        return conocidos.iter().map(|cubo| cubo.to_string()).collect();
+    }
+    for cubo in &pedidos {
+        if !conocidos.contains(&cubo.as_str()) {
+            println!("Aviso: CUBOS trae «{cubo}», que no se conoce. Los cubos son: {}, o «todos».", conocidos.join(", "));
+        }
+    }
+    pedidos
 }
 
 /// `SOLO_CLIENTES=CONTINENTAL,ACASA` limita la corrida a esos clientes (pruebas).
@@ -243,9 +284,8 @@ async fn evaluar_cliente(
         agregar("clientes");
         // La clave del cliente viene en la misma fila: el criterio de prefijos sale de aquí sin tocar el catálogo.
         agregar("clave-cliente");
-        for campo in &campos_fecha {
-            agregar(&campo.slug);
-        }
+        // Las fechas de formato no entran en la base: cada una es una lectura chica (servidor × fecha) y, dentro de la
+        // base, multiplicaban las filas hasta cortar la extracción.
         let t = std::time::Instant::now();
         let p = red::peticiones();
         match lectura::extraer_base(http, &cliente.direccion_api, &token, esquema.clave, &ancha, &[artus::INDICADOR_DE_UNIDADES], desde_mes, hoy).await {
@@ -696,6 +736,44 @@ async fn evaluar_servicio_y_refacciones(
 
     let peticiones_al_inicio = red::peticiones();
     let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+
+    // ===== Base temporal, igual que Venta Autos: una sola lectura del mes con las dimensiones de los criterios. Sin
+    // fechas ni folios (multiplican las filas y cortan la lectura): las fechas se leen campo por campo y los folios de
+    // duplicados siguen con su lectura por servidor. Homologación y nulos salen de la base. =====
+    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
+    artus::fijar_compania_del_cliente(&cliente.identificador);
+    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+    let almacen_servicio = AlmacenTemporal::crear(&cliente.identificador, "VentaServicio")?;
+    lectura::desactivar_base();
+    {
+        let mut ancha: Vec<String> = vec![dimension.clone()];
+        for slug in venta_servicio_refacciones::DIMENSIONES_DE_LA_BASE {
+            let en_cubo = artus::slug_en_cubo(slug);
+            if esquema.dimensiones.contains(&en_cubo) && !ancha.contains(&en_cubo) {
+                ancha.push(en_cubo);
+            }
+        }
+        let t = std::time::Instant::now();
+        let p = red::peticiones();
+        match lectura::extraer_base(http, &cliente.direccion_api, &token, esquema.clave, &ancha, &[artus::INDICADOR_DE_VENTA], desde_mes, hoy).await {
+            Ok(extraccion) => {
+                let completa = extraccion.completa;
+                let filas = extraccion.filas.len();
+                match lectura::activar_base(extraccion, almacen_servicio.ruta()) {
+                    Ok(_) => println!(
+                        "  Extracción ancha: {filas} filas × {} dimensiones en {} ms ({} req){}; los criterios salen de la BD temporal.",
+                        ancha.len(),
+                        t.elapsed().as_millis(),
+                        red::peticiones().saturating_sub(p),
+                        if completa { "" } else { " · INCOMPLETA (Artus cortó un día de un servidor)" }
+                    ),
+                    Err(e) => println!("  Aviso: no se pudo guardar la extracción ancha ({e}); cada criterio consulta a Artus."),
+                }
+            }
+            Err(e) => println!("  Aviso: falló la extracción ancha ({e}); cada criterio consulta a Artus."),
+        }
+    }
+
     let desde = fecha_esperada - Days::new(DIAS_HACIA_ATRAS);
     let hasta = hoy + Days::new(1);
     let por_servidor = artus::dias_por_servidor_con_indicador(
@@ -779,10 +857,6 @@ async fn evaluar_servicio_y_refacciones(
     let criterio = con_tiempo(salida::criterio_de_informacion_de_servicio(&veredicto), inicio.elapsed().as_millis());
 
     // Homologación: seis dimensiones sin NA, sobre Venta ($) del mes. Si falla, queda sin nota y el cliente sigue.
-    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
-    artus::fijar_compania_del_cliente(&cliente.identificador);
-    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
-
     // ===== Los criterios se leen acotados: cada uno pide solo las dimensiones que evalúa y, si una lectura se corta,
     // se reparte por los servidores ya conocidos (sin extracción ancha). =====
     let fut_homologacion = async {
@@ -987,6 +1061,312 @@ async fn evaluar_servicio_y_refacciones(
     // Se manda al backend con el nombre del cubo «Venta Servicio y Refacciones» (el backend crea una evaluación por DMS).
     enviar_al_backend(http, backend, &archivo).await;
     Ok(())
+}
+
+/// Cubo «Inventario Autos»: criterio de información actualizada, por servidor (Company) y con Uds Existencia distinta de 0.
+/// Cada servidor usa la ruta de su DMS: SIA, QUITER e INTEGRAL van por Fecha Entrada Inventario; los demás por FechaFinOP
+/// si el cubo la trae, y si no, por Fecha Entrada Inventario (ver `inventario_autos::informacion_actualizada`). Cada campo
+/// de fecha se lee una sola vez, y solo si hay servidores que lo usan. `RUTA_INVENTARIO=entrada` o `fin-op` fuerza una ruta
+/// para todos. Se guarda en `evaluaciones/inventario autos/<CLIENTE>.json`.
+async fn evaluar_inventario_autos(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    use inventario_autos::informacion_actualizada::{
+        FilaDeInventario, Ruta, ServidorObservado, forzada_desde_env, informacion_actualizada, observar,
+        ruta_del_servidor, servidores_sin_informacion,
+    };
+
+    let inicio = std::time::Instant::now();
+    let token = cliente.iniciar_sesion(http).await?;
+    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
+    let cubos = artus::extraer_cubos(&catalogo);
+    if !cubos.iter().any(|cubo| cubo.nombre == artus::NOMBRE_DEL_CUBO_DE_INVENTARIO) {
+        println!("  No tiene el cubo \"Inventario Autos\"; no hay nada que evaluar ahí.");
+        return Ok(());
+    }
+    println!("  Inventario Autos:");
+    let Some(esquema) =
+        artus::esquema_del_cubo(http, &cliente.direccion_api, &token, artus::SLUG_DEL_CUBO_DE_INVENTARIO).await?
+    else {
+        return Err("el catálogo trae \"Inventario Autos\" pero el esquema no responde con el cubo".into());
+    };
+    let dimension = esquema
+        .dimension_de_servidor()
+        .ok_or("el cubo de inventario no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .to_string();
+    let tiene = |nombre: &str| esquema.dimensiones.iter().any(|d| d == nombre);
+    if !tiene(artus::INDICADOR_DE_EXISTENCIA) && !esquema.indicadores.iter().any(|i| i == artus::INDICADOR_DE_EXISTENCIA)
+    {
+        return Err(format!("al cubo de inventario le falta \"{}\"", artus::INDICADOR_DE_EXISTENCIA));
+    }
+    let tiene_fin_op = tiene(artus::DIMENSION_DE_FIN_DE_OP);
+    let tiene_entrada = tiene(artus::DIMENSION_DE_ENTRADA_DE_INVENTARIO);
+    let forzada = forzada_desde_env(env::var("RUTA_INVENTARIO").ok().as_deref(), tiene_fin_op, tiene_entrada)?;
+    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
+
+    let peticiones_al_inicio = red::peticiones();
+    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+    let ruta_de = |dms: &str| ruta_del_servidor(dms, tiene_fin_op, forzada);
+    let con_entrada = dms_de.values().any(|dms| ruta_de(dms.as_str()) == Ruta::FechaEntradaInv);
+
+    let mut observados: Vec<ServidorObservado> = Vec::new();
+    if tiene_fin_op {
+        let filas = leer_filas_de_inventario(
+            http,
+            cliente,
+            &token,
+            esquema.clave,
+            &dimension,
+            artus::DIMENSION_DE_FIN_DE_OP,
+            tiene(artus::DIMENSION_DE_SUCURSAL),
+            hoy,
+        )
+        .await?;
+        let mut de_fin_op = observar(&filas, &dms_de);
+        de_fin_op.retain(|servidor| ruta_de(servidor.dms.as_str()) == Ruta::FechaFinOp);
+        observados.extend(de_fin_op);
+    }
+    if tiene_entrada && (!tiene_fin_op || con_entrada) {
+        let filas = leer_filas_de_inventario(
+            http,
+            cliente,
+            &token,
+            esquema.clave,
+            &dimension,
+            artus::DIMENSION_DE_ENTRADA_DE_INVENTARIO,
+            false,
+            hoy,
+        )
+        .await?;
+        let mut de_entrada = observar(&filas, &dms_de);
+        de_entrada.retain(|servidor| ruta_de(servidor.dms.as_str()) == Ruta::FechaEntradaInv);
+        observados.extend(de_entrada);
+    }
+    let sin_informacion = servidores_sin_informacion(&observados, &dms_de);
+
+    // Misma regla de lunes y fin de semana de los otros cubos: la fecha esperada se ajusta con los días con movimiento.
+    let fechas_con_movimiento: BTreeSet<NaiveDate> = observados
+        .iter()
+        .flat_map(|servidor| servidor.sucursales.iter())
+        .flat_map(|sucursal| sucursal.movimientos.iter().map(|movimiento| movimiento.fecha))
+        .collect();
+    let fecha_esperada =
+        calendario::ajustar_fecha_esperada_por_movimiento(fecha_esperada, hoy, &fechas_con_movimiento);
+    println!("  Fecha esperada efectiva: {fecha_esperada}");
+
+    // La programación de medianoche solo la usa la ruta A.
+    let con_fin_op: Vec<&str> = observados
+        .iter()
+        .filter(|servidor| ruta_de(servidor.dms.as_str()) == Ruta::FechaFinOp)
+        .map(|servidor| servidor.servidor.as_str())
+        .collect();
+    let programacion = if con_fin_op.is_empty() {
+        BTreeMap::new()
+    } else {
+        programacion_de_medianoche(http, backend, &cliente.identificador, &con_fin_op).await
+    };
+
+    let mut veredicto =
+        informacion_actualizada(&observados, &sin_informacion, fecha_esperada, hoy, &programacion, &ruta_de);
+    redactar_notas_con_claude(&mut veredicto).await;
+
+    let (n_fin_op, n_entrada) = veredicto
+        .dms
+        .iter()
+        .flat_map(|dms| dms.servidores.iter())
+        .fold((0usize, 0usize), |(a, b), servidor| match servidor.ruta {
+            Ruta::FechaFinOp => (a + 1, b),
+            Ruta::FechaEntradaInv => (a, b + 1),
+        });
+    println!("  Rutas: FechaFinOP para {n_fin_op} servidores; Fecha Entrada Inventario para {n_entrada}.");
+    println!("    Información actualizada (indicador Uds Existencia):");
+    for dms in &veredicto.dms {
+        println!("      DMS {} -> {}", dms.dms, nota_o_sin_nota(dms.calificacion));
+        for servidor in &dms.servidores {
+            match servidor.calificacion {
+                Some(nota) => println!("        - {} [{}]: {nota:.0}", servidor.servidor, servidor.ruta.campo()),
+                None => println!(
+                    "        - {} [{}]: sin movimientos en el último año -> no se califica",
+                    servidor.servidor,
+                    servidor.ruta.campo()
+                ),
+            }
+            if let Some(texto) = &servidor.nota {
+                println!("            {texto}");
+            }
+        }
+    }
+    println!("    Calificación: {:.2} / 10 · {}", veredicto.calificacion, veredicto.motivo);
+
+    let criterio =
+        con_tiempo(salida::criterio_de_informacion_de_inventario(&veredicto), inicio.elapsed().as_millis());
+
+    let mut criterios = vec![criterio];
+    let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (servidor, dms) in &dms_de {
+        universo.entry(dms.clone()).or_default().push(servidor.clone());
+    }
+    let agregados = salida::completar_servidores_sin_registros(&mut criterios, &universo);
+    if agregados > 0 {
+        println!("  Sin registros en el mes: {agregados} servidor(es) quedan sin nota en sus criterios (no cuentan en los promedios).");
+    }
+
+    let cubo = salida::cubo("Inventario Autos", hoy, fecha_esperada, criterios);
+    let archivo = salida::ArchivoDelCliente {
+        cliente: cliente.identificador.clone(),
+        tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
+        cubo,
+    };
+    let ruta_del_archivo =
+        salida::guardar_en(&salida::CARPETA_DE_INVENTARIO_AUTOS, &cliente.identificador, &archivo)?;
+    println!(
+        "  Archivo guardado: {} ({} peticiones)",
+        ruta_del_archivo.display(),
+        red::peticiones() - peticiones_al_inicio
+    );
+    enviar_al_backend(http, backend, &archivo).await;
+    Ok(())
+}
+
+/// Lee una vez el cubo de inventario para un campo de fecha: servidor, sucursal (si `con_sucursal`) y esa fecha, del último año.
+#[allow(clippy::too_many_arguments)]
+async fn leer_filas_de_inventario(
+    http: &Client,
+    cliente: &Credenciales,
+    token: &str,
+    clave: i64,
+    dimension: &str,
+    dimension_de_fecha: &str,
+    con_sucursal: bool,
+    hoy: NaiveDate,
+) -> Result<Vec<inventario_autos::informacion_actualizada::FilaDeInventario>, String> {
+    let mut dimensiones: Vec<&str> = vec![dimension];
+    if con_sucursal {
+        dimensiones.push(artus::DIMENSION_DE_SUCURSAL);
+    }
+    dimensiones.push(dimension_de_fecha);
+    let lectura = lectura::leer_filtrada_con_indicador(
+        http,
+        &cliente.direccion_api,
+        token,
+        clave,
+        artus::INDICADOR_DE_EXISTENCIA,
+        &dimensiones,
+        &[],
+        hoy - Days::new(DIAS_PARA_ULTIMA_FECHA),
+        hoy + Days::new(1),
+    )
+    .await?;
+    avisar_si_incompleta("inventario", lectura.completa);
+    Ok(lectura
+        .filas
+        .iter()
+        .filter_map(|fila| {
+            Some(inventario_autos::informacion_actualizada::FilaDeInventario {
+                servidor: fila.valores.first()?.clone()?,
+                sucursal: if con_sucursal { fila.valores.get(1).cloned().flatten() } else { None },
+                fecha: fila.valores.last()?.clone()?,
+                unidades: fila.unidades,
+            })
+        })
+        .collect())
+}
+
+/// Pide a Claude Code (Haiku 5.5, esfuerzo medio) que reescriba las notas de «Información actualizada». Cada nota se
+/// cambia solo si conserva sus fechas, números y sucursales; si Claude Code falla, se queda el texto fijo.
+/// `REDACTAR_NOTAS=no` lo apaga y `CLAUDE_EJECUTABLE` cambia la ruta del CLI.
+async fn redactar_notas_con_claude(veredicto: &mut inventario_autos::informacion_actualizada::Veredicto) {
+    if env::var("REDACTAR_NOTAS").is_ok_and(|valor| valor.trim().eq_ignore_ascii_case("no")) {
+        println!("  Redacción de notas: apagada (REDACTAR_NOTAS=no).");
+        return;
+    }
+    let ejecutable = env::var("CLAUDE_EJECUTABLE").unwrap_or_else(|_| redaccion::ejecutable_predeterminado());
+
+    // Cada nota lleva un id que indica su posición en el veredicto (DMS, servidor).
+    let mut posiciones: Vec<(usize, usize)> = Vec::new();
+    let mut notas: Vec<redaccion::NotaPorRedactar> = Vec::new();
+    for (d, dms) in veredicto.dms.iter().enumerate() {
+        for (s, servidor) in dms.servidores.iter().enumerate() {
+            if let (Some(texto), Some(calificacion)) = (&servidor.nota, servidor.calificacion) {
+                notas.push(redaccion::NotaPorRedactar {
+                    id: notas.len(),
+                    texto: texto.clone(),
+                    calificacion,
+                    sucursales: servidor.sucursales.iter().map(|sucursal| sucursal.sucursal.clone()).collect(),
+                });
+                posiciones.push((d, s));
+            }
+        }
+    }
+    if notas.is_empty() {
+        return;
+    }
+
+    let total = notas.len();
+    let resultado = tokio::task::spawn_blocking(move || {
+        let mut validas = BTreeMap::new();
+        for lote in notas.chunks(redaccion::TAMANO_DE_LOTE) {
+            match redaccion::llamar(&ejecutable, lote) {
+                Ok(respuesta) => validas.extend(redaccion::notas_validas(lote, &respuesta)),
+                Err(error) => return (validas, Some(error)),
+            }
+        }
+        (validas, None)
+    })
+    .await;
+
+    match resultado {
+        Ok((validas, error)) => {
+            for (id, texto) in &validas {
+                let (d, s) = posiciones[*id];
+                veredicto.dms[d].servidores[s].nota = Some(texto.clone());
+            }
+            println!("  Redacción de notas (Claude Code, {}): {} de {total} notas reescritas.", redaccion::MODELO, validas.len());
+            if let Some(error) = error {
+                println!("  Redacción de notas: {error}. Las demás se quedan con el texto fijo.");
+            }
+        }
+        Err(_) => println!("  Redacción de notas: no se pudo ejecutar la redacción. Se quedan con el texto fijo."),
+    }
+}
+
+/// «Cargas de noche» del backend: de cada servidor, si corre antes o después de medianoche. Sin sesión, sin cuenta o con
+/// un error el mapa queda vacío, y un servidor con la FechaFinOP del día hábil anterior vale 5 porque no se puede
+/// comprobar que corra antes de medianoche.
+async fn programacion_de_medianoche(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    identificador: &str,
+    servidores: &[&str],
+) -> BTreeMap<String, ProgramacionDeCarga> {
+    const SIN_DATO: &str = "los servidores con FechaFinOP del día hábil anterior valdrán 5";
+    let Some(sesion) = backend else {
+        println!("  Aviso: sin sesión con el backend no hay dato de «Cargas de noche»; {SIN_DATO}.");
+        return BTreeMap::new();
+    };
+    let Some(cuenta) = resolver_cuenta_del_backend(identificador, &sesion.cuentas) else {
+        println!("  Aviso: no hay cuenta del backend para «{identificador}»; sin «Cargas de noche», {SIN_DATO}.");
+        return BTreeMap::new();
+    };
+    match sesion.cargas_de_noche(http).await {
+        Ok(cargas) => {
+            let programacion = programacion_de_los_servidores(&cargas, &cuenta, servidores.iter().copied());
+            println!(
+                "  Cargas de noche: {} de {} servidores con programación en el backend.",
+                programacion.len(),
+                servidores.len()
+            );
+            programacion
+        }
+        Err(error) => {
+            println!("  Aviso: no se pudieron leer las «Cargas de noche» del backend ({error}); {SIN_DATO}.");
+            BTreeMap::new()
+        }
+    }
 }
 
 /// Manda el cubo evaluado al backend DCA (`POST /api/load-evaluations/agent`). El backend no

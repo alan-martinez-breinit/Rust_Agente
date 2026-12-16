@@ -10,7 +10,7 @@
 //! otra mal, el servidor saca 5, pero el detalle (`nota` y `claves_sin_prefijo`) dice en cuál vista falló y qué claves.
 //! Un servidor sin clientes ni refacciones en ninguna vista queda sin nota. DMS y cubo promedian los que tienen nota.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use chrono::NaiveDate;
@@ -19,8 +19,10 @@ use serde_json::{Value, json};
 
 use crate::artus::SLUG_DEL_CUBO_DE_SERVICIO;
 use crate::venta_autos::prefijos_claves::datos::{
-    ClientesConClave, Vista, clientes_con_clave_de_vista, miembros_del_cubo, recargar_el_catalogo,
+    ClientesConClave, Vista, clientes_con_clave_de_vista, clientes_con_clave_de_vistas_con_tipo, miembros_del_cubo,
+    recargar_el_catalogo,
 };
+use crate::venta_autos::prefijos_claves::claves::normalizar;
 use crate::venta_autos::prefijos_claves::{
     CALIFICACION_CON_FALLA, CALIFICACION_MAXIMA, DmsPrefijos, Formato, ServidorPrefijos, Veredicto, prefijos,
 };
@@ -212,19 +214,105 @@ pub async fn leer_vistas(
         Ok(miembros) => miembros,
         Err(error) => return VISTAS.iter().map(|_| Err(error.clone())).collect(),
     };
-    let mut lecturas = Vec::new();
-    for definicion in &VISTAS {
-        let resultado = match definicion.vista(&miembros) {
-            Ok(vista) => clientes_con_clave_de_vista(
-                http, direccion_api, token, clave_del_cubo, dimension_de_servidor, desde, hasta, identificador, formato, &vista,
-            )
-            .await
-            .map(|datos| LecturaDeVista { nombre: definicion.nombre, datos }),
-            Err(error) => Err(error),
-        };
-        lecturas.push(resultado);
-    }
+    // Las dos vistas de Refacción se verifican juntas (ver `leer_refacciones_juntas`); la de Clientes tiene su propia
+    // caché y corre al mismo tiempo.
+    let vistas = &VISTAS;
+    let (clientes, refacciones) = tokio::join!(
+        leer_una_vista(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, desde, hasta, identificador, formato, &miembros, &vistas[0]),
+        leer_refacciones_juntas(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, desde, hasta, identificador, formato, &miembros)
+    );
+    let mut lecturas = vec![clientes];
+    lecturas.extend(refacciones);
     lecturas
+}
+
+/// Las dos vistas de Refacción en una sola verificación de claves (ver `clientes_con_clave_de_vistas_con_tipo`). La
+/// vista con SERVICIO es la que filtra por tipo de venta; la otra suma todos los tipos.
+#[allow(clippy::too_many_arguments)]
+async fn leer_refacciones_juntas(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    identificador: &str,
+    formato: Formato,
+    miembros: &Miembros,
+) -> Vec<Result<LecturaDeVista, String>> {
+    let definicion_con = &VISTAS[1];
+    let definicion_sin = &VISTAS[2];
+    let con_tipo = match definicion_con.vista(miembros) {
+        Ok(vista) => vista,
+        Err(error) => return vec![Err(error.clone()), Err(error)],
+    };
+    let sin_tipo = match definicion_sin.vista(miembros) {
+        Ok(vista) => vista,
+        Err(error) => return vec![Err(error.clone()), Err(error)],
+    };
+    // Los tipos permitidos por descripción: en las filas la dimensión de tipo sale con su nombre, no con su clave.
+    let claves_de_tipo = match claves_de_miembros(miembros, "tipo-venta-serv-most", definicion_con.tipos_de_venta) {
+        Ok(claves) => claves,
+        Err(error) => return vec![Err(error.clone()), Err(error)],
+    };
+    let tipos_permitidos: BTreeSet<String> = miembros
+        .get("tipo-venta-serv-most")
+        .map(|lista| {
+            lista
+                .iter()
+                .filter(|(clave, _)| claves_de_tipo.contains(clave))
+                .map(|(_, descripcion)| normalizar(descripcion))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    match clientes_con_clave_de_vistas_con_tipo(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        desde,
+        hasta,
+        identificador,
+        formato,
+        &con_tipo,
+        &sin_tipo,
+        "tipo-venta-serv-most",
+        &tipos_permitidos,
+    )
+    .await
+    {
+        Ok((con, sin)) => vec![
+            Ok(LecturaDeVista { nombre: definicion_con.nombre, datos: con }),
+            Ok(LecturaDeVista { nombre: definicion_sin.nombre, datos: sin }),
+        ],
+        Err(error) => vec![Err(error.clone()), Err(error)],
+    }
+}
+
+/// Una vista: sus filtros se resuelven con los miembros del cubo y sus claves salen de `clientes_con_clave_de_vista`.
+#[allow(clippy::too_many_arguments)]
+async fn leer_una_vista(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    identificador: &str,
+    formato: Formato,
+    miembros: &Miembros,
+    definicion: &DefinicionDeVista,
+) -> Result<LecturaDeVista, String> {
+    let vista = definicion.vista(miembros)?;
+    let datos = clientes_con_clave_de_vista(
+        http, direccion_api, token, clave_del_cubo, dimension_de_servidor, desde, hasta, identificador, formato, &vista,
+    )
+    .await?;
+    Ok(LecturaDeVista { nombre: definicion.nombre, datos })
 }
 
 /// Califica cada vista con la regla de Venta Autos y junta el resultado por servidor.

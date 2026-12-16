@@ -23,9 +23,33 @@ pub fn dia_habil_anterior(hoy: NaiveDate) -> NaiveDate {
     }
 }
 
+/// Los últimos `cuantos` días hábiles que terminan en `hasta`, del más reciente al más antiguo. `hasta` cuenta siempre
+/// (si la regla de movimiento lo dejó en domingo es porque hubo actividad); los demás domingos no son hábiles.
+/// Ej.: con `hasta` = 14 de diciembre de 2026 (lunes) y 7 días: 14, 12, 11, 10, 9, 8 y 7 (el 13 es domingo).
+pub fn ultimos_dias_habiles(hasta: NaiveDate, cuantos: usize) -> Vec<NaiveDate> {
+    let mut dias = Vec::with_capacity(cuantos);
+    let mut dia = hasta;
+    while dias.len() < cuantos {
+        if dia == hasta || dia.weekday() != Weekday::Sun {
+            dias.push(dia);
+        }
+        dia = dia - Days::new(1);
+    }
+    dias
+}
+
 /// Lee un `dia` (`2026/12/07`). `None` si no tiene ese formato.
 pub fn leer_dia(texto: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(texto.trim(), FORMATO_DIA).ok()
+}
+
+/// Lee una fecha en formato ISO (`2026-12-07`) o con diagonal (`2026/12/07`).
+/// `fecha-entrada-inventario` llega como ISO; el `dia` del cubo, con diagonal.
+pub fn leer_fecha(texto: &str) -> Option<NaiveDate> {
+    let texto = texto.trim();
+    NaiveDate::parse_from_str(texto, "%Y-%m-%d")
+        .or_else(|_| NaiveDate::parse_from_str(texto, FORMATO_DIA))
+        .ok()
 }
 
 /// Fecha en formato ISO (`2026-12-07`), el que espera `period.start` / `period.end`.
@@ -56,6 +80,20 @@ mod pruebas {
     fn el_domingo_no_es_dia_habil() {
         assert_eq!(dia_habil_anterior(dia(2026, 12, 7)), dia(2026, 12, 5)); // lunes → sábado
         assert_eq!(dia_habil_anterior(dia(2026, 12, 6)), dia(2026, 12, 5)); // domingo → sábado
+    }
+
+    #[test]
+    fn los_ultimos_siete_dias_habiles_saltan_el_domingo() {
+        // Hoy martes 15: la ventana termina el lunes 14 y el domingo 13 no cuenta (7 al 12 y 14).
+        let dias = ultimos_dias_habiles(dia(2026, 12, 14), 7);
+        let esperados: Vec<NaiveDate> = [14, 12, 11, 10, 9, 8, 7].iter().map(|d| dia(2026, 12, *d)).collect();
+        assert_eq!(dias, esperados);
+    }
+
+    #[test]
+    fn la_fecha_final_cuenta_aunque_sea_domingo() {
+        let dias = ultimos_dias_habiles(dia(2026, 12, 13), 3);
+        assert_eq!(dias, vec![dia(2026, 12, 13), dia(2026, 12, 12), dia(2026, 12, 11)]);
     }
 
     #[test]

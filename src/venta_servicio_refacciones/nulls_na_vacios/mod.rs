@@ -18,7 +18,9 @@ use chrono::NaiveDate;
 use reqwest::Client;
 
 use crate::artus::INDICADOR_DE_VENTA;
-use crate::lectura::{leer_completa_con_indicador, leer_completa_con_indicador_y_servidores};
+use futures_util::stream::{self, StreamExt};
+
+use crate::lectura::{SIMULTANEAS, leer_completa_con_indicador, leer_completa_con_indicador_y_servidores, leer_de_la_base};
 use crate::venta_autos::homologacion::{
     Hallazgo, ItemDeHomologacion, VALOR_VACIO, celda, contexto_de, detalle_de_dimensiones, unidades_de_fila,
 };
@@ -96,23 +98,58 @@ pub async fn filas_por_dimension(
     hasta: NaiveDate,
     servidores: &[String],
 ) -> Result<(Vec<LecturaDeDimension>, bool), String> {
-    let mut lecturas = Vec::new();
+    // Cada dimensión es una lectura aparte: se piden en paralelo, en el orden de DIMENSIONES.
+    let lecturas: Vec<Result<LecturaDeDimension, String>> = stream::iter(
+        DIMENSIONES
+            .iter()
+            .enumerate()
+            .map(|(posicion, (slug, _))| leer_una_dimension(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, slug, posicion, desde, hasta, servidores)),
+    )
+    .buffered(SIMULTANEAS)
+    .collect()
+    .await;
+
+    let mut resultado = Vec::new();
     let mut completa = true;
-    for (posicion, (slug, _)) in DIMENSIONES.iter().enumerate() {
-        let dimensiones = [dimension_de_servidor, *slug];
-        let lectura = leer_completa_con_indicador_y_servidores(
-            http, direccion_api, token, clave_del_cubo, INDICADOR_DE_VENTA, &dimensiones, desde, hasta, servidores,
-        )
-        .await?;
+    for lectura in lecturas {
+        let lectura = lectura?;
         completa &= lectura.completa;
-        let filas = lectura
-            .filas
-            .into_iter()
-            .map(|fila| (fila.valores.first().cloned().flatten(), fila.valores.get(1).cloned().flatten(), fila.unidades))
-            .collect();
-        lecturas.push(LecturaDeDimension { posicion, filas, completa: lectura.completa });
+        resultado.push(lectura);
     }
-    Ok((lecturas, completa))
+    Ok((resultado, completa))
+}
+
+/// Una dimensión de nulos. Si la base temporal la trae (servidor + dimensión sobre Venta $), sale de ahí; si no, se
+/// consulta a Artus, repartiendo por servidor si la lectura se corta.
+#[allow(clippy::too_many_arguments)]
+async fn leer_una_dimension(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    slug: &str,
+    posicion: usize,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    servidores: &[String],
+) -> Result<LecturaDeDimension, String> {
+    let dimensiones = [dimension_de_servidor, slug];
+    let lectura = match leer_de_la_base(clave_del_cubo, &dimensiones, INDICADOR_DE_VENTA, desde, hasta) {
+        Some(de_la_base) => de_la_base,
+        None => {
+            leer_completa_con_indicador_y_servidores(
+                http, direccion_api, token, clave_del_cubo, INDICADOR_DE_VENTA, &dimensiones, desde, hasta, servidores,
+            )
+            .await?
+        }
+    };
+    let filas = lectura
+        .filas
+        .into_iter()
+        .map(|fila| (fila.valores.first().cloned().flatten(), fila.valores.get(1).cloned().flatten(), fila.unidades))
+        .collect();
+    Ok(LecturaDeDimension { posicion, filas, completa: lectura.completa })
 }
 
 /// Califica nulos, NA o vacíos a partir de la lectura por dimensión. Une por servidor los hallazgos de cada

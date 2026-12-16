@@ -20,7 +20,9 @@ use chrono::NaiveDate;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::lectura::{Fila, leer_filtrada_con_indicador};
+use futures_util::stream::{self, StreamExt};
+
+use crate::lectura::{Fila, SIMULTANEAS, leer_filtrada_con_indicador};
 use serde_json::json;
 
 /// Calificación máxima del criterio.
@@ -144,96 +146,108 @@ pub async fn filas_de_servidores(
 ) -> Result<(Vec<FilaDeOrdenes>, bool), String> {
     let mut dimensiones: Vec<&str> = vec![dimension_de_servidor];
     dimensiones.extend(DIMENSIONES);
+
+    // Cada servidor es una lectura aparte: se piden en paralelo y las filas salen en el orden de `servidores`.
+    let partes: Vec<(Vec<FilaDeOrdenes>, bool)> = stream::iter(servidores.iter().map(|servidor| {
+        filas_de_un_servidor(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, &dimensiones, servidor, desde, hasta)
+    }))
+    .buffered(SIMULTANEAS)
+    .collect()
+    .await;
+
     let mut resultado = Vec::new();
     let mut completa = true;
+    for (filas, ok) in partes {
+        resultado.extend(filas);
+        if !ok {
+            completa = false;
+        }
+    }
+    Ok((resultado, completa))
+}
 
-    for servidor in servidores {
-        let filtro_servidor = json!({ "dimension": dimension_de_servidor, "values": [servidor], "by": "description" });
-        let del_servidor = leer_filtrada_con_indicador(
-            http,
-            direccion_api,
-            token,
-            clave_del_cubo,
-            INDICADOR,
-            &dimensiones,
-            &[filtro_servidor.clone()],
-            desde,
-            hasta,
-        )
-        .await;
-        let del_servidor = match del_servidor {
-            Ok(lectura) if lectura.completa => {
-                resultado.extend(a_filas(lectura.filas));
-                continue;
-            }
-            Ok(lectura) => lectura,
-            Err(_) => {
+/// Las filas de un servidor (ver [`filas_de_servidores`]). Si el servidor pasa de 5000 filas, se parte por sucursal.
+/// Devuelve sus filas y si quedaron completas.
+#[allow(clippy::too_many_arguments)]
+async fn filas_de_un_servidor(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    dimensiones: &[&str],
+    servidor: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> (Vec<FilaDeOrdenes>, bool) {
+    let filtro_servidor = json!({ "dimension": dimension_de_servidor, "values": [servidor], "by": "description" });
+    let del_servidor = leer_filtrada_con_indicador(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        INDICADOR,
+        dimensiones,
+        &[filtro_servidor.clone()],
+        desde,
+        hasta,
+    )
+    .await;
+    let del_servidor = match del_servidor {
+        Ok(lectura) if lectura.completa => return (a_filas(lectura.filas), true),
+        Ok(lectura) => lectura,
+        Err(_) => return (Vec::new(), false),
+    };
+
+    // El servidor pasa de 5000 filas: se parte por sucursal.
+    let mut completa = true;
+    let de_sucursales = leer_filtrada_con_indicador(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        INDICADOR,
+        &[dimension_de_servidor, "sucursal"],
+        &[filtro_servidor.clone()],
+        desde,
+        hasta,
+    )
+    .await;
+    let mut sucursales: Vec<String> = Vec::new();
+    match &de_sucursales {
+        Ok(lectura) => {
+            if !lectura.completa {
                 completa = false;
-                continue;
             }
-        };
+            for fila in &lectura.filas {
+                if let Some(sucursal) = fila.valores.get(1).cloned().flatten() {
+                    if !sucursales.contains(&sucursal) {
+                        sucursales.push(sucursal);
+                    }
+                }
+            }
+        }
+        Err(_) => completa = false,
+    }
+    if sucursales.is_empty() {
+        return (a_filas(del_servidor.filas), false);
+    }
 
-        // El servidor pasa de 5000 filas: se parte por sucursal.
-        let de_sucursales = leer_filtrada_con_indicador(
-            http,
-            direccion_api,
-            token,
-            clave_del_cubo,
-            INDICADOR,
-            &[dimension_de_servidor, "sucursal"],
-            &[filtro_servidor.clone()],
-            desde,
-            hasta,
-        )
-        .await;
-        let mut sucursales: Vec<String> = Vec::new();
-        match &de_sucursales {
+    let mut resultado = Vec::new();
+    for sucursal in sucursales {
+        let filtro_sucursal = json!({ "dimension": "sucursal", "values": [sucursal], "by": "description" });
+        let filtros = [filtro_servidor.clone(), filtro_sucursal];
+        match leer_filtrada_con_indicador(http, direccion_api, token, clave_del_cubo, INDICADOR, dimensiones, &filtros, desde, hasta).await {
             Ok(lectura) => {
                 if !lectura.completa {
                     completa = false;
                 }
-                for fila in &lectura.filas {
-                    if let Some(sucursal) = fila.valores.get(1).cloned().flatten() {
-                        if !sucursales.contains(&sucursal) {
-                            sucursales.push(sucursal);
-                        }
-                    }
-                }
+                resultado.extend(a_filas(lectura.filas));
             }
             Err(_) => completa = false,
         }
-        if sucursales.is_empty() {
-            completa = false;
-            resultado.extend(a_filas(del_servidor.filas));
-            continue;
-        }
-        for sucursal in sucursales {
-            let filtro_sucursal = json!({ "dimension": "sucursal", "values": [sucursal], "by": "description" });
-            let filtros = [filtro_servidor.clone(), filtro_sucursal];
-            match leer_filtrada_con_indicador(
-                http,
-                direccion_api,
-                token,
-                clave_del_cubo,
-                INDICADOR,
-                &dimensiones,
-                &filtros,
-                desde,
-                hasta,
-            )
-            .await
-            {
-                Ok(lectura) => {
-                    if !lectura.completa {
-                        completa = false;
-                    }
-                    resultado.extend(a_filas(lectura.filas));
-                }
-                Err(_) => completa = false,
-            }
-        }
     }
-    Ok((resultado, completa))
+    (resultado, completa)
 }
 
 fn a_filas(filas: Vec<Fila>) -> Vec<FilaDeOrdenes> {

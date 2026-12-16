@@ -20,6 +20,20 @@ pub const SLUG_DEL_CUBO: &str = "venta-autos";
 pub const NOMBRE_DEL_CUBO_DE_SERVICIO: &str = "VentaServicioYRefacciones";
 /// Identificador corto del cubo «Venta Servicio y Refacciones» en la API.
 pub const SLUG_DEL_CUBO_DE_SERVICIO: &str = "venta-servicio-y-refacciones";
+/// Nombre interno del cubo «Inventario Autos» en el catálogo.
+pub const NOMBRE_DEL_CUBO_DE_INVENTARIO: &str = "InventarioAutos";
+/// Identificador corto del cubo «Inventario Autos» en la API.
+pub const SLUG_DEL_CUBO_DE_INVENTARIO: &str = "inventario-autos";
+/// Dimensión Fec_finOP (valores `AAAA-MM-DD`): la fecha con la que se mide «Información actualizada» de Inventario Autos
+/// cuando el cubo la trae.
+pub const DIMENSION_DE_FIN_DE_OP: &str = "fec-finop";
+/// Dimensión Fecha Entrada Inventario (valores `AAAA-MM-DD`): la fecha de respaldo de «Información actualizada» de
+/// Inventario Autos cuando el cubo no trae Fec_finOP.
+pub const DIMENSION_DE_ENTRADA_DE_INVENTARIO: &str = "fecha-entrada-inventario";
+/// Dimensión de sucursal.
+pub const DIMENSION_DE_SUCURSAL: &str = "sucursal";
+/// Indicador de unidades en existencia del cubo Inventario Autos.
+pub const INDICADOR_DE_EXISTENCIA: &str = "uds-existencia";
 /// Indicador de Venta ($) del cubo de servicio y refacciones.
 pub const INDICADOR_DE_VENTA: &str = "venta";
 /// Dimensión de fecha (el `dia`).
@@ -338,7 +352,8 @@ fn slugs_de(lista: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Lo que se vio de un servidor en la ventana: sus días con unidades (`AAAA/MM/DD`, sin repetir) y sus unidades netas.
+/// Lo que se vio de un servidor en la ventana: sus fechas de la dimensión (`AAAA/MM/DD` para `dia`,
+/// `AAAA-MM-DD` para `fecha-entrada-inventario`, sin repetir) y la suma del indicador.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActividadDeServidor {
     pub dias: Vec<String>,
@@ -390,6 +405,36 @@ pub async fn dias_por_servidor_con_indicador(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<BTreeMap<String, ActividadDeServidor>, String> {
+    actividad_por_servidor_y_fecha(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        DIMENSION_DEL_DIA,
+        indicador,
+        desde,
+        hasta,
+        false,
+    )
+    .await
+}
+
+/// Consulta paginada agrupada por servidor y una dimensión de fecha.
+/// Devuelve servidor → fechas (sin repetir) y suma del indicador. Si `solo_con_valor`, ignora filas en 0.
+#[allow(clippy::too_many_arguments)]
+async fn actividad_por_servidor_y_fecha(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    dimension_de_fecha: &str,
+    indicador: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    solo_con_valor: bool,
+) -> Result<BTreeMap<String, ActividadDeServidor>, String> {
     let direccion = format!("{}/query.php", direccion_api.trim_end_matches('/'));
     let inicio = formato_iso(desde);
     let fin = formato_iso(hasta);
@@ -401,7 +446,7 @@ pub async fn dias_por_servidor_con_indicador(
     loop {
         let cuerpo = json!({
             "cubeKey": clave_del_cubo,
-            "dimensions": [dimension_de_servidor, DIMENSION_DEL_DIA],
+            "dimensions": [dimension_de_servidor, dimension_de_fecha],
             "indicators": [indicador],
             "period": { "key": PERIODO_DIA, "start": inicio, "end": fin },
             "pageSize": TAMANO_DE_PAGINA,
@@ -443,8 +488,8 @@ pub async fn dias_por_servidor_con_indicador(
             .ok_or_else(|| format!("la respuesta no trae la columna «{dimension_de_servidor}»"))?;
         let posicion_dia = columnas
             .iter()
-            .position(|c| *c == DIMENSION_DEL_DIA)
-            .ok_or_else(|| format!("la respuesta no trae la columna «{DIMENSION_DEL_DIA}»"))?;
+            .position(|c| *c == dimension_de_fecha)
+            .ok_or_else(|| format!("la respuesta no trae la columna «{dimension_de_fecha}»"))?;
         let posicion_unidades = columnas
             .iter()
             .position(|c| *c == indicador)
@@ -454,12 +499,15 @@ pub async fn dias_por_servidor_con_indicador(
             for fila in filas {
                 let servidor = texto_en(fila, posicion_servidor);
                 let dia = texto_en(fila, posicion_dia);
+                let valor = numero_en(fila.get(posicion_unidades));
+                if solo_con_valor && valor == 0.0 {
+                    continue;
+                }
                 if let (Some(servidor), Some(dia)) = (servidor, dia) {
                     dias.entry(servidor.to_string())
                         .or_default()
                         .insert(dia.to_string());
-                    *unidades.entry(servidor.to_string()).or_insert(0.0) +=
-                        numero_en(fila.get(posicion_unidades));
+                    *unidades.entry(servidor.to_string()).or_insert(0.0) += valor;
                 }
             }
         }

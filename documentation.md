@@ -347,3 +347,91 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Prefijos de servicio salía con 0 servidores:** los filtros de las vistas usaban «REFACCION», «MANO OBRA», «TOT», «SERVICIO», pero cada cliente escribe distinto el valor (en ACASA: «Refaccion», «Mano Obra», «Servicio»), así que el `WHERE` de la base ancha no encontraba nada. Ahora el filtro no distingue mayúsculas.
 - **Pendiente:** si la base ancha falla y se vuelve a la lectura por red, el filtro por clave exacta puede dar `UNKNOWN_MEMBER` en clientes con otra escritura.
 - **Dato a revisar de ACASA:** su Sub tipo venta trae valores de financiamiento (BANORTE, CONTADO…), así que nulos marcará esos valores como no permitidos.
+
+## 34. Inventario Autos: información actualizada sobre Fecha Entrada Inventario
+
+- **Fecha:** 2026-12-15 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** el criterio «Información actualizada» de Inventario Autos ahora usa la dimensión `fecha-entrada-inventario` por servidor (`Company`) con el indicador `uds-existencia`, en vez del `dia` copiado de Venta Autos. Solo cuentan las filas con existencia distinta de 0. Se aplica la misma regla todo-o-nada de Venta Autos: servidor con nota 10 si su última fecha de entrada llega al día hábil anterior (o después) y 5 si no; DMS promedio de servidores con nota; cubo 10 solo si todos llegan, 5 en caso contrario; servidores sin datos en la ventana de 31 días quedan sin nota con su última fecha. Se conserva el ajuste de fecha esperada por movimiento (regla de lunes/fin de semana) usando las fechas de entrada encontradas.
+- **Implementación:** `artus::actividad_por_servidor_y_fecha` generaliza la consulta (dimensión de fecha + indicador + filtro de ceros); `artus::entradas_de_inventario_por_servidor` la usa con `fecha-entrada-inventario`/`uds-existencia`. `calendario::leer_fecha` acepta `AAAA-MM-DD` y `AAAA/MM/DD`. `salida::criterio_de_informacion_de_inventario` y `CARPETA_DE_INVENTARIO_AUTOS` (`evaluaciones/inventario autos/<CLIENTE>.json`). `main::evaluar_inventario_autos` valida esquema, extrae, evalúa, guarda y envía al backend; se llama en el bucle principal por cliente.
+- **Pruebas:** `cargo test` pasa 404 (0 fallos, 1 ignorado); `cargo build --release` compila. Sin corrida real contra Artus en este cambio.
+- **Pendiente de confirmar:** si «no siempre se actualiza» implica tolerar más de un día de atraso o excepciones por servidor; hoy se exige llegar al día hábil anterior y un servidor atrasado baja el cubo a 5.
+- **Pendiente del cubo:** conectar el criterio 2 «Formato de datos»; su `formato_datos/datos.rs` todavía toma `INDICADOR_DE_UNIDADES` de Venta Autos, que no existe tal cual en Inventario Autos.
+
+## 35. Venta Servicio y Refacciones con base temporal y lecturas en paralelo
+
+- **Fecha:** 2026-12-15 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Motivo:** GOCAR tardó 385 s en Venta Autos y Venta Servicio iba más lento. Venta Autos leía el mes en serie, Servicio no tenía base temporal y cada criterio releía Artus por su cuenta (nulos, formato, duplicados y prefijos repetían el mes).
+- **Descripción:**
+  - **Servicio tiene base temporal** igual que Venta Autos (`AlmacenTemporal` + `lectura::extraer_base` + `activar_base`). Sus dimensiones están en `venta_servicio_refacciones::DIMENSIONES_DE_LA_BASE`: homologación y nulos, sin fechas, folios, clientes ni refacciones. Homologación sale de la base; nulos sale de la base en las seis dimensiones salvo Cliente; formato y prefijos leen de Artus por su cuenta; duplicados sigue con su lectura por servidor.
+  - **La extracción ancha ya no tiene el tope de 12 peticiones.** Antes, con más de 10 servidores o con un servidor que pasara de 5000 filas, la base fallaba y cada criterio volvía a leer Artus. Ahora reparte por servidor y, si un servidor se corta, por día. Las consultas de cada reparto van en paralelo (hasta `lectura::SIMULTANEAS` = 6), y el orden de las filas se conserva.
+  - **Venta Autos: sus fechas de formato ya no entran en la base.** Cada fecha multiplicaba las filas y hacía cortar la extracción. Formato lee cada fecha por su cuenta (una consulta chica por campo), que ya era así en paralelo (hasta 3).
+  - **Nulos, formato, duplicados y prefijos corren en paralelo** (`buffered`, que conserva el orden). Las dos vistas de Refacción de prefijos siguen en serie porque comparten caché; la de Clientes va al mismo tiempo.
+  - **Verificación de claves de prefijos** (`venta_autos/prefijos_claves/datos.rs`): una consulta por clave, que iba en serie, ahora va en paralelo. Esto también acelera Venta Autos.
+- **Pruebas:** `cargo test` pasa 404 (0 fallos, 1 ignorado); `cargo build --release` compila sin errores nuevos.
+- **Pendiente de medir:** la corrida real de GOCAR con `ENVIAR_EVALUACIONES=no`; comparar el tiempo de Venta Autos con los 385 s de antes y el de Servicio con el JSON nuevo.
+- **Riesgo:** si un día de un servidor pasa de 5000 filas, esa parte queda incompleta y el criterio lo marca. Antes ese caso caía a la lectura por criterio.
+
+## 36. Prefijos: verificación de claves en lotes y vistas de Refacción juntas
+
+- **Fecha:** 2026-12-15 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Motivo:** en GOCAR, prefijos era casi todo el tiempo. Venta Autos hacía 428 peticiones (214 s) y Venta Servicio 1211 peticiones (~600 s). El cubo no trae `clave-cliente`, así que la clave de cada nombre se busca en el catálogo y, para los nombres con varias claves, hay que saber en qué servidores vendió cada una. Eso se hacía con una consulta por clave.
+- **Descripción:**
+  - **Lotes de verificación** (`claves.rs::lotes_de_verificacion`): cada consulta lleva como mucho una clave por nombre, porque la dimensión de Clientes sale con su nombre y no con su clave. Por ronda se toma la clave número r de cada nombre, y cada ronda se parte en lotes de 200 claves. Un lote que falla o queda incompleto se verifica clave por clave, como antes.
+  - **Vistas de Refacción juntas** (`datos.rs::clientes_con_clave_de_vistas_con_tipo`): la vista «Refacción con SERVICIO» y la vista «Refacción» comparten dimensión y sub-tipo. Ahora se verifican en una sola serie de rondas: la consulta lleva la dimensión de tipo de venta, y de sus filas salen los servidores de las dos (la vista con SERVICIO suma solo sus tipos; la otra suma todos, igual que Artus al agrupar).
+  - **Contadores**: se imprime, por vista, cuántos nombres están en caché, cuántas claves se verificaron, en cuántos lotes y cuántas peticiones costó. Es solo informativo.
+- **Pruebas:** `cargo test` pasa 411 (0 fallos, 1 ignorado). Nuevas: lotes de una clave por nombre, atribución de filas a claves, sumas por tipo de venta.
+- **Verificación con datos reales (GOCAR, backend arriba, `ENVIAR_EVALUACIONES=no`):**
+  - Venta Autos: los 9 servidores con criterio de prefijos coinciden con la corrida por clave, claves y calificaciones incluidas.
+  - Venta Servicio: los 9 servidores coinciden con la versión de lotes sin fusionar.
+- **Resultados:**
+  - Venta Autos: 385 s al inicio → **41 s**; peticiones 436 → 78.
+  - Venta Servicio: 606 s → **238 s**; peticiones 1211 → 474; prefijos 405 s → 233 s.
+- **Pendiente:** Venta Servicio con la versión por clave original no se corrió de punta a punta (solo la de lotes sin fusionar), así que la equivalencia de Servicio con la verificación por clave es por código, no por corrida. Las pruebas de Autos sí la confirman.
+- **Pendiente de Servicio:** el piso de prefijos sigue siendo el nombre con más claves (cerca de 360 en refacciones), porque cada ronda lleva una clave por nombre.
+
+## 37. Inventario Autos: «Información actualizada» por escalones sobre Fec_finOP
+
+- **Fecha:** 2026-12-15 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Regla de negocio:** la Fecha Entrada Inventario debe estar actualizada, pero no siempre se actualiza. Por eso aquí no se usa el campo `dia` ni la Fecha Entrada Inventario: se mide la **Fec_finOP** (`fec-finop`) con Uds Existencia distinta de 0, por servidor (Company).
+- **Escalones por servidor** (gana el primero que cumpla):
+  1. **10**: tiene movimiento en el día hábil anterior (o después).
+  2. **9**: en los últimos 7 días hábiles tuvo movimiento en **2 fechas distintas o más**. Los días hábiles son de lunes a sábado: el domingo no cuenta y la ventana se recorre (hoy 15: del 8 al 14, pero sin el domingo 13 son el 7 al 12 y el 14).
+  3. **8**: tuvo movimiento durante el mes en curso (aunque sea solo el día 2).
+  4. **7**: su último movimiento fue el mes anterior.
+  5. **5**: su último movimiento fue hace 2 meses o más.
+- **Promedio:** el DMS promedia a sus servidores y el cubo promedia a sus DMS. Un servidor sin movimientos en el último año no se califica y no cuenta en los promedios.
+- **Notas:** cada servidor trae su `nota` con la razón de su calificación y qué sucursales llegan al día hábil anterior y cuáles no (con su último movimiento). El JSON también trae `sucursales` por servidor (`sucursal`, `ultimo_movimiento`, `al_dia`); el backend solo lee `ultimo_dia` y `al_dia`, así que ese detalle va en el JSON y en la nota.
+- **Implementación:**
+  - `inventario_autos/informacion_actualizada/mod.rs`: regla pura (`observar`, `servidores_sin_informacion`, `informacion_actualizada`) con sus pruebas.
+  - `calendario::ultimos_dias_habiles`: la ventana de 7 días hábiles.
+  - `main::evaluar_inventario_autos`: una sola lectura del último año por servidor, sucursal y Fec_finOP (en GOCAR son 29 filas y 1 petición). Se conserva la regla de lunes y fin de semana para la fecha esperada.
+  - Se quitó la lectura vieja de Fecha Entrada Inventario (`artus::entradas_de_inventario_por_servidor`).
+- **Variable `CUBOS`:** elige qué cubos corren. Sin ella, `cargo run` evalúa solo Venta Autos y Venta Servicio y Refacciones. `CUBOS=inventario-autos`, `CUBOS=venta-autos,inventario-autos` o `CUBOS=todos`.
+- **Pruebas:** `cargo test` pasa 415 (0 fallos, 1 ignorado).
+- **Corrida real (GOCAR, `ENVIAR_EVALUACIONES=no`):** 9.72. Diez servidores con 10; MG METEPEC y MG TOLLOCAN (último movimiento 2026/08/31) con 5; MG Metepec sin movimientos en el último año. GDS LeonMotors sale con 10 y su nota dice que la sucursal VW Comerciales se quedó en 2026/11/30.
+- **Interpretación a confirmar:** el 9 pide movimiento en 2 fechas distintas dentro de los últimos 7 días hábiles. Si bastara una, es `FECHAS_MINIMAS_EN_LA_VENTANA` en el módulo.
+- **Pendiente:** el criterio 2 «Formato de datos» de Inventario Autos sigue sin conectarse.
+
+## 38. Inventario Autos: «Información actualizada» con dos rutas (FechaFinOP y FechaEntradaInv)
+
+- **Fecha:** 2026-12-16 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Qué reemplaza:** los escalones sobre Fec_finOP del §37. Esa regla ahora es solo la ruta B (con otra fecha); la ruta A es nueva. Se evalúa por servidor/company en las dos rutas; la sucursal solo alimenta las notas.
+- **Ruta por servidor:** cada servidor usa la ruta de su DMS. SIA, QUITER e INTEGRAL van por la **ruta B** (Fecha Entrada Inventario) aunque el cubo traiga FechaFinOP. Los demás van por la **ruta A** si el cubo trae `fec-finop`, y si no por la **ruta B**. El cubo se lee una vez por cada campo de fecha que haga falta (`fec-finop` con sucursal para las notas; `fecha-entrada-inventario` sin sucursal). `RUTA_INVENTARIO=entrada` (o `fin-op`) fuerza una ruta para todos los servidores, para probarla. Corrida de GOCAR (sin enviar): 8.22; MG Quiter (QUITER) sale por la ruta B con 9.
+- **Ruta A (FechaFinOP), con existencia distinta de 0.** No se agrupa ni se toma una fecha máxima: se mira si el servidor tiene como FechaFinOP la fecha de hoy o la del día hábil anterior. Las fechas posteriores a hoy (cierres de mes) no cuentan.
+  1. Tiene la fecha de hoy: **10**.
+  2. Si no, tiene la del día hábil anterior (o una fecha entre él y hoy): **10** si el servidor está programado antes de medianoche y **5** si no, o si el backend no tiene dato de su programación.
+  3. Si no tiene ninguna de las dos (más de 1 día de antigüedad): **5**.
+- **Ruta B (Fecha Entrada Inventario), con existencia distinta de 0.** Se agrupa por servidor y se toma su **fecha máxima**: **10** si es el día hábil anterior (o después); **9** si cae en los últimos 7 días hábiles (lunes a sábado; basta esa fecha); **8** si es del mes en curso; **7** si fue el mes anterior; **5** en cualquier otro caso. Esta ruta lee por servidor y fecha, sin sucursal.
+- **Programación antes de medianoche:** sale de «Cargas de noche» del backend, `GET /api/etl/monitor/night-loads` (la misma pantalla del frontend). Cada fila trae cuenta, DMS, servidor, `before_midnight`, horas y ejecuciones; «antes de medianoche» son las ejecuciones que empiezan de las 20:00 a las 23:59. Un servidor puede salir en los dos tramos: cuenta **el tramo con más ejecuciones** (en un empate, después de medianoche). Se lee una vez por sesión (`SesionDelBackend::cargas_de_noche`) y se empareja por cuenta y por nombre de servidor sin mayúsculas, acentos ni signos. Sin sesión, cuenta o respuesta del backend, el servidor con FechaFinOP del día hábil anterior vale 5 y la nota lo dice.
+- **Promedio y notas:** igual que antes. El DMS promedia a sus servidores y el cubo a sus DMS; un servidor sin movimientos en el último año no se califica. La nota dice por qué salió la calificación; en la ruta A también qué sucursales tienen la FechaFinOP de hoy o del día hábil anterior.
+- **JSON:** el servidor lleva `ultimo_dia` (ruta A: la FechaFinOP que contó; vacío si es atrasado, porque ahí no hay fecha máxima), `al_dia`, `filas_evaluadas` (existencia de esa fecha) y `sucursales`. La `regla` del criterio cambia según la ruta.
+- **Implementación:** `backend/cargas_de_noche.rs` (lectura y decisión del tramo, pura), `inventario_autos/informacion_actualizada/mod.rs` (`informacion_actualizada_fin_op`, `informacion_actualizada_entrada_inv`, `elegir_ruta`), `salida::criterio_de_informacion_de_inventario`, `main::evaluar_inventario_autos` y `programacion_de_medianoche`.
+- **Pruebas:** `cargo test` pasa 429 (0 fallos, 1 ignorado).
+- **Corrida real (GOCAR, `ENVIAR_EVALUACIONES=no`, backend arriba):** ruta A: 8.47; 9 servidores con FechaFinOP de hoy (10), EuroFrance con la del día hábil anterior pero programado después de medianoche (5; 6 ejecuciones antes y 1066 después), MG METEPEC y MG TOLLOCAN sin FechaFinOP de hoy ni del día hábil anterior (5), y MG Metepec sin movimientos en el último año. Ruta B forzada sobre el mismo cubo: 9.17.
+- **Decisiones que tomé sin que se confirmaran:** el empate de tramos cuenta como después de medianoche; el servidor sin dato de programación vale 5; una fecha entre el día hábil anterior y hoy (p. ej. el domingo de un lunes) cuenta como día hábil anterior.
+- **Pendiente:** el criterio «Formato de datos» y los demás de Inventario Autos siguen sin conectarse. La ruta B no se ha corrido con un cubo que de verdad no traiga FechaFinOP (ninguno lo hace hoy).

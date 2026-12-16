@@ -17,7 +17,8 @@ use crate::artus::SLUG_DEL_CUBO;
 use crate::lectura::{leer_completa, leer_completa_filtrada, leer_filtrada_con_indicador};
 use crate::artus::INDICADOR_DE_UNIDADES;
 use crate::venta_autos::prefijos_claves::claves::{
-    ClienteDelMes, asignar_claves, claves_con_la_descripcion, claves_por_verificar, clientes_del_mes, es_nombre_na,
+    ClienteDelMes, asignar_claves, claves_a_verificar_por_nombre, claves_con_la_descripcion, clientes_del_mes, es_nombre_na,
+    lotes_de_verificacion, servidores_de_lote, servidores_de_lote_con_tipo,
     normalizar, unidades_distintas_de_cero, CLAVE_SIN_CLIENTE,
 };
 use crate::venta_autos::prefijos_claves::{FilaDeCliente, Formato, clave_valida};
@@ -36,6 +37,8 @@ const PAGINAS_DEL_CATALOGO: u32 = 5;
 /// nombres y no agrupan nada.
 const LARGO_MINIMO_DEL_TOKEN: usize = 5;
 const REINTENTOS: u32 = 5;
+/// Claves por consulta de verificación. Cada consulta lleva como mucho una clave por nombre (ver `lotes_de_verificacion`).
+const CLAVES_POR_CONSULTA: usize = 200;
 /// Cuánto vale lo guardado del catálogo. Resolver un nombre cuesta una petición y el límite es de 120 por minuto:
 /// con cientos de clientes y refacciones, rehacerlo cada día cuesta minutos. El catálogo casi no cambia, así que
 /// dura medio año; `RECARGAR_CATALOGO=si` lo ignora y vuelve a resolver todo.
@@ -175,22 +178,12 @@ pub async fn clientes_con_clave_de_lectura(
 
     let candidatas = claves_de_los_nombres(http, direccion_api, token, identificador, &clientes, vista).await?;
 
-    let mut servidores_de_clave: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for clave in claves_por_verificar(&clientes, &candidatas, formato) {
-        let servidores = servidores_que_vendieron(
-            http,
-            direccion_api,
-            token,
-            clave_del_cubo,
-            dimension_de_servidor,
-            &clave,
-            desde,
-            hasta,
-            vista,
-        )
-        .await?;
-        servidores_de_clave.insert(clave, servidores);
-    }
+    // Las claves de los nombres con más de una clave se verifican en lotes: una consulta sirve para varios nombres
+    // (antes era una consulta por clave, y en GOCAR eran casi todas las peticiones de prefijos).
+    let por_nombre = claves_a_verificar_por_nombre(&clientes, &candidatas, formato);
+    let servidores_de_clave =
+        servidores_de_claves(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, &por_nombre, desde, hasta, vista)
+            .await?;
 
     let asignadas = asignar_claves(&clientes, &candidatas, &servidores_de_clave, formato);
     Ok(ClientesConClave {
@@ -284,10 +277,13 @@ async fn claves_de_los_nombres(
         .map(|cliente| cliente.descripcion.as_str())
         .filter(|nombre| nombre.trim() != CLAVE_SIN_CLIENTE)
         .collect();
+    let total_de_nombres = nombres.len();
     let pendientes: Vec<&str> = nombres.into_iter().filter(|nombre| !candidatas.contains_key(*nombre)).collect();
+    println!("    {}: {} nombres en caché, {} por resolver.", vista.cache, total_de_nombres - pendientes.len(), pendientes.len());
     if pendientes.is_empty() {
         return Ok(candidatas);
     }
+    let peticiones_al_inicio = crate::red::peticiones();
 
     // El catálogo completo resuelve sin una petición por nombre. Si la descarga falla, se sigue por nombre: es más
     // lento, pero el criterio se evalúa igual.
@@ -329,6 +325,7 @@ async fn claves_de_los_nombres(
         por_buscar.retain(|nombre| !grupo.contains(nombre));
     }
 
+    let grupos_de_token = tokens.len();
     let mut primer_error: Option<String> = None;
     use futures_util::stream::{self, StreamExt};
     if !tokens.is_empty() {
@@ -356,6 +353,13 @@ async fn claves_de_los_nombres(
         }
     }
     let por_buscar: Vec<&str> = faltantes.iter().copied().filter(|nombre| !candidatas.contains_key(*nombre)).collect();
+    println!(
+        "      catálogo: {} sin resolver; búsquedas por token: {} grupos; por nombre: {} ({} peticiones hasta aquí)",
+        faltantes.len(),
+        grupos_de_token,
+        por_buscar.len(),
+        crate::red::peticiones().saturating_sub(peticiones_al_inicio)
+    );
 
     // Y lo que sigue faltando, por nombre completo. Al primer error se corta: seguir con los cientos que faltan,
     // cuando Artus ya respondió 429, solo alarga la corrida minutos sin cambiar el resultado.
@@ -375,6 +379,10 @@ async fn claves_de_los_nombres(
         }
     }
 
+    println!(
+        "      búsquedas de nombres terminadas: {} peticiones en total para este cubo.",
+        crate::red::peticiones().saturating_sub(peticiones_al_inicio)
+    );
     // Lo encontrado se guarda aunque alguna búsqueda haya fallado: la siguiente corrida solo repite lo que falta.
     if let Ok(texto) = serde_json::to_string(&candidatas) {
         crate::cache::guardar(&nombre_de_cache, &texto);
@@ -558,6 +566,299 @@ async fn claves_en_el_catalogo(
     }
 
     Ok(claves_con_la_descripcion(&coincidencias, nombre))
+}
+
+/// Dos vistas que comparten dimensión y sub-tipo y solo cambian el tipo de venta (una filtra por SERVICIO, la otra no),
+/// verificadas juntas. Una consulta por lote lleva la dimensión de tipo, así que de sus filas salen los servidores de
+/// las dos: la vista con tipo suma solo sus tipos y la otra suma todos. Una ronda de verificación sirve a las dos en vez
+/// de repetirse por cada una.
+#[allow(clippy::too_many_arguments)]
+pub async fn clientes_con_clave_de_vistas_con_tipo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    identificador: &str,
+    formato: Formato,
+    con_tipo: &Vista,
+    sin_tipo: &Vista,
+    dimension_de_tipo: &str,
+    tipos_permitidos: &BTreeSet<String>,
+) -> Result<(ClientesConClave, ClientesConClave), String> {
+    let lectura_con = leer_completa_filtrada(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        &con_tipo.indicador,
+        &con_tipo.filtros,
+        &[dimension_de_servidor, con_tipo.dimension.as_str()],
+        desde,
+        hasta,
+    )
+    .await?;
+    let lectura_sin = leer_completa_filtrada(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        &sin_tipo.indicador,
+        &sin_tipo.filtros,
+        &[dimension_de_servidor, sin_tipo.dimension.as_str()],
+        desde,
+        hasta,
+    )
+    .await?;
+
+    let filas_con: Vec<(Option<String>, Option<String>, f64)> =
+        lectura_con.filas.iter().map(|fila| (fila.valores[0].clone(), fila.valores[1].clone(), fila.unidades)).collect();
+    let filas_sin: Vec<(Option<String>, Option<String>, f64)> =
+        lectura_sin.filas.iter().map(|fila| (fila.valores[0].clone(), fila.valores[1].clone(), fila.unidades)).collect();
+    let clientes_con = clientes_del_mes(&filas_con);
+    let clientes_sin = clientes_del_mes(&filas_sin);
+    let candidatas_con = claves_de_los_nombres(http, direccion_api, token, identificador, &clientes_con, con_tipo).await?;
+    let candidatas_sin = claves_de_los_nombres(http, direccion_api, token, identificador, &clientes_sin, sin_tipo).await?;
+
+    // Una sola verificación para las dos vistas: los nombres de cada una, con sus claves, en un mismo juego de rondas.
+    let mut por_nombre = claves_a_verificar_por_nombre(&clientes_sin, &candidatas_sin, formato);
+    for (nombre, claves) in claves_a_verificar_por_nombre(&clientes_con, &candidatas_con, formato) {
+        let entrada = por_nombre.entry(nombre).or_default();
+        entrada.extend(claves);
+        entrada.sort();
+        entrada.dedup();
+    }
+    let (servidores_con, servidores_sin) = servidores_de_claves_con_tipo(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        dimension_de_tipo,
+        tipos_permitidos,
+        &por_nombre,
+        desde,
+        hasta,
+        con_tipo,
+        sin_tipo,
+    )
+    .await?;
+
+    let asignadas_con = asignar_claves(&clientes_con, &candidatas_con, &servidores_con, formato);
+    let asignadas_sin = asignar_claves(&clientes_sin, &candidatas_sin, &servidores_sin, formato);
+    Ok((
+        ClientesConClave {
+            filas: asignadas_con.filas,
+            sin_ubicar: asignadas_con.sin_ubicar,
+            completa: lectura_con.completa,
+            clientes_del_mes: clientes_con.len(),
+        },
+        ClientesConClave {
+            filas: asignadas_sin.filas,
+            sin_ubicar: asignadas_sin.sin_ubicar,
+            completa: lectura_sin.completa,
+            clientes_del_mes: clientes_sin.len(),
+        },
+    ))
+}
+
+/// Los servidores de las dos vistas para cada clave, verificando los lotes en paralelo (ver
+/// [`clientes_con_clave_de_vistas_con_tipo`]).
+#[allow(clippy::too_many_arguments)]
+async fn servidores_de_claves_con_tipo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    dimension_de_tipo: &str,
+    tipos_permitidos: &BTreeSet<String>,
+    por_nombre: &BTreeMap<String, Vec<String>>,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    con_tipo: &Vista,
+    sin_tipo: &Vista,
+) -> Result<(BTreeMap<String, BTreeSet<String>>, BTreeMap<String, BTreeSet<String>>), String> {
+    use futures_util::stream::{self, StreamExt};
+    let lotes = lotes_de_verificacion(por_nombre, CLAVES_POR_CONSULTA);
+    let total_de_claves: usize = lotes.iter().map(Vec::len).sum();
+    let peticiones_al_inicio = crate::red::peticiones();
+    let resultados: Vec<Result<(BTreeMap<String, BTreeSet<String>>, BTreeMap<String, BTreeSet<String>>, bool), String>> =
+        stream::iter(lotes.iter().map(|lote| async move {
+            verificar_lote_con_tipo(
+                http,
+                direccion_api,
+                token,
+                clave_del_cubo,
+                dimension_de_servidor,
+                dimension_de_tipo,
+                tipos_permitidos,
+                lote,
+                desde,
+                hasta,
+                con_tipo,
+                sin_tipo,
+            )
+            .await
+        }))
+        .buffered(crate::lectura::SIMULTANEAS)
+        .collect()
+        .await;
+
+    let mut con = BTreeMap::new();
+    let mut sin = BTreeMap::new();
+    let mut lotes_por_clave = 0usize;
+    for resultado in resultados {
+        let (servidores_con, servidores_sin, por_clave) = resultado?;
+        if por_clave {
+            lotes_por_clave += 1;
+        }
+        con.extend(servidores_con);
+        sin.extend(servidores_sin);
+    }
+    println!(
+        "      verificación conjunta de refacciones: {total_de_claves} claves en {} lotes ({lotes_por_clave} resueltos clave por clave); {} peticiones.",
+        lotes.len(),
+        crate::red::peticiones().saturating_sub(peticiones_al_inicio)
+    );
+    Ok((con, sin))
+}
+
+/// Un lote de la verificación conjunta: una consulta con la dimensión de tipo; si falla o queda incompleta, cada
+/// clave se verifica por cada vista, como antes.
+#[allow(clippy::too_many_arguments)]
+async fn verificar_lote_con_tipo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    dimension_de_tipo: &str,
+    tipos_permitidos: &BTreeSet<String>,
+    lote: &[(String, String)],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    con_tipo: &Vista,
+    sin_tipo: &Vista,
+) -> Result<(BTreeMap<String, BTreeSet<String>>, BTreeMap<String, BTreeSet<String>>, bool), String> {
+    let claves: Vec<String> = lote.iter().map(|(clave, _)| clave.clone()).collect();
+    let referencias: Vec<&str> = vec![dimension_de_servidor, sin_tipo.dimension.as_str(), dimension_de_tipo];
+    let mut filtros = sin_tipo.filtros.clone();
+    filtros.push(json!({ "dimension": sin_tipo.dimension, "values": claves, "by": "key" }));
+    match leer_filtrada_con_indicador(http, direccion_api, token, clave_del_cubo, &sin_tipo.indicador, &referencias, &filtros, desde, hasta)
+        .await
+    {
+        Ok(lectura) if lectura.completa => {
+            let filas: Vec<(Option<String>, Option<String>, Option<String>, f64)> = lectura
+                .filas
+                .into_iter()
+                .map(|fila| (fila.valores[0].clone(), fila.valores[1].clone(), fila.valores[2].clone(), fila.unidades))
+                .collect();
+            Ok((
+                servidores_de_lote_con_tipo(&filas, lote, Some(tipos_permitidos)),
+                servidores_de_lote_con_tipo(&filas, lote, None),
+                false,
+            ))
+        }
+        _ => {
+            let mut con = BTreeMap::new();
+            let mut sin = BTreeMap::new();
+            for clave in claves {
+                let del_con =
+                    servidores_que_vendieron(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, &clave, desde, hasta, con_tipo)
+                        .await?;
+                let del_sin =
+                    servidores_que_vendieron(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, &clave, desde, hasta, sin_tipo)
+                        .await?;
+                con.insert(clave.clone(), del_con);
+                sin.insert(clave, del_sin);
+            }
+            Ok((con, sin, true))
+        }
+    }
+}
+
+/// Los servidores donde cada clave vendió, verificando los lotes de `lotes_de_verificacion` en paralelo. Un lote que
+/// falla o viene incompleto se verifica clave por clave (ver [`servidores_que_vendieron`]): el resultado es el mismo y
+/// solo cambia cuántas consultas cuesta.
+#[allow(clippy::too_many_arguments)]
+async fn servidores_de_claves(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    por_nombre: &BTreeMap<String, Vec<String>>,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    vista: &Vista,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    use futures_util::stream::{self, StreamExt};
+    let lotes = lotes_de_verificacion(por_nombre, CLAVES_POR_CONSULTA);
+    let total_de_claves: usize = lotes.iter().map(Vec::len).sum();
+    let peticiones_al_inicio = crate::red::peticiones();
+    let resultados: Vec<Result<(BTreeMap<String, BTreeSet<String>>, bool), String>> = stream::iter(lotes.iter().map(|lote| async move {
+        verificar_lote(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, lote, desde, hasta, vista).await
+    }))
+    .buffered(crate::lectura::SIMULTANEAS)
+    .collect()
+    .await;
+
+    let mut servidores_de_clave = BTreeMap::new();
+    let mut lotes_por_clave = 0usize;
+    for resultado in resultados {
+        let (servidores, por_clave) = resultado?;
+        if por_clave {
+            lotes_por_clave += 1;
+        }
+        servidores_de_clave.extend(servidores);
+    }
+    println!(
+        "      verificación de claves: {total_de_claves} claves en {} lotes ({lotes_por_clave} resueltos clave por clave); {} peticiones.",
+        lotes.len(),
+        crate::red::peticiones().saturating_sub(peticiones_al_inicio)
+    );
+    Ok(servidores_de_clave)
+}
+
+/// Un lote de verificación: una consulta con todas sus claves; si falla o queda incompleta, clave por clave.
+#[allow(clippy::too_many_arguments)]
+async fn verificar_lote(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    lote: &[(String, String)],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    vista: &Vista,
+) -> Result<(BTreeMap<String, BTreeSet<String>>, bool), String> {
+    let claves: Vec<String> = lote.iter().map(|(clave, _)| clave.clone()).collect();
+    let referencias: Vec<&str> = vec![dimension_de_servidor, vista.dimension.as_str()];
+    let mut filtros = vista.filtros.clone();
+    filtros.push(json!({ "dimension": vista.dimension, "values": claves, "by": "key" }));
+    match leer_filtrada_con_indicador(http, direccion_api, token, clave_del_cubo, &vista.indicador, &referencias, &filtros, desde, hasta)
+        .await
+    {
+        Ok(lectura) if lectura.completa => {
+            let filas: Vec<(Option<String>, Option<String>, f64)> =
+                lectura.filas.into_iter().map(|fila| (fila.valores[0].clone(), fila.valores[1].clone(), fila.unidades)).collect();
+            Ok((servidores_de_lote(&filas, lote), false))
+        }
+        _ => {
+            let mut resultado = BTreeMap::new();
+            for clave in claves {
+                let servidores =
+                    servidores_que_vendieron(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, &clave, desde, hasta, vista)
+                        .await?;
+                resultado.insert(clave, servidores);
+            }
+            Ok((resultado, true))
+        }
+    }
 }
 
 /// Los servidores donde esa clave de cliente tiene algún registro con unidades distintas de cero en el periodo.

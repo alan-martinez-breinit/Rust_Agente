@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use chrono::NaiveDate;
+use futures_util::{StreamExt, stream};
 use reqwest::{Client, StatusCode};
 use reqwest::header::ACCEPT;
 use serde_json::{Value, json};
@@ -32,6 +33,9 @@ const REINTENTOS: u32 = 5;
 /// Cuando el reparto pide más, se abandona: es preferible que cada criterio lea lo suyo —angosto y exacto— a
 /// encadenar decenas de peticiones día por día con el límite de 120 por minuto.
 const MAXIMO_AL_REPARTIR: usize = 12;
+/// Consultas de un reparto que van en vuelo a la vez. El limitador global (`red::pausa`) sigue repartiendo los
+/// arranques a 120 por minuto; esto solo traslapa la espera de la respuesta de cada consulta.
+pub const SIMULTANEAS: usize = 6;
 
 /// Una fila: el valor de cada dimensión pedida (en orden) y las unidades.
 #[derive(Debug, Clone)]
@@ -95,8 +99,7 @@ pub async fn extraer_base(
     hasta: NaiveDate,
 ) -> Result<Extraccion, String> {
     let referencias: Vec<&str> = dimensiones.iter().map(String::as_str).collect();
-    let lectura =
-        leer_completa_multi(http, direccion_api, token, clave_del_cubo, indicadores, &[], &referencias, desde, hasta).await?;
+    let lectura = leer_completa_repartida(http, direccion_api, token, clave_del_cubo, indicadores, &referencias, desde, hasta).await?;
     Ok(Extraccion {
         clave_del_cubo,
         desde,
@@ -106,6 +109,117 @@ pub async fn extraer_base(
         filas: lectura.filas,
         completa: lectura.completa,
     })
+}
+
+/// Lectura completa del periodo para la base temporal. Si Artus la corta, reparte por servidor y, si un servidor
+/// también se corta, por día. Las consultas de cada reparto van en paralelo (hasta [`SIMULTANEAS`]) y el orden de las
+/// filas se conserva.
+///
+/// A diferencia de [`leer_completa_multi`], no tiene tope de peticiones. Ese tope (12) hacía fallar la base en cuanto
+/// había más de 10 servidores o un servidor pasaba de 5000 filas: cada criterio volvía a leer Artus por su cuenta, que
+/// era la ruta lenta.
+#[allow(clippy::too_many_arguments)]
+async fn leer_completa_repartida(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicadores: &[&str],
+    dimensiones: &[&str],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<Lectura, String> {
+    let consulta = Consulta {
+        http,
+        direccion: format!("{}/query.php", direccion_api.trim_end_matches('/')),
+        token,
+        clave_del_cubo,
+        indicadores: indicadores.to_vec(),
+    };
+
+    let completo = consulta.leer(dimensiones, &[], desde, hasta).await?;
+    if completo.exacta {
+        return Ok(Lectura { filas: completo.filas, completa: true });
+    }
+
+    // Artus lo cortó: los servidores con datos en el periodo salen de una consulta de una sola dimensión.
+    let servidores = consulta.leer(&dimensiones[..1], &[], desde, hasta).await?;
+    let mut completa = servidores.exacta;
+    let nombres: Vec<String> = servidores.filas.iter().filter_map(|fila| fila.valores.first().cloned().flatten()).collect();
+
+    let partes: Vec<Result<(Vec<Fila>, bool), String>> = stream::iter(
+        nombres.iter().map(|nombre| leer_servidor_repartido(&consulta, dimensiones, nombre, desde, hasta)),
+    )
+    .buffered(SIMULTANEAS)
+    .collect()
+    .await;
+
+    let mut filas = Vec::new();
+    for parte in partes {
+        match parte {
+            Ok((del_servidor, exacto)) => {
+                if !exacto {
+                    completa = false;
+                }
+                filas.extend(del_servidor);
+            }
+            // Una falla puntual no tumba la base: ese servidor queda incompleto y se avisa.
+            Err(_) => completa = false,
+        }
+    }
+    Ok(Lectura { filas, completa })
+}
+
+/// Un servidor de [`leer_completa_repartida`]: su periodo entero; si Artus lo corta, cada día en paralelo.
+/// Devuelve sus filas y si quedaron completas.
+async fn leer_servidor_repartido(
+    consulta: &Consulta<'_>,
+    dimensiones: &[&str],
+    servidor: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<(Vec<Fila>, bool), String> {
+    let filtro = vec![filtro_de_servidor(dimensiones[0], servidor)];
+    let completo = consulta.leer(dimensiones, &filtro, desde, hasta).await?;
+    if completo.exacta {
+        return Ok((completo.filas, true));
+    }
+
+    let partes: Vec<Result<Pagina, String>> = stream::iter(
+        dias_entre(desde, hasta).into_iter().map(|dia| consulta.leer(dimensiones, &filtro, dia, dia)),
+    )
+    .buffered(SIMULTANEAS)
+    .collect()
+    .await;
+
+    let mut filas = Vec::new();
+    let mut exacta = true;
+    for parte in partes {
+        match parte {
+            Ok(del_dia) => {
+                if !del_dia.exacta {
+                    exacta = false;
+                }
+                filas.extend(del_dia.filas);
+            }
+            Err(_) => exacta = false,
+        }
+    }
+    Ok((filas, exacta))
+}
+
+/// Cada fecha del periodo, de `desde` a `hasta` (ambas incluidas).
+fn dias_entre(desde: NaiveDate, hasta: NaiveDate) -> Vec<NaiveDate> {
+    let mut dias = Vec::new();
+    let mut dia = desde;
+    while dia <= hasta {
+        dias.push(dia);
+        match dia.succ_opt() {
+            Some(siguiente) => dia = siguiente,
+            None => break,
+        }
+    }
+    dias
 }
 
 /// Guarda la extracción en una tabla del archivo SQLite de `ruta` (el almacén temporal) y la deja activa: desde aquí

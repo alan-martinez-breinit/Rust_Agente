@@ -1,5 +1,5 @@
-//! Backend DCA. Solo sirve para una cosa: el nombre del DMS de cada servidor.
-//! La frescura sale de Artus; el backend no aporta nada más.
+//! Backend DCA. Sirve para el nombre del DMS de cada servidor y, en Inventario Autos, para saber si un servidor
+//! está programado antes de medianoche («Cargas de noche», ver `cargas_de_noche`). La frescura sale de Artus.
 //!
 //! El DMS de una ejecución sale, en orden, de:
 //! 1. `dms_nombre` del detalle de la ejecución;
@@ -7,10 +7,12 @@
 //! 3. el nombre de la tarea, buscando dentro de él un ERP del catálogo
 //!    (p. ej. «Venta Autos - DCA Continental Allocation» → ERP «DCA Continental Allocation»).
 
+pub mod cargas_de_noche;
 pub mod envio_de_evaluaciones;
 pub mod resolucion_de_cuenta;
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use chrono::Days;
 use reqwest::Client;
@@ -42,6 +44,8 @@ pub struct SesionDelBackend {
     /// Cuentas que el backend conoce; se usan para resolver el identificador del cliente.
     pub cuentas: Vec<String>,
     erps: Vec<ErpDelCatalogo>,
+    /// «Cargas de noche» de todas las cuentas: se piden una vez y se reutilizan con cada cliente.
+    cargas_de_noche: Mutex<Option<Arc<Vec<cargas_de_noche::CargaDeNoche>>>>,
 }
 
 impl SesionDelBackend {
@@ -66,7 +70,23 @@ impl SesionDelBackend {
             cookie,
             cuentas,
             erps,
+            cargas_de_noche: Mutex::new(None),
         })
+    }
+
+    /// «Cargas de noche» del backend (`/api/etl/monitor/night-loads`): a qué hora ejecuta cada servidor. Se lee una
+    /// sola vez por sesión.
+    pub async fn cargas_de_noche(&self, http: &Client) -> Result<Arc<Vec<cargas_de_noche::CargaDeNoche>>, String> {
+        let guardadas = self.cargas_de_noche.lock().map_err(|_| "caché de cargas de noche inutilizable".to_string())?.clone();
+        if let Some(cargas) = guardadas {
+            return Ok(cargas);
+        }
+        let carga = leer_json(http, &format!("{}/api/etl/monitor/night-loads", self.direccion), &self.cookie).await?;
+        let cargas = Arc::new(cargas_de_noche::cargas_desde_json(&carga));
+        if let Ok(mut guardadas) = self.cargas_de_noche.lock() {
+            *guardadas = Some(Arc::clone(&cargas));
+        }
+        Ok(cargas)
     }
 
     /// Servidor → nombre del DMS, según las ejecuciones de la cuenta.
@@ -346,6 +366,7 @@ mod pruebas {
                 ErpDelCatalogo { normalizado: normalizar("DCA Continental Allocation"), dms: "TXT".into() },
                 ErpDelCatalogo { normalizado: normalizar("DCA BMW"), dms: "INCADEA".into() },
             ],
+            cargas_de_noche: Mutex::new(None),
         };
         assert_eq!(
             sesion.dms_de_texto("Venta Autos - DCA Continental Allocation"),
