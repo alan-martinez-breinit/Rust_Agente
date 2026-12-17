@@ -485,4 +485,16 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Dónde está:** `src/inventario_refacciones/prefijos_claves/` (reutiliza `venta_autos::prefijos_claves::datos::clientes_con_clave_de_vista` y `prefijos`), `salida::criterio_de_prefijos_de_refacciones`, y el bloque en `main::evaluar_inventario_refacciones`.
 - **Consecuencia a vigilar:** las claves de Refacción de muchos clientes no traen guion (p. ej. AUTOPOLIS `51758070788`, CONTINENTAL `55372198AE`, PLASCENCIA_II `EH1434700`). Con la regla de Venta Autos, basta una sin prefijo en el mes para que el servidor saque 5. Vista en la muestra del catálogo, no medida por mes.
 - **Redacción:** la nota y el motivo reutilizan el texto de Venta Autos («clientes del mes»); en Refacciones dicen «clientes», aunque el criterio mide refacciones. Pendiente de ajustar.
+
+## 43. Inventario Refacciones: información actualizada
+
+- **Fecha:** 2026-12-17 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Regla:** la de Inventario Autos por Fecha Entrada Inventario (escalones 10 / 9 / 8 / 7 / 5, con el día hábil anterior como referencia), aplicada a tres campos de fecha del cubo: **Fecha Última Venta** (`fecha-ult-venta`), **Fecha Última Compra** (`fecha-ult-compra`) y **Fecha Alta Refacción** (`fecha-alta-refaccion`). Por cada campo se toma la fecha máxima del servidor con existencia distinta de 0.
+- **Servidor:** vale **10** solo si sus tres campos llegan al día hábil anterior (o después). **Cualquier falla da 5**: un campo en 9, 8 o 7, o sin fecha válida, deja al servidor en 5. Decisión del usuario (2026-12-17).
+- **DMS y cubo:** promedian como en Inventario Autos. Un servidor sin movimientos en el último año no se califica.
+- **Sin ruta A:** Inventario Refacciones no usa FechaFinOP ni la programación de medianoche; todos los servidores van por los tres campos.
+- **Código:** `inventario_refacciones/informacion_actualizada/` (reescrito; antes era una copia de Venta Autos sin conectar). La función `escalon_de_ultima_fecha` se sacó de `inventario_autos::informacion_actualizada` para compartirla; Inventario Autos no cambia de resultado.
+- **Lectura:** cada campo se lee por separado (servidor + fecha, indicador `existencia`, último año) y con `leer_filtrada_con_indicador`. Sin notas redactadas por Claude Code: el texto es fijo.
+- **Pruebas:** 7 en el módulo nuevo (al día, campo vacío, hace dos meses, peor de tres, DMS y cubo, sin movimientos, unión por campo). **No se compiló ni se ejecutó.**
 - **Pruebas:** las de `venta_autos::prefijos_claves` cubren la regla; no hay pruebas nuevas para el módulo de Refacciones. **No se compiló ni se ejecutó.**

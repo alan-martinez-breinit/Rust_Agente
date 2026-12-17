@@ -593,17 +593,7 @@ fn calificar_servidor_entrada_inv(
     };
 
     let meses = meses_atras(hoy, ultimo);
-    let escalon = if ultimo >= fecha_esperada {
-        Escalon::DiaHabilAnterior
-    } else if ventana.contains(&ultimo) {
-        Escalon::UltimosDiasHabiles
-    } else if meses <= 0 {
-        Escalon::MesEnCurso
-    } else if meses == 1 {
-        Escalon::MesAnterior
-    } else {
-        Escalon::DosMesesOMas
-    };
+    let escalon = escalon_de_ultima_fecha(ultimo, fecha_esperada, hoy, ventana);
 
     let unidades: f64 = observado
         .sucursales
@@ -624,6 +614,29 @@ fn calificar_servidor_entrada_inv(
         unidades: unidades.round() as i64,
         sucursales,
         nota: Some(nota),
+    }
+}
+
+/// Escalón de una última fecha (ruta B), compartido con Inventario Refacciones: 10 si llega al día hábil anterior (o
+/// después); 9 si cae en la ventana de los últimos días hábiles; 8 si es del mes en curso; 7 si es del mes anterior;
+/// 5 en cualquier otro caso.
+pub fn escalon_de_ultima_fecha(
+    ultimo: NaiveDate,
+    fecha_esperada: NaiveDate,
+    hoy: NaiveDate,
+    ventana: &[NaiveDate],
+) -> Escalon {
+    let meses = meses_atras(hoy, ultimo);
+    if ultimo >= fecha_esperada {
+        Escalon::DiaHabilAnterior
+    } else if ventana.contains(&ultimo) {
+        Escalon::UltimosDiasHabiles
+    } else if meses <= 0 {
+        Escalon::MesEnCurso
+    } else if meses == 1 {
+        Escalon::MesAnterior
+    } else {
+        Escalon::DosMesesOMas
     }
 }
 

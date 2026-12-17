@@ -1,7 +1,7 @@
 //! Cubo «Inventario Refacciones».
 //!
-//! Criterios conectados a la corrida: homologación, nulos y formato de datos (ver cada módulo). Información actualizada
-//! es una copia de la de Venta Autos y todavía no está conectada: revisarla contra este cubo antes de usarla.
+//! Criterios conectados a la corrida: homologación, nulos, formato de datos, información actualizada (tres campos de
+//! fecha) y prefijos en dimensiones claves (ver cada módulo). El criterio de duplicados todavía no está conectado.
 
 pub mod formato_datos;
 pub mod homologacion;

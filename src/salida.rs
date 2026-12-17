@@ -803,6 +803,37 @@ pub fn criterio_de_informacion_de_inventario(
     }
 }
 
+/// Criterio «Información actualizada» de Inventario Refacciones: el peor de los tres campos de fecha de cada servidor,
+/// con su nota por campo.
+pub fn criterio_de_informacion_de_refacciones(
+    veredicto: &crate::inventario_refacciones::informacion_actualizada::Veredicto,
+) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: "Información actualizada".to_string(),
+        regla: crate::inventario_refacciones::informacion_actualizada::REGLA_TEXTO.to_string(),
+        calificacion: Some(veredicto.calificacion),
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.calificacion,
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        nota: (!servidor.nota.is_empty()).then(|| servidor.nota.clone()),
+                        ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.calificacion)
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
 /// Criterio «Información duplicada» de Venta Servicio y Refacciones.
 pub fn criterio_de_duplicados_de_servicio(
     veredicto: &crate::venta_servicio_refacciones::informacion_duplicada::Veredicto,

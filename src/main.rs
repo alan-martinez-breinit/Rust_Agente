@@ -1416,6 +1416,57 @@ async fn evaluar_inventario_refacciones(
         Ok(criterio) => criterios.push(criterio),
         Err(error) => println!("  Formato de datos (Inventario Refacciones): {error}"),
     }
+    // Información actualizada: la última fecha de Fecha Última Venta, Fecha Última Compra y Fecha Alta Refacción por
+    // servidor. El servidor vale el peor de sus tres campos (ver inventario_refacciones::informacion_actualizada).
+    let campos_de_fecha: Vec<&str> =
+        inventario_refacciones::informacion_actualizada::CAMPOS.iter().map(|(slug, _)| *slug).collect();
+    let faltan_fechas = artus::dimensiones_que_faltan(&campos_de_fecha, &esquema.dimensiones);
+    if !faltan_fechas.is_empty() {
+        println!("  Información actualizada (Inventario Refacciones): el cubo no trae {}.", faltan_fechas.join(", "));
+    } else {
+        match leer_fechas_de_refacciones(http, &cliente.direccion_api, &token, esquema.clave, &dimension, hoy).await {
+            Ok((por_campo, completa)) => {
+                let fechas_con_movimiento: BTreeSet<NaiveDate> = por_campo
+                    .iter()
+                    .flat_map(|(_, filas)| filas.iter())
+                    .filter_map(|fila| calendario::leer_fecha(&fila.fecha))
+                    .collect();
+                let fecha_efectiva =
+                    calendario::ajustar_fecha_esperada_por_movimiento(fecha_esperada, hoy, &fechas_con_movimiento);
+                let (servidores, sin_informacion) =
+                    inventario_refacciones::informacion_actualizada::fechas_por_servidor(&por_campo, &dms_de);
+                let veredicto = inventario_refacciones::informacion_actualizada::informacion_actualizada(
+                    &servidores,
+                    &sin_informacion,
+                    fecha_efectiva,
+                    hoy,
+                );
+                println!(
+                    "  Información actualizada (Inventario Refacciones, fecha esperada {fecha_efectiva}): {:.2} / 10 · {}",
+                    veredicto.calificacion, veredicto.motivo
+                );
+                for dms in &veredicto.dms {
+                    println!("      DMS {} -> {}", dms.dms, nota_o_sin_nota(dms.calificacion));
+                    for servidor in &dms.servidores {
+                        match servidor.calificacion {
+                            Some(nota) => println!("        - {}: {nota:.0}", servidor.servidor),
+                            None => println!("        - {}: sin movimientos en el último año -> no se califica", servidor.servidor),
+                        }
+                        if !servidor.nota.is_empty() {
+                            println!("            {}", servidor.nota);
+                        }
+                    }
+                }
+                let mut criterio = salida::criterio_de_informacion_de_refacciones(&veredicto);
+                if !completa {
+                    salida::marcar_lectura_incompleta(&mut criterio, "información actualizada");
+                }
+                criterios.push(criterio);
+            }
+            Err(error) => println!("  Información actualizada (Inventario Refacciones): {error}"),
+        }
+    }
+
     // Prefijos en dimensiones claves: solo la dimensión Refacción, con la regla de Venta Autos.
     if !artus::dimensiones_que_faltan(&[inventario_refacciones::prefijos_claves::DIMENSION], &esquema.dimensiones).is_empty() {
         println!("  Prefijos (Inventario Refacciones): el cubo no trae la dimensión refaccion.");
@@ -1485,6 +1536,49 @@ async fn evaluar_inventario_refacciones(
     );
     enviar_al_backend(http, backend, &archivo).await;
     Ok(())
+}
+
+/// Las filas (servidor, fecha, existencia) de cada campo de fecha de Inventario Refacciones, de hace un año a hoy, con
+/// existencia distinta de 0. Devuelve también si todas las lecturas quedaron completas.
+async fn leer_fechas_de_refacciones(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave: i64,
+    dimension: &str,
+    hoy: NaiveDate,
+) -> Result<(Vec<(&'static str, Vec<inventario_autos::informacion_actualizada::FilaDeInventario>)>, bool), String> {
+    let mut por_campo = Vec::new();
+    let mut completa = true;
+    for (slug, nombre) in inventario_refacciones::informacion_actualizada::CAMPOS {
+        let leido = lectura::leer_filtrada_con_indicador(
+            http,
+            direccion_api,
+            token,
+            clave,
+            artus::INDICADOR_DE_EXISTENCIA_DE_REFACCIONES,
+            &[dimension, slug],
+            &[],
+            hoy - Days::new(DIAS_PARA_ULTIMA_FECHA),
+            hoy + Days::new(1),
+        )
+        .await?;
+        completa &= leido.completa;
+        let filas: Vec<inventario_autos::informacion_actualizada::FilaDeInventario> = leido
+            .filas
+            .iter()
+            .filter_map(|fila| {
+                Some(inventario_autos::informacion_actualizada::FilaDeInventario {
+                    servidor: fila.valores.first()?.clone()?,
+                    sucursal: None,
+                    fecha: fila.valores.get(1)?.clone()?,
+                    unidades: fila.unidades,
+                })
+            })
+            .collect();
+        por_campo.push((nombre, filas));
+    }
+    Ok((por_campo, completa))
 }
 
 /// Homologación del cubo «Inventario Refacciones»: Compañía y Sucursal llenas, con sus subatributos (ver

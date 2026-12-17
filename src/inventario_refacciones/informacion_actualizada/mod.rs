@@ -1,59 +1,66 @@
-//! Rúbrica del cubo «Inventario Refacciones». Criterio: información actualizada.
+//! Criterio «Información actualizada» del cubo «Inventario Refacciones».
 //!
-//! Todo o nada por criterio, sobre el indicador de unidades vendidas netas, por servidor (Company):
-//! - Servidor: 10 si su `dia` más reciente con unidades llega al día hábil anterior (o después),
-//!   0 si no (o si no trae un día válido).
-//! - Servidor sin información en la ventana de revisión: no se califica (sin nota) y no cuenta;
-//!   su nota dice cuál fue su última fecha de información.
-//! - DMS: promedio de sus servidores con nota (informativo).
-//! - Cubo: 10 solo si TODOS los servidores con nota llegan al día hábil anterior; con uno que no llega, vale 0.
+//! Misma regla que Inventario Autos por Fecha Entrada Inventario (`inventario_autos::informacion_actualizada`), pero sobre
+//! tres campos de fecha del cubo: Fecha Última Venta, Fecha Última Compra y Fecha Alta Refacción. Para cada campo, la
+//! fecha máxima del servidor (con existencia distinta de 0) recibe el mismo escalón: 10 si es el día hábil anterior o
+//! después; 9 si cae en los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso.
+//! Un campo sin fecha válida vale 5.
 //!
-//! Sin servidores con nota, el cubo vale 0. Esta parte es pura: no hace red ni lee
-//! archivos, solo califica datos ya obtenidos.
+//! El servidor vale 10 solo si sus tres campos llegan al día hábil anterior; si cualquiera no llega (o no tiene fecha
+//! válida), el servidor vale 5. El DMS promedia a sus servidores
+//! con nota y el cubo a sus DMS. Un servidor sin movimientos en el último año no se califica y su nota lo dice.
+//!
+//! Esta parte es pura: no hace red ni lee archivos, solo califica datos ya obtenidos.
 
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 
-use crate::calendario::{formato_dia, leer_dia};
+use crate::calendario::{formato_dia, ultimos_dias_habiles};
+use crate::inventario_autos::informacion_actualizada::{
+    DIAS_HABILES_DE_LA_VENTANA, Escalon, FilaDeInventario, ServidorObservado, SinInformacion, escalon_de_ultima_fecha,
+    observar, servidores_sin_informacion,
+};
 
-/// Calificación máxima de un servidor, de un DMS y del cubo.
-#[allow(dead_code)]
-pub const CALIFICACION_MAXIMA: f64 = 10.0;
-/// Calificación de un servidor que no llega al día hábil anterior (o que no trae un día válido).
-pub const CALIFICACION_ATRASADO: f64 = 0.0;
+/// Los tres campos de fecha del cubo: (slug, nombre como sale en las notas).
+pub const CAMPOS: [(&str, &str); 3] = [
+    ("fecha-ult-venta", "Fecha Última Venta"),
+    ("fecha-ult-compra", "Fecha Última Compra"),
+    ("fecha-alta-refaccion", "Fecha Alta Refacción"),
+];
 
-/// Un servidor con los `dia` en los que reportó unidades y el DMS al que pertenece.
+/// Calificación de un campo sin fecha válida, y de un servidor que tiene un campo así.
+pub const CALIFICACION_MALA: f64 = 5.0;
+
+/// Texto de la regla para el archivo de salida.
+pub const REGLA_TEXTO: &str = "Por servidor, con existencia distinta de 0 y la fecha máxima de cada campo (Fecha Última Venta, Fecha Última Compra y Fecha Alta Refacción): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso o si el campo no tiene fecha válida. El servidor vale 10 solo si sus tres campos llegan al día hábil anterior; si cualquiera no llega (o no tiene fecha válida), vale 5. El DMS y el cubo promedian. Un servidor sin movimientos en el último año no se califica.";
+
+/// La última fecha de un servidor en cada campo (`None` si el campo no tiene fecha válida con existencia).
 #[derive(Debug, Clone)]
-pub struct ServidorObservado {
+pub struct ServidorConFechas {
     pub servidor: String,
-    pub dias: Vec<String>,
-    /// Unidades netas del servidor en la ventana de revisión: las que se revisaron para la fecha.
-    pub unidades: i64,
     pub dms: String,
+    /// (nombre del campo, su última fecha), en el orden de [`CAMPOS`].
+    pub fechas: Vec<(String, Option<NaiveDate>)>,
 }
 
-/// Un servidor del DMS sin información en la ventana de revisión. No se califica; se anota su última fecha.
+/// Cómo quedó un campo de un servidor.
 #[derive(Debug, Clone)]
-pub struct SinInformacion {
-    pub servidor: String,
-    pub dms: String,
-    /// Último día con unidades que se encontró antes de la ventana, si lo hubo.
-    pub ultimo_dia: Option<NaiveDate>,
+pub struct CampoDelServidor {
+    pub campo: String,
+    pub ultimo: Option<NaiveDate>,
+    /// `None` si el campo no tiene fecha válida.
+    pub escalon: Option<Escalon>,
+    pub calificacion: f64,
 }
 
-/// Veredicto de un servidor.
+/// Veredicto de un servidor. `None` si no tuvo movimientos en el último año (no se califica).
 #[derive(Debug, Clone)]
 pub struct VeredictoDeServidor {
     pub servidor: String,
-    pub ultimo_dia: Option<NaiveDate>,
-    pub al_dia: bool,
-    /// 10 si está al día, 0 si no. `None` si no tuvo información en la ventana (no se califica).
     pub calificacion: Option<f64>,
-    /// Unidades con fecha considerada (las de la ventana).
-    pub filas_evaluadas: i64,
-    /// Solo en los servidores sin calificación: su última fecha de información.
-    pub nota: Option<String>,
+    pub campos: Vec<CampoDelServidor>,
+    pub nota: String,
 }
 
 /// Veredicto de un DMS: promedio de sus servidores con nota. `None` si ninguno tiene nota.
@@ -64,7 +71,7 @@ pub struct VeredictoDeDms {
     pub servidores: Vec<VeredictoDeServidor>,
 }
 
-/// Resultado del criterio para un cliente: 10 o 0, todo o nada.
+/// Resultado del criterio para el cliente: promedio de sus DMS (0 si ninguno tiene nota).
 #[derive(Debug, Clone)]
 pub struct Veredicto {
     pub calificacion: f64,
@@ -72,116 +79,154 @@ pub struct Veredicto {
     pub motivo: String,
 }
 
-/// Califica «información actualizada» por servidor, DMS y cubo, sin servidores sin información.
-pub fn informacion_actualizada(observados: &[ServidorObservado], fecha_esperada: NaiveDate) -> Veredicto {
-    informacion_actualizada_con_sin_informacion(observados, &[], fecha_esperada)
+/// Junta las filas de cada campo por servidor: la última fecha de cada campo. `filas_por_campo` trae, por campo (nombre
+/// en el mismo orden que [`CAMPOS`]), sus filas ya leídas (servidor, fecha, existencia). Devuelve los servidores con
+/// movimientos y los del DMS sin movimientos en el último año.
+pub fn fechas_por_servidor(
+    filas_por_campo: &[(&str, Vec<FilaDeInventario>)],
+    dms_de: &BTreeMap<String, String>,
+) -> (Vec<ServidorConFechas>, Vec<SinInformacion>) {
+    let todas: Vec<FilaDeInventario> = filas_por_campo.iter().flat_map(|(_, filas)| filas.iter().cloned()).collect();
+    let presentes = observar(&todas, dms_de);
+    let sin_informacion = servidores_sin_informacion(&presentes, dms_de);
+    let observados_por_campo: Vec<(&str, Vec<ServidorObservado>)> =
+        filas_por_campo.iter().map(|(nombre, filas)| (*nombre, observar(filas, dms_de))).collect();
+
+    let servidores = presentes
+        .iter()
+        .map(|observado| ServidorConFechas {
+            servidor: observado.servidor.clone(),
+            dms: observado.dms.clone(),
+            fechas: observados_por_campo
+                .iter()
+                .map(|(nombre, observados)| (nombre.to_string(), ultima_fecha(observados, &observado.servidor)))
+                .collect(),
+        })
+        .collect();
+    (servidores, sin_informacion)
 }
 
-/// Igual que [`informacion_actualizada`], y además anota los servidores del DMS sin información en la ventana.
-pub fn informacion_actualizada_con_sin_informacion(
-    observados: &[ServidorObservado],
+/// La fecha máxima de un servidor en un campo, si tiene movimientos con fecha válida.
+fn ultima_fecha(observados: &[ServidorObservado], servidor: &str) -> Option<NaiveDate> {
+    observados
+        .iter()
+        .find(|observado| observado.servidor == servidor)
+        .and_then(|observado| observado.sucursales.iter().flat_map(|s| s.movimientos.iter().map(|m| m.fecha)).max())
+}
+
+/// Califica «información actualizada» por servidor, DMS y cubo.
+pub fn informacion_actualizada(
+    servidores: &[ServidorConFechas],
     sin_informacion: &[SinInformacion],
     fecha_esperada: NaiveDate,
+    hoy: NaiveDate,
 ) -> Veredicto {
+    let ventana = ultimos_dias_habiles(fecha_esperada, DIAS_HABILES_DE_LA_VENTANA);
     let mut por_dms: BTreeMap<String, Vec<VeredictoDeServidor>> = BTreeMap::new();
-    for observado in observados {
-        let ultimo_dia = observado.dias.iter().filter_map(|dia| leer_dia(dia)).max();
-        let al_dia = ultimo_dia.is_some_and(|dia| dia >= fecha_esperada);
-        por_dms
-            .entry(observado.dms.clone())
-            .or_default()
-            .push(VeredictoDeServidor {
-                servidor: observado.servidor.clone(),
-                ultimo_dia,
-                al_dia,
-                calificacion: Some(if al_dia { CALIFICACION_MAXIMA } else { CALIFICACION_ATRASADO }),
-                filas_evaluadas: observado.unidades,
-                nota: None,
-            });
+
+    for servidor in servidores {
+        let campos: Vec<CampoDelServidor> = servidor
+            .fechas
+            .iter()
+            .map(|(campo, ultimo)| match ultimo {
+                Some(fecha) => {
+                    let escalon = escalon_de_ultima_fecha(*fecha, fecha_esperada, hoy, &ventana);
+                    CampoDelServidor {
+                        campo: campo.clone(),
+                        ultimo: Some(*fecha),
+                        escalon: Some(escalon),
+                        calificacion: escalon.calificacion(),
+                    }
+                }
+                None => CampoDelServidor {
+                    campo: campo.clone(),
+                    ultimo: None,
+                    escalon: None,
+                    calificacion: CALIFICACION_MALA,
+                },
+            })
+            .collect();
+        // Cualquier campo que no llegue al día hábil anterior (o sin fecha válida) da 5 al servidor.
+        let calificacion = (!campos.is_empty()).then(|| {
+            if campos.iter().all(|c| c.calificacion >= CALIFICACION_DIEZ) { CALIFICACION_DIEZ } else { CALIFICACION_MALA }
+        });
+        por_dms.entry(servidor.dms.clone()).or_default().push(VeredictoDeServidor {
+            servidor: servidor.servidor.clone(),
+            calificacion,
+            nota: nota_de_servidor(&campos, fecha_esperada),
+            campos,
+        });
     }
     for faltante in sin_informacion {
-        por_dms
-            .entry(faltante.dms.clone())
-            .or_default()
-            .push(VeredictoDeServidor {
-                servidor: faltante.servidor.clone(),
-                ultimo_dia: faltante.ultimo_dia,
-                al_dia: false,
-                calificacion: None,
-                filas_evaluadas: 0,
-                nota: Some(nota_sin_informacion(faltante.ultimo_dia)),
-            });
+        por_dms.entry(faltante.dms.clone()).or_default().push(VeredictoDeServidor {
+            servidor: faltante.servidor.clone(),
+            calificacion: None,
+            campos: Vec::new(),
+            nota: "Sin movimientos con existencia en el último año: no se califica.".to_string(),
+        });
     }
 
     let dms: Vec<VeredictoDeDms> = por_dms
         .into_iter()
         .map(|(nombre, servidores)| {
             let calificaciones: Vec<f64> = servidores.iter().filter_map(|s| s.calificacion).collect();
-            VeredictoDeDms {
-                dms: nombre,
-                calificacion: promedio_opcional(&calificaciones),
-                servidores,
-            }
+            VeredictoDeDms { dms: nombre, calificacion: promedio_opcional(&calificaciones), servidores }
         })
         .collect();
 
-    let hay_con_nota = dms.iter().flat_map(|d| d.servidores.iter()).any(|s| s.calificacion.is_some());
-    if !hay_con_nota {
+    let calificaciones_de_dms: Vec<f64> = dms.iter().filter_map(|d| d.calificacion).collect();
+    if calificaciones_de_dms.is_empty() {
         return Veredicto {
             calificacion: 0.0,
             dms,
-            motivo: "Sin servidores con unidades vendidas en la ventana.".to_string(),
+            motivo: "Sin servidores con fechas de Inventario Refacciones en el último año.".to_string(),
         };
     }
-
-    let (calificacion, motivo) = {
-        let con_nota: Vec<&VeredictoDeServidor> = dms
-            .iter()
-            .flat_map(|d| d.servidores.iter())
-            .filter(|s| s.calificacion.is_some())
-            .collect();
-        let sin_nota = dms
-            .iter()
-            .flat_map(|d| d.servidores.iter())
-            .filter(|s| s.calificacion.is_none())
-            .count();
-        // Todo o nada: si un servidor con nota no llega al día hábil anterior, el criterio entero vale 0.
-        let calificacion = if con_nota.iter().all(|s| s.al_dia) { CALIFICACION_MAXIMA } else { 0.0 };
-        let atrasados: Vec<&str> = con_nota
-            .iter()
-            .filter(|s| !s.al_dia)
-            .map(|s| s.servidor.as_str())
-            .collect();
-        let total = con_nota.len();
-        let mut motivo = if atrasados.is_empty() {
-            format!("Los {total} servidores llegan al día hábil anterior ({}).", formato_dia(fecha_esperada))
-        } else {
-            format!(
-                "{} de {total} servidores no llegan al día hábil anterior ({}): {}. Con uno que no llega, el criterio vale 0.",
-                atrasados.len(),
-                formato_dia(fecha_esperada),
-                atrasados.join(", ")
-            )
-        };
-        if sin_nota > 0 {
-            motivo.push_str(&format!(" {sin_nota} servidor(es) sin información en la ventana no se califican."));
-        }
-        (calificacion, motivo)
-    };
-
+    let calificacion = promedio(&calificaciones_de_dms);
+    let motivo = motivo_del_cubo(&dms);
     Veredicto { calificacion, dms, motivo }
 }
 
-/// Nota de un servidor sin información en la ventana: no se califica y se anota su última fecha.
-fn nota_sin_informacion(ultimo_dia: Option<NaiveDate>) -> String {
-    match ultimo_dia {
-        Some(dia) => format!(
-            "Sin información en la ventana de revisión: no se califica. Su última fecha de información es {}.",
-            formato_dia(dia)
-        ),
-        None => "Sin información en la ventana de revisión ni en el último año: no se califica.".to_string(),
+/// «Por campo: Fecha Última Venta: 2026/12/14 (10); … Vale 5 porque no llega al día hábil anterior: Fecha Alta Refacción.»
+fn nota_de_servidor(campos: &[CampoDelServidor], fecha_esperada: NaiveDate) -> String {
+    if campos.is_empty() {
+        return String::new();
     }
+    let partes: Vec<String> = campos
+        .iter()
+        .map(|c| match (c.ultimo, c.escalon) {
+            (Some(fecha), Some(escalon)) => format!("{}: {} ({:.0})", c.campo, formato_dia(fecha), escalon.calificacion()),
+            _ => format!("{}: sin fecha válida (5)", c.campo),
+        })
+        .collect();
+    let mut texto = format!("Por campo: {}.", partes.join("; "));
+    let malos: Vec<&str> = campos.iter().filter(|c| c.calificacion < CALIFICACION_DIEZ).map(|c| c.campo.as_str()).collect();
+    if malos.is_empty() {
+        texto.push_str(&format!(" Vale 10: sus tres campos llegan al día hábil anterior ({}).", formato_dia(fecha_esperada)));
+    } else {
+        texto.push_str(&format!(" Vale 5 porque no llega al día hábil anterior: {}.", malos.join(", ")));
+    }
+    texto
 }
+
+/// Cuántos servidores sacaron 10 y cuántos menos, y cuántos no se califican.
+fn motivo_del_cubo(dms: &[VeredictoDeDms]) -> String {
+    let todos: Vec<&VeredictoDeServidor> = dms.iter().flat_map(|d| d.servidores.iter()).collect();
+    let calificados: Vec<f64> = todos.iter().filter_map(|s| s.calificacion).collect();
+    let diez = calificados.iter().filter(|c| **c >= CALIFICACION_DIEZ).count();
+    let menos = calificados.len() - diez;
+    let mut motivo = format!(
+        "De {} servidores calificados, {diez} sacan 10 y {menos} sacan menos (un campo de fecha está atrasado o mal). El DMS y el cubo promedian.",
+        calificados.len()
+    );
+    let sin_nota = todos.len() - calificados.len();
+    if sin_nota > 0 {
+        motivo.push_str(&format!(" {sin_nota} servidor(es) sin movimientos en el último año no se califican."));
+    }
+    motivo
+}
+
+const CALIFICACION_DIEZ: f64 = 10.0;
 
 /// Promedio redondeado a dos decimales. Lista vacía = 0.
 fn promedio(valores: &[f64]) -> f64 {
@@ -209,144 +254,112 @@ mod pruebas {
         NaiveDate::from_ymd_opt(anio, mes, numero).expect("fecha válida")
     }
 
-    fn servidor(nombre: &str, dms: &str, dias: &[&str]) -> ServidorObservado {
-        ServidorObservado {
+    /// Hoy es martes 15 de diciembre de 2026; el día hábil anterior es el lunes 14.
+    fn hoy() -> NaiveDate {
+        dia(2026, 12, 15)
+    }
+
+    fn esperada() -> NaiveDate {
+        dia(2026, 12, 14)
+    }
+
+    fn servidor(nombre: &str, fechas: [Option<NaiveDate>; 3]) -> ServidorConFechas {
+        ServidorConFechas {
             servidor: nombre.to_string(),
-            dias: dias.iter().map(|d| d.to_string()).collect(),
-            unidades: 0,
-            dms: dms.to_string(),
+            dms: "X".to_string(),
+            fechas: CAMPOS.iter().zip(fechas).map(|((_, campo), fecha)| (campo.to_string(), fecha)).collect(),
         }
     }
 
-    fn esperado() -> NaiveDate {
-        dia(2026, 12, 7)
+    fn calificacion_de(servidor: ServidorConFechas) -> Option<f64> {
+        informacion_actualizada(&[servidor], &[], esperada(), hoy()).dms[0].servidores[0].calificacion
     }
 
     #[test]
-    fn todos_al_dia_valen_diez() {
-        let observados = vec![
-            servidor("A", "BPRO", &["2026/12/05", "2026/12/07"]),
-            servidor("B", "TXT", &["2026/12/07"]),
-        ];
-        assert_eq!(informacion_actualizada(&observados, esperado()).calificacion, 10.0);
+    fn los_tres_campos_al_dia_valen_diez() {
+        assert_eq!(calificacion_de(servidor("A", [Some(dia(2026, 12, 14)), Some(dia(2026, 12, 14)), Some(dia(2026, 12, 15))])), Some(10.0));
     }
 
     #[test]
-    fn el_dms_es_el_promedio_de_sus_servidores_pero_el_cubo_vale_cero() {
-        // DMS BPRO: 10 y 0 => 5. El criterio vale 0 porque un servidor no llega al día.
-        let observados = vec![
-            servidor("A", "BPRO", &["2026/12/07"]),
-            servidor("B", "BPRO", &["2026/12/01"]),
-        ];
-        let veredicto = informacion_actualizada(&observados, esperado());
-        assert_eq!(veredicto.dms[0].calificacion, Some(5.0));
-        assert_eq!(veredicto.calificacion, 0.0);
+    fn un_campo_sin_fecha_valido_hace_valer_cinco_al_servidor() {
+        let veredicto = informacion_actualizada(
+            &[servidor("A", [Some(dia(2026, 12, 14)), None, Some(dia(2026, 12, 14))])],
+            &[],
+            esperada(),
+            hoy(),
+        );
+        let a = &veredicto.dms[0].servidores[0];
+        assert_eq!(a.calificacion, Some(5.0));
+        assert!(a.nota.contains("Fecha Última Compra: sin fecha válida (5)"), "{}", a.nota);
+        assert!(a.nota.contains("Vale 5 porque no llega al día hábil anterior: Fecha Última Compra"), "{}", a.nota);
     }
 
     #[test]
-    fn un_servidor_atrasado_en_cualquier_dms_hace_valer_cero_al_cubo() {
-        // BPRO: [10] => 10. TXT: [0, 0] => 0. Con servidores atrasados el cubo vale 0, no un promedio.
-        let observados = vec![
-            servidor("A", "BPRO", &["2026/12/07"]),
-            servidor("B", "TXT", &["2026/12/01"]),
-            servidor("C", "TXT", &["2026/11/30"]),
-        ];
-        let veredicto = informacion_actualizada(&observados, esperado());
-        assert_eq!(veredicto.dms.len(), 2);
-        assert_eq!(veredicto.dms[0].calificacion, Some(10.0));
-        assert_eq!(veredicto.calificacion, 0.0);
+    fn cualquier_campo_que_no_llegue_al_dia_habil_anterior_da_cinco() {
+        // Venta al día (10) y compra al día (10), pero el alta de la semana pasada (9) => 5, no 9.
+        let calificacion = calificacion_de(servidor(
+            "A",
+            [Some(dia(2026, 12, 14)), Some(dia(2026, 12, 14)), Some(dia(2026, 12, 10))],
+        ));
+        assert_eq!(calificacion, Some(5.0));
+        // Y el de un mes atrás tampoco da 7.
+        let calificacion = calificacion_de(servidor(
+            "A",
+            [Some(dia(2026, 12, 14)), Some(dia(2026, 11, 30)), Some(dia(2026, 12, 14))],
+        ));
+        assert_eq!(calificacion, Some(5.0));
     }
 
     #[test]
-    fn el_cubo_vale_diez_solo_si_todos_los_servidores_de_todos_los_dms_llegan() {
-        let observados = vec![
-            servidor("A", "BPRO", &["2026/12/07"]),
-            servidor("B", "TXT", &["2026/12/07"]),
-            servidor("C", "TXT", &["2026/12/04", "2026/12/07"]),
-        ];
-        assert_eq!(informacion_actualizada(&observados, esperado()).calificacion, 10.0);
+    fn un_campo_de_hace_dos_meses_hace_valer_cinco() {
+        assert_eq!(calificacion_de(servidor("A", [Some(dia(2026, 12, 14)), Some(dia(2026, 12, 14)), Some(dia(2026, 9, 30))])), Some(5.0));
     }
 
     #[test]
-    fn usa_el_dia_mas_reciente_del_servidor() {
-        let observados = vec![servidor("A", "X", &["2026/11/30", "2026/12/07"])];
-        assert_eq!(informacion_actualizada(&observados, esperado()).calificacion, 10.0);
-    }
-
-    #[test]
-    fn un_dia_adelantado_cuenta_como_al_dia() {
-        let observados = vec![servidor("A", "X", &["2026/12/08"])];
-        assert_eq!(informacion_actualizada(&observados, esperado()).calificacion, 10.0);
+    fn el_dms_y_el_cubo_promedian_y_el_sin_movimientos_no_cuenta() {
+        let veredicto = informacion_actualizada(
+            &[
+                servidor("A", [Some(dia(2026, 12, 14)); 3]),
+                servidor("B", [None, None, None]),
+            ],
+            &[SinInformacion { servidor: "C".into(), dms: "X".into() }],
+            esperada(),
+            hoy(),
+        );
+        // A vale 10; B vale 5; C no se califica: el DMS promedia 7.5 y el cubo lo mismo.
+        assert_eq!(veredicto.dms[0].calificacion, Some(7.5));
+        assert_eq!(veredicto.calificacion, 7.5);
+        let c = veredicto.dms[0].servidores.iter().find(|s| s.servidor == "C").expect("C");
+        assert_eq!(c.calificacion, None);
+        assert!(veredicto.motivo.contains("1 servidor(es) sin movimientos"), "{}", veredicto.motivo);
     }
 
     #[test]
     fn sin_servidores_vale_cero() {
-        let veredicto = informacion_actualizada(&[], esperado());
+        let veredicto = informacion_actualizada(&[], &[], esperada(), hoy());
         assert_eq!(veredicto.calificacion, 0.0);
         assert!(veredicto.dms.is_empty());
     }
 
     #[test]
-    fn un_servidor_sin_fecha_valida_hace_valer_cero_al_criterio() {
-        let observados = vec![servidor("A", "X", &["2026/12/07"]), servidor("B", "X", &["basura"])];
-        let veredicto = informacion_actualizada(&observados, esperado());
-        assert_eq!(veredicto.dms[0].servidores[1].calificacion, Some(0.0));
-        assert_eq!(veredicto.calificacion, 0.0);
-    }
-
-    #[test]
-    fn un_servidor_atrasado_vale_cero_y_uno_al_dia_vale_diez() {
-        let observados = vec![servidor("A", "X", &["2026/12/07"]), servidor("B", "X", &["2026/12/01"])];
-        let veredicto = informacion_actualizada(&observados, esperado());
-        let servidores = &veredicto.dms[0].servidores;
-        assert_eq!((servidores[0].al_dia, servidores[0].calificacion), (true, Some(10.0)));
-        assert_eq!((servidores[1].al_dia, servidores[1].calificacion), (false, Some(0.0)));
-        assert_eq!(veredicto.calificacion, 0.0);
-    }
-
-    #[test]
-    fn un_dms_con_tres_servidores_al_dia_de_cuatro_no_salva_al_criterio() {
-        // DMS con 10, 10, 10, 0 => 7.5. El criterio vale 0 porque D no llega al día.
-        let observados = vec![
-            servidor("A", "X", &["2026/12/07"]),
-            servidor("B", "X", &["2026/12/07"]),
-            servidor("C", "X", &["2026/12/07"]),
-            servidor("D", "X", &["2026/12/04"]),
+    fn las_fechas_se_juntan_por_servidor_y_campo() {
+        let fila = |servidor: &str, fecha: &str| FilaDeInventario {
+            servidor: servidor.to_string(),
+            sucursal: None,
+            fecha: fecha.to_string(),
+            unidades: 2.0,
+        };
+        let filas_por_campo = vec![
+            ("Fecha Última Venta", vec![fila("A", "2026-12-14"), fila("A", "2026-12-01")]),
+            ("Fecha Última Compra", vec![fila("A", "2026-12-14")]),
+            ("Fecha Alta Refacción", vec![fila("B", "2026-12-14")]),
         ];
-        let veredicto = informacion_actualizada(&observados, esperado());
-        assert_eq!(veredicto.dms[0].calificacion, Some(7.5));
-        assert_eq!(veredicto.calificacion, 0.0);
-    }
-
-    #[test]
-    fn un_servidor_sin_informacion_no_se_califica_pero_anota_su_ultima_fecha() {
-        let observados = vec![servidor("A", "X", &["2026/12/07"])];
-        let sin_info = vec![SinInformacion {
-            servidor: "B".to_string(),
-            dms: "X".to_string(),
-            ultimo_dia: Some(dia(2026, 11, 20)),
-        }];
-        let veredicto = informacion_actualizada_con_sin_informacion(&observados, &sin_info, esperado());
-        // Solo A cuenta y está al día: el criterio vale 10. B no se califica.
-        assert_eq!(veredicto.calificacion, 10.0);
-        let b = &veredicto.dms[0].servidores[1];
-        assert_eq!(b.servidor, "B");
-        assert_eq!(b.calificacion, None);
-        assert!(b.nota.as_deref().unwrap_or("").contains("2026/11/20"), "nota: {:?}", b.nota);
-        assert_eq!(veredicto.dms[0].calificacion, Some(10.0));
-    }
-
-    #[test]
-    fn un_servidor_sin_informacion_en_el_ultimo_anio_lo_dice_en_su_nota() {
-        let sin_info = vec![SinInformacion {
-            servidor: "B".to_string(),
-            dms: "X".to_string(),
-            ultimo_dia: None,
-        }];
-        let veredicto = informacion_actualizada_con_sin_informacion(&[], &sin_info, esperado());
-        assert_eq!(veredicto.calificacion, 0.0);
-        let b = &veredicto.dms[0].servidores[0];
-        assert_eq!(b.calificacion, None);
-        assert!(b.nota.as_deref().unwrap_or("").contains("último año"), "nota: {:?}", b.nota);
+        let dms = BTreeMap::from([("A".to_string(), "X".to_string()), ("B".to_string(), "X".to_string()), ("C".to_string(), "X".to_string())]);
+        let (servidores, sin) = fechas_por_servidor(&filas_por_campo, &dms);
+        let a = servidores.iter().find(|s| s.servidor == "A").expect("A");
+        assert_eq!(a.fechas[0].1, Some(dia(2026, 12, 14)), "la máxima de la venta");
+        assert_eq!(a.fechas[2].1, None, "A no tiene alta");
+        assert_eq!(sin.len(), 1);
+        assert_eq!(sin[0].servidor, "C");
     }
 }
