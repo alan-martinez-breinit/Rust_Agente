@@ -6,9 +6,17 @@
 //! backend); sin ella se usa la **Fecha Entrada Inventario** (`fecha-entrada-inventario`) máxima del
 //! servidor, con escalones de 10 a 5. Ver `informacion_actualizada`.
 //!
-//! Criterio 2: formato de datos, copia del de «Venta Autos». La lectura de
-//! `formato_datos/datos.rs` todavía toma el indicador de unidades de Venta Autos
-//! (`crate::artus::INDICADOR_DE_UNIDADES`): revisarlo contra este cubo antes de conectarlo.
+//! Criterio de nulos, NA o vacíos: compañía, sucursal, tipo de vehículo, versión, nuevo/usado y marca de sucursal sin NULL, *NA ni vacíos (ver `nulos`).
+//!
+//! Criterio de información duplicada: un VIN no puede sumar más de 1 unidad de existencia (ver `informacion_duplicada`).
+//!
+//! Criterio de homologación: compañía, sucursal y marca de sucursal llenas; tipo de vehículo y versión sin NA (ver `homologacion`).
+//!
+//! Criterio 2: formato de datos, la misma regla que en Venta Autos sobre los campos de fecha del cubo, leídos
+//! con el indicador de existencia (ver `formato_datos`).
 
 pub mod formato_datos;
+pub mod homologacion;
+pub mod informacion_duplicada;
+pub mod nulos;
 pub mod informacion_actualizada;

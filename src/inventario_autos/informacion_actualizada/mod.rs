@@ -284,7 +284,7 @@ pub fn observar(filas: &[FilaDeInventario], dms_de: &BTreeMap<String, String>) -
     }
     mapa.into_iter()
         .map(|(servidor, sucursales)| ServidorObservado {
-            dms: dms_de.get(&servidor).cloned().unwrap_or_else(|| SIN_DMS.to_string()),
+            dms: dms_de_normalizado(dms_de, &servidor).unwrap_or_else(|| SIN_DMS.to_string()),
             servidor,
             sucursales: sucursales
                 .into_iter()
@@ -297,15 +297,21 @@ pub fn observar(filas: &[FilaDeInventario], dms_de: &BTreeMap<String, String>) -
         .collect()
 }
 
+/// DMS de un servidor, comparando nombres sin mayúsculas, acentos ni signos: el backend y Artus no siempre los escriben igual.
+fn dms_de_normalizado(dms_de: &BTreeMap<String, String>, servidor: &str) -> Option<String> {
+    let buscado = crate::backend::normalizar(servidor);
+    dms_de.iter().find(|(nombre, _)| crate::backend::normalizar(nombre) == buscado).map(|(_, dms)| dms.clone())
+}
+
 /// Los servidores del DMS que no aparecen en lo observado: no tuvieron movimientos en el último año.
 pub fn servidores_sin_informacion(
     observados: &[ServidorObservado],
     dms_de: &BTreeMap<String, String>,
 ) -> Vec<SinInformacion> {
-    let vistos: BTreeSet<&str> = observados.iter().map(|o| o.servidor.as_str()).collect();
+    let vistos: BTreeSet<String> = observados.iter().map(|o| crate::backend::normalizar(&o.servidor)).collect();
     dms_de
         .iter()
-        .filter(|(servidor, _)| !vistos.contains(servidor.as_str()))
+        .filter(|(servidor, _)| !vistos.contains(&crate::backend::normalizar(servidor)))
         .map(|(servidor, dms)| SinInformacion { servidor: servidor.clone(), dms: dms.clone() })
         .collect()
 }
@@ -427,6 +433,7 @@ fn calificar_servidor_fin_op(
         .flat_map(|s| s.movimientos.iter().map(|m| m.fecha))
         .filter(|fecha| *fecha <= hoy)
         .collect();
+    let ultimo_pasado = fechas.iter().next_back().copied();
     // El día hábil anterior (o una fecha entre él y hoy, p. ej. el domingo de un lunes).
     let del_dia_anterior =
         if fecha_esperada < hoy { fechas.range(fecha_esperada..hoy).next_back().copied() } else { None };
@@ -478,12 +485,12 @@ fn calificar_servidor_fin_op(
             .sum(),
         None => 0.0,
     };
-    let nota = nota_fin_op(&observado.servidor, escalon, fecha, programacion, fecha_esperada, hoy, &sucursales);
+    let nota = nota_fin_op(&observado.servidor, escalon, fecha.or(ultimo_pasado), programacion, fecha_esperada, hoy, &sucursales);
 
     VeredictoDeServidor {
         servidor: observado.servidor.clone(),
         ruta: Ruta::FechaFinOp,
-        ultimo_dia: fecha,
+        ultimo_dia: fecha.or(ultimo_pasado),
         al_dia: fecha.is_some(),
         calificacion: Some(escalon.calificacion()),
         escalon: Some(escalon),
@@ -496,32 +503,35 @@ fn calificar_servidor_fin_op(
 fn nota_fin_op(
     _servidor: &str,
     escalon: Escalon,
-    fecha: Option<NaiveDate>,
+    ultimo: Option<NaiveDate>,
     programacion: Option<&ProgramacionDeCarga>,
     fecha_esperada: NaiveDate,
     hoy: NaiveDate,
     sucursales: &[VeredictoDeSucursal],
 ) -> String {
-    let anterior = fecha.map(formato_dia).unwrap_or_default();
     let horario = programacion
         .map(|p| format!("{} ejecuciones antes y {} después", p.ejecuciones_antes, p.ejecuciones_despues))
         .unwrap_or_default();
+    let dia_anterior = formato_dia(fecha_esperada);
     let razon = match escalon {
-        Escalon::FinOpHoy => format!("Su FechaFinOP es hoy ({}).", formato_dia(hoy)),
+        Escalon::FinOpHoy => format!("Usa FechaFinOP. Su fecha es hoy ({}), así que vale 10.", formato_dia(hoy)),
         Escalon::FinOpAnteriorAntesDeMedianoche => format!(
-            "Su FechaFinOP es el día hábil anterior ({anterior}) y corre antes de medianoche ({horario})."
+            "Usa FechaFinOP. Su fecha es el día hábil anterior ({dia_anterior}) y corre antes de medianoche ({horario}), así que vale 10."
         ),
         Escalon::FinOpAnteriorDespuesDeMedianoche => format!(
-            "Su FechaFinOP es el día hábil anterior ({anterior}), pero corre después de medianoche ({horario})."
+            "Usa FechaFinOP. Su fecha es el día hábil anterior ({dia_anterior}), pero corre después de medianoche ({horario}), así que vale 5."
         ),
         Escalon::FinOpAnteriorSinProgramacion => format!(
-            "Su FechaFinOP es el día hábil anterior ({anterior}), pero no hay dato de su horario de ejecución en Cargas de noche."
+            "Usa FechaFinOP. Su fecha es el día hábil anterior ({dia_anterior}), pero no hay dato de su horario de ejecución en Cargas de noche, así que vale 5."
         ),
-        Escalon::FinOpAtrasada => format!(
-            "No tiene FechaFinOP de hoy ({}) ni del día hábil anterior ({}).",
-            formato_dia(hoy),
-            formato_dia(fecha_esperada)
-        ),
+        Escalon::FinOpAtrasada => match ultimo {
+            Some(fecha) => format!(
+                "Usa FechaFinOP. Su última fecha es {}, y no es de hoy ({}) ni del día hábil anterior ({dia_anterior}), así que vale 5.",
+                formato_dia(fecha),
+                formato_dia(hoy)
+            ),
+            None => "Usa FechaFinOP. No tiene ninguna fecha hasta hoy, así que vale 5.".to_string(),
+        },
         _ => String::new(),
     };
     format!("{razon}{}", texto_de_sucursales_fin_op(sucursales))
@@ -771,7 +781,7 @@ mod pruebas {
         assert_eq!(servidor.escalon, Some(Escalon::FinOpHoy));
         assert_eq!(servidor.ultimo_dia, Some(hoy()));
         assert!(servidor.al_dia);
-        assert!(servidor.nota.as_deref().expect("nota").contains("Su FechaFinOP es hoy (2026/12/15)"));
+        assert!(servidor.nota.as_deref().expect("nota").contains("Su fecha es hoy (2026/12/15)"));
     }
 
     #[test]
@@ -802,11 +812,11 @@ mod pruebas {
         let servidor = fin_op(&["2026-12-12"], &programado(TramoDeCarga::AntesDeMedianoche));
         assert_eq!(servidor.calificacion, Some(5.0));
         assert_eq!(servidor.escalon, Some(Escalon::FinOpAtrasada));
-        assert_eq!(servidor.ultimo_dia, None, "la ruta A no saca una fecha máxima");
+        assert_eq!(servidor.ultimo_dia, Some(dia(2026, 12, 12)), "la última fecha de la ruta A");
         assert!(!servidor.al_dia);
         assert_eq!(servidor.unidades, 0);
         let nota = servidor.nota.expect("nota");
-        assert!(nota.contains("No tiene FechaFinOP de hoy (2026/12/15) ni del día hábil anterior (2026/12/14)"), "{nota}");
+        assert!(nota.contains("Su última fecha es 2026/12/12, y no es de hoy (2026/12/15) ni del día hábil anterior (2026/12/14)"), "{nota}");
     }
 
     #[test]
@@ -1019,6 +1029,18 @@ mod pruebas {
             assert_eq!(veredicto.calificacion, 0.0);
             assert!(veredicto.dms.is_empty());
         }
+    }
+
+    #[test]
+    fn el_mismo_servidor_con_otra_mayuscula_no_sale_dos_veces() {
+        let filas = vec![fila("MG METEPEC", "Suc", "2026-12-14", 1.0)];
+        let dms = BTreeMap::from([
+            ("MG METEPEC".to_string(), "BPRO".to_string()),
+            ("MG Metepec".to_string(), "BPRO".to_string()),
+        ]);
+        let observados = observar(&filas, &dms);
+        assert_eq!(observados[0].dms, "BPRO");
+        assert!(servidores_sin_informacion(&observados, &dms).is_empty());
     }
 
     #[test]

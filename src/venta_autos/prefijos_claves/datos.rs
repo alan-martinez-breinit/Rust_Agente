@@ -43,6 +43,10 @@ const CLAVES_POR_CONSULTA: usize = 200;
 /// con cientos de clientes y refacciones, rehacerlo cada día cuesta minutos. El catálogo casi no cambia, así que
 /// dura medio año; `RECARGAR_CATALOGO=si` lo ignora y vuelve a resolver todo.
 const VIGENCIA_DEL_CATALOGO: Duration = Duration::from_secs(180 * 24 * 3600);
+/// Nombres que Artus no reconoce: se recuerdan una semana para no volver a buscarlos en cada corrida.
+const VIGENCIA_DE_SIN_CLAVE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Búsquedas entre dos guardados del avance. Si la corrida se corta, se repite como mucho este número.
+const BUSQUEDAS_ENTRE_COPIAS: usize = 50;
 
 /// `RECARGAR_CATALOGO=si` descarta lo guardado y vuelve a resolver todos los nombres contra `members.php`.
 pub fn recargar_el_catalogo() -> bool {
@@ -272,13 +276,25 @@ async fn claves_de_los_nombres(
             .unwrap_or_default()
     };
 
+    let nombre_sin_clave = format!("{}_sin_clave_{identificador}", vista.cache);
+    let mut sin_clave: BTreeSet<String> = if recargar {
+        BTreeSet::new()
+    } else {
+        crate::cache::leer(&nombre_sin_clave, VIGENCIA_DE_SIN_CLAVE)
+            .and_then(|texto| serde_json::from_str(&texto).ok())
+            .unwrap_or_default()
+    };
+
     let nombres: BTreeSet<&str> = clientes
         .iter()
         .map(|cliente| cliente.descripcion.as_str())
         .filter(|nombre| nombre.trim() != CLAVE_SIN_CLIENTE)
         .collect();
     let total_de_nombres = nombres.len();
-    let pendientes: Vec<&str> = nombres.into_iter().filter(|nombre| !candidatas.contains_key(*nombre)).collect();
+    let pendientes: Vec<&str> = nombres
+        .into_iter()
+        .filter(|nombre| !candidatas.contains_key(*nombre) && !sin_clave.contains(*nombre))
+        .collect();
     println!("    {}: {} nombres en caché, {} por resolver.", vista.cache, total_de_nombres - pendientes.len(), pendientes.len());
     if pendientes.is_empty() {
         return Ok(candidatas);
@@ -305,6 +321,12 @@ async fn claves_de_los_nombres(
     } else {
         (guardado, false)
     };
+
+    if recien_descargado && !catalogo.is_empty() {
+        if let Ok(texto) = serde_json::to_string(&catalogo) {
+            crate::cache::guardar(&nombre_del_catalogo, &texto);
+        }
+    }
 
     let mut faltantes: Vec<&str> = Vec::new();
     for nombre in pendientes {
@@ -352,6 +374,7 @@ async fn claves_de_los_nombres(
             }
         }
     }
+    guardar_progreso(&nombre_de_cache, &nombre_sin_clave, &candidatas, &sin_clave);
     let por_buscar: Vec<&str> = faltantes.iter().copied().filter(|nombre| !candidatas.contains_key(*nombre)).collect();
     println!(
         "      catálogo: {} sin resolver; búsquedas por token: {} grupos; por nombre: {} ({} peticiones hasta aquí)",
@@ -366,16 +389,24 @@ async fn claves_de_los_nombres(
     let mut busquedas = stream::iter(por_buscar)
         .map(|nombre| async move { (nombre, claves_en_el_catalogo(http, direccion_api, token, nombre, vista).await) })
         .buffer_unordered(BUSQUEDAS_EN_PARALELO);
+    let mut desde_la_copia = 0usize;
     while let Some((nombre, resultado)) = busquedas.next().await {
         match resultado {
             Ok(claves) if !claves.is_empty() => {
                 candidatas.insert(nombre.to_string(), claves);
             }
-            Ok(_) => {}
+            Ok(_) => {
+                sin_clave.insert(nombre.to_string());
+            }
             Err(error) => {
                 primer_error = Some(error);
                 break;
             }
+        }
+        desde_la_copia += 1;
+        if desde_la_copia >= BUSQUEDAS_ENTRE_COPIAS {
+            guardar_progreso(&nombre_de_cache, &nombre_sin_clave, &candidatas, &sin_clave);
+            desde_la_copia = 0;
         }
     }
 
@@ -384,18 +415,27 @@ async fn claves_de_los_nombres(
         crate::red::peticiones().saturating_sub(peticiones_al_inicio)
     );
     // Lo encontrado se guarda aunque alguna búsqueda haya fallado: la siguiente corrida solo repite lo que falta.
-    if let Ok(texto) = serde_json::to_string(&candidatas) {
-        crate::cache::guardar(&nombre_de_cache, &texto);
-    }
-    if recien_descargado && !catalogo.is_empty() {
-        if let Ok(texto) = serde_json::to_string(&catalogo) {
-            crate::cache::guardar(&nombre_del_catalogo, &texto);
-        }
-    }
+    guardar_progreso(&nombre_de_cache, &nombre_sin_clave, &candidatas, &sin_clave);
     if let Some(error) = primer_error {
         return Err(error);
     }
     Ok(candidatas)
+}
+
+/// Guarda lo resuelto hasta ahora: las claves y los nombres que Artus no reconoce. Así una corrida cortada no repite
+/// las búsquedas que ya hizo.
+fn guardar_progreso(
+    nombre_de_cache: &str,
+    nombre_sin_clave: &str,
+    candidatas: &BTreeMap<String, Vec<String>>,
+    sin_clave: &BTreeSet<String>,
+) {
+    if let Ok(texto) = serde_json::to_string(candidatas) {
+        crate::cache::guardar(nombre_de_cache, &texto);
+    }
+    if let Ok(texto) = serde_json::to_string(sin_clave) {
+        crate::cache::guardar(nombre_sin_clave, &texto);
+    }
 }
 
 /// El token que más nombres pendientes comparte, con esos nombres. `None` si ningún token lo comparten dos: entonces

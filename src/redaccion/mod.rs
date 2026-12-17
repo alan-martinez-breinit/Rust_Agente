@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
+use crate::salida::CriterioDelArchivo;
+
 /// Una nota que se va a reescribir.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotaPorRedactar {
@@ -191,6 +193,66 @@ pub fn llamar(ejecutable: &str, notas: &[NotaPorRedactar]) -> Result<Vec<(usize,
     let salida = hijo.wait_with_output().map_err(|error| format!("no se pudo leer la salida de Claude Code: {error}"))?;
     let texto = texto_del_sobre(&String::from_utf8_lossy(&salida.stdout))?;
     leer_respuesta(&texto).ok_or_else(|| "la respuesta de Claude Code no trae el arreglo JSON de notas".to_string())
+}
+
+/// Dónde está una nota dentro de un cubo: criterio, DMS y servidor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PosicionDeNota {
+    pub criterio: usize,
+    pub dms: usize,
+    pub servidor: usize,
+}
+
+/// Las notas de todos los criterios de un cubo que tienen calificación, con su posición dentro del cubo.
+pub fn notas_del_cubo(criterios: &[CriterioDelArchivo]) -> (Vec<NotaPorRedactar>, Vec<PosicionDeNota>) {
+    let mut notas = Vec::new();
+    let mut posiciones = Vec::new();
+    for (c, criterio) in criterios.iter().enumerate() {
+        for (d, dms) in criterio.dms.iter().enumerate() {
+            for (s, servidor) in dms.servidores.iter().enumerate() {
+                if let (Some(texto), Some(calificacion)) = (&servidor.nota, servidor.calificacion) {
+                    notas.push(NotaPorRedactar {
+                        id: notas.len(),
+                        texto: texto.clone(),
+                        calificacion,
+                        sucursales: servidor
+                            .sucursales
+                            .iter()
+                            .flatten()
+                            .map(|sucursal| sucursal.sucursal.clone())
+                            .collect(),
+                    });
+                    posiciones.push(PosicionDeNota { criterio: c, dms: d, servidor: s });
+                }
+            }
+        }
+    }
+    (notas, posiciones)
+}
+
+/// Reescribe las notas en lotes de `TAMANO_DE_LOTE` con Claude Code. Devuelve las válidas por id y, si una llamada falló,
+/// el motivo. Los lotes que ya se hicieron se conservan.
+pub fn redactar_en_lotes(notas: &[NotaPorRedactar], ejecutable: &str) -> (BTreeMap<usize, String>, Option<String>) {
+    let mut validas = BTreeMap::new();
+    for lote in notas.chunks(TAMANO_DE_LOTE) {
+        match llamar(ejecutable, lote) {
+            Ok(respuesta) => validas.extend(notas_validas(lote, &respuesta)),
+            Err(error) => return (validas, Some(error)),
+        }
+    }
+    (validas, None)
+}
+
+/// Pone en cada criterio la nota reescrita que quedó válida. Las demás no cambian.
+pub fn aplicar_notas(
+    criterios: &mut [CriterioDelArchivo],
+    posiciones: &[PosicionDeNota],
+    validas: &BTreeMap<usize, String>,
+) {
+    for (id, texto) in validas {
+        let posicion = posiciones[*id];
+        criterios[posicion.criterio].dms[posicion.dms].servidores[posicion.servidor].nota = Some(texto.clone());
+    }
 }
 
 #[cfg(test)]

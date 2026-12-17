@@ -22,8 +22,9 @@ use serde_json::Value;
 use crate::auth::backend::{BackendCredenciales, cookie_de_sesion};
 use crate::calendario::{formato_iso, hoy_en_mexico};
 
-/// Nombre del cubo tal como lo clasifica el backend.
-const CUBO_DEL_BACKEND: &str = "Venta Autos";
+/// Cubos cuyas ejecuciones dan el DMS de cada servidor. Un servidor puede tener tareas en uno solo de ellos (p. ej.
+/// CS Matriz solo aparece en Inventario Autos y San Rafael solo en Servicio), así que se buscan los tres.
+const CUBOS_PARA_EL_DMS: [&str; 3] = ["Venta Autos", "Inventario Autos", "Venta Servicio y Refacciones"];
 /// Días de historia en los que se buscan los servidores de la cuenta.
 const DIAS_DE_HISTORIA: u64 = 120;
 const TAMANO_DE_PAGINA: u32 = 500;
@@ -89,7 +90,7 @@ impl SesionDelBackend {
         Ok(cargas)
     }
 
-    /// Servidor → nombre del DMS, según las ejecuciones de la cuenta.
+    /// Servidor → nombre del DMS, según las ejecuciones de la cuenta en cada cubo de `CUBOS_PARA_EL_DMS`.
     /// Un servidor sin DMS identificable no aparece en el mapa.
     pub async fn dms_de_los_servidores(
         &self,
@@ -97,24 +98,29 @@ impl SesionDelBackend {
         cuenta: &str,
     ) -> Result<BTreeMap<String, String>, String> {
         let mut mapa = BTreeMap::new();
-        for (servidor, (id_de_la_ejecucion, nombre_de_la_tarea)) in
-            self.ejecuciones_por_servidor(http, cuenta).await?
-        {
-            let detalle = leer_json(
-                http,
-                &format!("{}/api/etl/monitor/execution/{id_de_la_ejecucion}", self.direccion),
-                &self.cookie,
-            )
-            .await
-            .unwrap_or(Value::Null);
-            let columnas = detalle.get("columns");
+        for cubo in CUBOS_PARA_EL_DMS {
+            for (servidor, (id_de_la_ejecucion, nombre_de_la_tarea)) in
+                self.ejecuciones_por_servidor(http, cuenta, cubo).await?
+            {
+                if mapa.contains_key(&servidor) {
+                    continue;
+                }
+                let detalle = leer_json(
+                    http,
+                    &format!("{}/api/etl/monitor/execution/{id_de_la_ejecucion}", self.direccion),
+                    &self.cookie,
+                )
+                .await
+                .unwrap_or(Value::Null);
+                let columnas = detalle.get("columns");
 
-            let dms = texto_de(columnas, "dms_nombre")
-                .or_else(|| texto_de(columnas, "erp_nombre").and_then(|erp| self.dms_de_erp(&erp)))
-                .or_else(|| self.dms_de_texto(&nombre_de_la_tarea));
+                let dms = texto_de(columnas, "dms_nombre")
+                    .or_else(|| texto_de(columnas, "erp_nombre").and_then(|erp| self.dms_de_erp(&erp)))
+                    .or_else(|| self.dms_de_texto(&nombre_de_la_tarea));
 
-            if let Some(dms) = dms {
-                mapa.insert(servidor, dms);
+                if let Some(dms) = dms {
+                    mapa.insert(servidor, dms);
+                }
             }
         }
         Ok(mapa)
@@ -144,6 +150,7 @@ impl SesionDelBackend {
         &self,
         http: &Client,
         cuenta: &str,
+        cubo: &str,
     ) -> Result<BTreeMap<String, (String, String)>, String> {
         let hoy = hoy_en_mexico();
         let inicio = formato_iso(hoy - Days::new(DIAS_DE_HISTORIA));
@@ -166,7 +173,7 @@ impl SesionDelBackend {
                     ("dateStart", inicio.as_str()),
                     ("dateEnd", fin.as_str()),
                     ("account", cuenta),
-                    ("cubes", CUBO_DEL_BACKEND),
+                    ("cubes", cubo),
                     ("pageSize", tamano.as_str()),
                     ("page", numero.as_str()),
                 ])

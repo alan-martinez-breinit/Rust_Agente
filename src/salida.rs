@@ -254,7 +254,7 @@ pub fn completar_servidores_sin_registros(
             };
             let mut anadio = false;
             for servidor in servidores {
-                if criterio.dms[indice].servidores.iter().any(|existente| &existente.servidor == servidor) {
+                if criterio.dms[indice].servidores.iter().any(|existente| crate::backend::normalizar(&existente.servidor) == crate::backend::normalizar(servidor)) {
                     continue;
                 }
                 criterio.dms[indice].servidores.push(servidor_sin_registros(servidor));

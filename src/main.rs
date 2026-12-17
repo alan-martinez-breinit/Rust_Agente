@@ -663,6 +663,8 @@ async fn evaluar_cliente(
         println!("  Sin registros en el mes: {agregados} servidor(es) quedan sin nota en sus criterios (no cuentan en los promedios).");
     }
 
+    let mut criterios = criterios;
+    redactar_criterios_con_claude(&mut criterios, "Venta Autos").await;
     let cubo = salida::cubo("Venta Autos", hoy, fecha_esperada, criterios);
     println!("  Tiempo por criterio (ms):");
     for c in &cubo.criterios {
@@ -1050,7 +1052,9 @@ async fn evaluar_servicio_y_refacciones(
     let (criterio_homologacion, criterio_nulos, criterio_formato, criterio_prefijos, criterio_duplicados) =
         tokio::join!(fut_homologacion, fut_nulos, fut_formato, fut_prefijos, fut_duplicados);
 
-    let cubo = salida::cubo("Venta Servicio y Refacciones", hoy, fecha_esperada, vec![criterio, criterio_homologacion, criterio_nulos, criterio_formato, criterio_prefijos, criterio_duplicados]);
+    let mut criterios_servicio = vec![criterio, criterio_homologacion, criterio_nulos, criterio_formato, criterio_prefijos, criterio_duplicados];
+    redactar_criterios_con_claude(&mut criterios_servicio, "Venta Servicio y Refacciones").await;
+    let cubo = salida::cubo("Venta Servicio y Refacciones", hoy, fecha_esperada, criterios_servicio);
     let archivo = salida::ArchivoDelCliente {
         cliente: cliente.identificador.clone(),
         tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
@@ -1206,6 +1210,66 @@ async fn evaluar_inventario_autos(
         con_tiempo(salida::criterio_de_informacion_de_inventario(&veredicto), inicio.elapsed().as_millis());
 
     let mut criterios = vec![criterio];
+    match criterio_de_formato_de_inventario(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &dms_de,
+        &esquema.nombres_de_dimensiones,
+    )
+    .await
+    {
+        Ok(formato) => criterios.push(formato),
+        Err(error) => println!("  Formato de datos (Inventario Autos): {error}"),
+    }
+    match criterio_de_homologacion_de_inventario(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &esquema.dimensiones,
+        &dms_de,
+    )
+    .await
+    {
+        Ok(homologacion_criterio) => criterios.push(homologacion_criterio),
+        Err(error) => println!("  Homologación (Inventario Autos): {error}"),
+    }
+    match criterio_de_duplicados_de_inventario(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &esquema.dimensiones,
+        &dms_de,
+    )
+    .await
+    {
+        Ok(duplicados_criterio) => criterios.push(duplicados_criterio),
+        Err(error) => println!("  Información duplicada (Inventario Autos): {error}"),
+    }
+    match criterio_de_nulos_de_inventario(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &esquema.dimensiones,
+        &dms_de,
+    )
+    .await
+    {
+        Ok(nulos_criterio) => criterios.push(nulos_criterio),
+        Err(error) => println!("  Nulos (Inventario Autos): {error}"),
+    }
     let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (servidor, dms) in &dms_de {
         universo.entry(dms.clone()).or_default().push(servidor.clone());
@@ -1230,6 +1294,237 @@ async fn evaluar_inventario_autos(
     );
     enviar_al_backend(http, backend, &archivo).await;
     Ok(())
+}
+
+/// Formato de datos del cubo «Inventario Autos»: la misma regla que en Venta Autos sobre los campos de fecha del cubo,
+/// leídos con el indicador de existencia (ver `inventario_autos::formato_datos`).
+#[allow(clippy::too_many_arguments)]
+async fn criterio_de_formato_de_inventario(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+    nombres: &[(String, String)],
+) -> Result<CriterioDelArchivo, String> {
+    use inventario_autos::formato_datos::{Campo, datos};
+
+    // Solo los campos de fecha: el criterio no revisa los demás.
+    let campos: Vec<Campo> = nombres
+        .iter()
+        .filter(|(slug, _)| slug != dimension_de_servidor)
+        .map(|(slug, nombre)| Campo { slug: slug.clone(), nombre: nombre.clone() })
+        .filter(|campo| inventario_autos::formato_datos::es_campo_de_fecha(campo))
+        .collect();
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (observaciones, incompletos, peticiones) = datos::observaciones(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        &campos,
+        desde,
+        hoy,
+    )
+    .await?;
+
+    let veredicto = inventario_autos::formato_datos::formato_de_datos(&observaciones, dms_de);
+    println!(
+        "  Inventario Autos › Formato de datos ({} campos, {} observaciones, {} peticiones, desde {}):",
+        campos.len(),
+        observaciones.len(),
+        peticiones,
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    if !incompletos.is_empty() {
+        println!("  Campos incompletos (tope de 5000 filas): {}", incompletos.join(", "));
+    }
+    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    let mut criterio = salida::criterio_de_formato(&veredicto);
+    if !incompletos.is_empty() {
+        salida::marcar_lectura_incompleta(&mut criterio, "formato de datos");
+    }
+    Ok(criterio)
+}
+
+/// Homologación del cubo «Inventario Autos»: compañía, sucursal y marca de sucursal llenas; tipo de vehículo y versión sin
+/// NA (ver `inventario_autos::homologacion`).
+#[allow(clippy::too_many_arguments)]
+async fn criterio_de_homologacion_de_inventario(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dimensiones_del_cubo: &[String],
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    use inventario_autos::homologacion::{DIMENSIONES, REGLA_TEXTO};
+
+    let mut pedidas: Vec<&str> = vec![dimension_de_servidor];
+    pedidas.extend(DIMENSIONES.iter().map(|(slug, _, _)| *slug));
+    let faltan = artus::dimensiones_que_faltan(&pedidas, dimensiones_del_cubo);
+    if !faltan.is_empty() {
+        return Err(format!("el cubo no trae: {}", faltan.join(", ")));
+    }
+
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (filas, completa) = inventario_autos::homologacion::filas(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        &pedidas,
+        desde,
+        hoy,
+    )
+    .await?;
+    let veredicto = inventario_autos::homologacion::homologacion(&filas, dms_de);
+
+    println!(
+        "  Inventario Autos › Homologación ({} dimensiones, {} filas con existencia, desde {}):",
+        DIMENSIONES.len(),
+        veredicto.filas_evaluadas,
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    let mut criterio = salida::criterio_de_homologacion(&veredicto);
+    criterio.regla = REGLA_TEXTO.to_string();
+    if !completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "homologación");
+    }
+    Ok(criterio)
+}
+
+/// Información duplicada del cubo «Inventario Autos»: un VIN no puede sumar más de 1 unidad de existencia (ver
+/// `inventario_autos::informacion_duplicada`).
+#[allow(clippy::too_many_arguments)]
+async fn criterio_de_duplicados_de_inventario(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dimensiones_del_cubo: &[String],
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    use inventario_autos::informacion_duplicada::{DIMENSIONES, REGLA_TEXTO};
+
+    let mut pedidas: Vec<&str> = vec![dimension_de_servidor];
+    pedidas.extend(DIMENSIONES);
+    let faltan = artus::dimensiones_que_faltan(&pedidas, dimensiones_del_cubo);
+    if !faltan.is_empty() {
+        return Err(format!("el cubo no trae: {}", faltan.join(", ")));
+    }
+
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (filas, completa) = inventario_autos::informacion_duplicada::filas(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        desde,
+        hoy,
+    )
+    .await?;
+    let veredicto = inventario_autos::informacion_duplicada::duplicados(&filas, dms_de);
+
+    println!(
+        "  Inventario Autos › Información duplicada ({} filas con existencia, desde {}):",
+        filas.len(),
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    println!("  Calificación de información duplicada: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    let mut criterio = salida::criterio_de_duplicados(&veredicto);
+    criterio.regla = REGLA_TEXTO.to_string();
+    if !completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "información duplicada");
+    }
+    Ok(criterio)
+}
+
+/// Nulos, NA o vacíos del cubo «Inventario Autos»: compañía, sucursal, tipo de vehículo, versión, nuevo/usado y marca de
+/// sucursal sin NULL, *NA ni vacíos (ver `inventario_autos::nulos`).
+#[allow(clippy::too_many_arguments)]
+async fn criterio_de_nulos_de_inventario(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dimensiones_del_cubo: &[String],
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    use inventario_autos::nulos::{DIMENSIONES, REGLA_TEXTO};
+
+    let mut pedidas: Vec<&str> = vec![dimension_de_servidor];
+    pedidas.extend(DIMENSIONES.iter().map(|(slug, _)| *slug));
+    let faltan = artus::dimensiones_que_faltan(&pedidas, dimensiones_del_cubo);
+    if !faltan.is_empty() {
+        return Err(format!("el cubo no trae: {}", faltan.join(", ")));
+    }
+
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (filas, completa) = inventario_autos::homologacion::filas(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        &pedidas,
+        desde,
+        hoy,
+    )
+    .await?;
+    let veredicto = inventario_autos::nulos::nulos(&filas, dms_de);
+
+    println!(
+        "  Inventario Autos › Nulos, NA o vacíos ({} dimensiones, {} filas con existencia, desde {}):",
+        DIMENSIONES.len(),
+        filas.len(),
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    println!("  Calificación de nulos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    let mut criterio = salida::criterio_de_nulls(&veredicto);
+    criterio.regla = REGLA_TEXTO.to_string();
+    if !completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "nulos");
+    }
+    Ok(criterio)
 }
 
 /// Lee una vez el cubo de inventario para un campo de fecha: servidor, sucursal (si `con_sucursal`) y esa fecha, del último año.
@@ -1274,6 +1569,36 @@ async fn leer_filas_de_inventario(
             })
         })
         .collect())
+}
+
+/// Reescribe con Claude Code las notas de todos los criterios de un cubo, igual que en Inventario Autos: cada nota solo
+/// cambia si conserva sus datos. `REDACTAR_NOTAS=no` la apaga y `CLAUDE_EJECUTABLE` cambia la ruta del CLI.
+async fn redactar_criterios_con_claude(criterios: &mut [salida::CriterioDelArchivo], cubo: &str) {
+    if env::var("REDACTAR_NOTAS").is_ok_and(|valor| valor.trim().eq_ignore_ascii_case("no")) {
+        println!("  Redacción de notas ({cubo}): apagada (REDACTAR_NOTAS=no).");
+        return;
+    }
+    let ejecutable = env::var("CLAUDE_EJECUTABLE").unwrap_or_else(|_| redaccion::ejecutable_predeterminado());
+    let (notas, posiciones) = redaccion::notas_del_cubo(criterios);
+    if notas.is_empty() {
+        return;
+    }
+    let total = notas.len();
+    let resultado = tokio::task::spawn_blocking(move || redaccion::redactar_en_lotes(&notas, &ejecutable)).await;
+    match resultado {
+        Ok((validas, error)) => {
+            redaccion::aplicar_notas(criterios, &posiciones, &validas);
+            println!(
+                "  Redacción de notas ({cubo}, Claude Code, {}): {} de {total} notas reescritas.",
+                redaccion::MODELO,
+                validas.len()
+            );
+            if let Some(error) = error {
+                println!("  Redacción de notas ({cubo}): {error}. Las demás se quedan con el texto fijo.");
+            }
+        }
+        Err(_) => println!("  Redacción de notas ({cubo}): no se pudo ejecutar la redacción. Se quedan con el texto fijo."),
+    }
 }
 
 /// Pide a Claude Code (Haiku 5.5, esfuerzo medio) que reescriba las notas de «Información actualizada». Cada nota se
@@ -1831,7 +2156,8 @@ async fn dms_de_cada_servidor(
 
     // El DMS de cada servidor casi no cambia: se reutiliza hasta 7 días y se evita
     // leer el monitor y el detalle de cada ejecución (unas 26 peticiones por cliente).
-    let nombre_de_cache = format!("dms_{cuenta}");
+    // Versión 3: el mapa incluye los servidores de Inventario Autos y de Venta Servicio. Los cachés anteriores se ignoran.
+    let nombre_de_cache = format!("dms3_{cuenta}");
     if let Some(guardado) = cache::leer(&nombre_de_cache, VIGENCIA_DE_DMS) {
         if let Ok(mapa) = serde_json::from_str::<BTreeMap<String, String>>(&guardado) {
             println!("  DMS: tomados del caché (vigencia de 7 días).");
