@@ -17,8 +17,19 @@ use std::collections::BTreeMap;
 use crate::inventario_autos::nulos::{CampoAdicional, nulos_de};
 use crate::venta_autos::nulls_na_vacios::Veredicto;
 
-/// Dimensiones de tiempo del cubo: no se revisan.
-const DIMENSIONES_DE_TIEMPO: [&str; 5] = ["dia", "mes", "ano", "nombre-mes", "nombre-largo-mes"];
+/// Dimensiones de tiempo de los cubos de objetivos: no se revisan. Objetivos Servicio trae además los calendarios, la
+/// semana y el trimestre.
+const DIMENSIONES_DE_TIEMPO: [&str; 9] = [
+    "dia",
+    "mes",
+    "ano",
+    "nombre-mes",
+    "nombre-largo-mes",
+    "calendario-4-4-5",
+    "calendario-5-4-4",
+    "semana",
+    "trimestre",
+];
 
 /// La regla del criterio, en una frase (va en el criterio del JSON).
 pub const REGLA_TEXTO: &str = "Todas las dimensiones que usan los criterios de Objetivos Autos no deben tener NULL, *NA ni vacíos: Compañía, Sucursal, Nuevo / Usado, Marca Sucursal, Tipo de venta y las demás dimensiones de texto del cubo que revisa el Formateo de datos. No cuentan el servidor ni las dimensiones de tiempo. No se excluye ninguna fila (tampoco Intercambio). El servidor vale 10 si todo cumple y 5 si algo falla.";

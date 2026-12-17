@@ -138,7 +138,7 @@ fn tipo_de_venta(fila: &Fila) -> Option<&str> {
 }
 
 /// Lo que se muestra de un valor en el detalle: «(vacío)» si viene nulo o vacío.
-fn mostrar(valor: Option<&str>) -> String {
+pub fn mostrar(valor: Option<&str>) -> String {
     match valor.map(str::trim) {
         None => VACIO.to_string(),
         Some("") => VACIO.to_string(),
@@ -251,7 +251,7 @@ pub fn examen(filas: &[&Fila]) -> Option<Examen> {
 }
 
 /// El DMS de un servidor, comparando nombres sin mayúsculas, acentos ni signos.
-fn dms_de_servidor(dms_de: &BTreeMap<String, String>, servidor: &str) -> String {
+pub fn dms_de_servidor(dms_de: &BTreeMap<String, String>, servidor: &str) -> String {
     let buscado = normalizar(servidor);
     dms_de
         .iter()
@@ -302,7 +302,7 @@ pub fn homologacion(filas: &[Fila], dms_de: &BTreeMap<String, String>) -> Veredi
 }
 
 /// Promedio redondeado a dos decimales.
-fn promedio(valores: &[f64]) -> f64 {
+pub fn promedio(valores: &[f64]) -> f64 {
     let suma: f64 = valores.iter().sum();
     ((suma / valores.len() as f64) * 100.0).round() / 100.0
 }

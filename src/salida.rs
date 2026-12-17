@@ -1183,6 +1183,9 @@ pub const CARPETA_DE_INVENTARIO_AUTOS: [&str; 2] = ["evaluaciones", "inventario 
 pub const CARPETA_DE_INVENTARIO_REFACCIONES: [&str; 2] = ["evaluaciones", "inventario refacciones"];
 pub const CARPETA_DE_OBJETIVO_AUTOS: [&str; 2] = ["evaluaciones", "objetivos autos"];
 
+/// Carpeta de salida de Objetivos Servicio.
+pub const CARPETA_DE_OBJETIVO_SERVICIO: [&str; 2] = ["evaluaciones", "objetivos servicio"];
+
 /// Escribe `<CLIENTE>.json` en la carpeta indicada y devuelve su ruta.
 pub fn guardar_en(carpeta: &[&str], cliente: &str, archivo: &ArchivoDelCliente) -> Result<PathBuf, String> {
     let carpeta: PathBuf = carpeta.iter().collect();

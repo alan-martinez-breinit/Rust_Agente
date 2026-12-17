@@ -42,6 +42,10 @@ pub const INDICADOR_DE_EXISTENCIA_DE_REFACCIONES: &str = "existencia";
 pub const SLUG_DEL_CUBO_DE_OBJETIVO_AUTOS: &str = "objetivos-autos";
 /// Indicador de unidades del objetivo al día del cubo «Objetivos Autos» (`obj-vta-uds-al-dia`).
 pub const INDICADOR_DE_OBJETIVO_UDS: &str = "obj-vta-uds-al-dia";
+/// Cubo «Objetivos Servicio» (clave 30007 en Plasencia II).
+pub const SLUG_DEL_CUBO_DE_OBJETIVO_SERVICIO: &str = "objetivos-servicio";
+/// Indicador de venta ($) del objetivo al día del cubo «Objetivos Servicio» (`obj-vta-al-dia`).
+pub const INDICADOR_DE_OBJETIVO_SERVICIO: &str = "obj-vta-al-dia";
 /// Indicador de Venta ($) del cubo de servicio y refacciones.
 pub const INDICADOR_DE_VENTA: &str = "venta";
 /// Dimensión de fecha (el `dia`).

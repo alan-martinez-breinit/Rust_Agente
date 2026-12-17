@@ -37,9 +37,10 @@ pub const REGLA_TEXTO: &str = "Las demás dimensiones de texto del cubo (excepto
 /// El rol de una dimensión según su slug o su nombre en el cubo («Compañía» también puede llamarse «Razón social»).
 pub fn rol_de(slug: &str, nombre: &str) -> Rol {
     const HOMOLOGADAS: [&str; 4] = ["COMPANIA", "COMPANIAS", "RAZONSOCIAL", "SUCURSAL"];
-    const OBLIGATORIA: &str = "TIPODEVENTA";
+    // «Tipo Venta Serv/Most» es el Tipo de venta de Objetivos Servicio.
+    const OBLIGATORIAS: [&str; 2] = ["TIPODEVENTA", "TIPOVENTASERVMOST"];
     let claves = [normalizar(slug), normalizar(nombre)];
-    if claves.iter().any(|clave| clave == OBLIGATORIA) {
+    if claves.iter().any(|clave| OBLIGATORIAS.contains(&clave.as_str())) {
         Rol::Obligatoria
     } else if claves.iter().any(|clave| HOMOLOGADAS.contains(&clave.as_str())) {
         Rol::Homologada
@@ -81,13 +82,23 @@ pub fn formateo(
     roles: &BTreeMap<String, Rol>,
     dms_de: &BTreeMap<String, String>,
 ) -> Veredicto {
+    formateo_en("Objetivos Autos", campos, roles, dms_de)
+}
+
+/// Lo mismo que `formateo` para el cubo que se diga (Objetivos Servicio usa la misma calificación).
+pub fn formateo_en(
+    cubo: &str,
+    campos: &[CampoAdicional],
+    roles: &BTreeMap<String, Rol>,
+    dms_de: &BTreeMap<String, String>,
+) -> Veredicto {
     let revisados: Vec<CampoAdicional> =
         campos.iter().filter(|campo| roles.get(&campo.nombre) != Some(&Rol::Homologada)).cloned().collect();
     nulos_de_con_regla(
         &[],
         &[],
         &revisados,
-        "Objetivos Autos",
+        cubo,
         dms_de,
         &|nombre, valor| problema(roles.get(nombre).copied().unwrap_or(Rol::Demas), valor),
         ("campos mal formateados", "campos mal formateados"),
