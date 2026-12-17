@@ -1050,6 +1050,15 @@ pub fn criterio_de_prefijos_de_servicio(veredicto: &crate::venta_autos::prefijos
     }
 }
 
+/// Criterio «Prefijos en dimensiones claves» de Inventario Refacciones: la regla de Venta Autos sobre la dimensión Refacción.
+pub fn criterio_de_prefijos_de_refacciones(veredicto: &crate::venta_autos::prefijos_claves::Veredicto) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        criterio: "Prefijos en dimensiones claves".to_string(),
+        regla: crate::inventario_refacciones::prefijos_claves::REGLA_TEXTO.to_string(),
+        ..criterio_de_prefijos(veredicto)
+    }
+}
+
 /// Criterio «Prefijos en claves de Clientes»: cubo → criterio → DMS → servidores, con la nota de cada servidor.
 pub fn criterio_de_prefijos(veredicto: &crate::venta_autos::prefijos_claves::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
@@ -1094,6 +1103,9 @@ pub const CARPETA_DE_SERVICIO: [&str; 2] = ["evaluaciones", "venta servicio y re
 
 /// Carpeta de salida de Inventario Autos.
 pub const CARPETA_DE_INVENTARIO_AUTOS: [&str; 2] = ["evaluaciones", "inventario autos"];
+
+/// Carpeta de salida de Inventario Refacciones.
+pub const CARPETA_DE_INVENTARIO_REFACCIONES: [&str; 2] = ["evaluaciones", "inventario refacciones"];
 
 /// Escribe `<CLIENTE>.json` en la carpeta indicada y devuelve su ruta.
 pub fn guardar_en(carpeta: &[&str], cliente: &str, archivo: &ArchivoDelCliente) -> Result<PathBuf, String> {

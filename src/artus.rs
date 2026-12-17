@@ -34,6 +34,10 @@ pub const DIMENSION_DE_ENTRADA_DE_INVENTARIO: &str = "fecha-entrada-inventario";
 pub const DIMENSION_DE_SUCURSAL: &str = "sucursal";
 /// Indicador de unidades en existencia del cubo Inventario Autos.
 pub const INDICADOR_DE_EXISTENCIA: &str = "uds-existencia";
+/// Identificador corto del cubo «Inventario Refacciones» en la API.
+pub const SLUG_DEL_CUBO_DE_INVENTARIO_REFACCIONES: &str = "inventario-refacciones";
+/// Indicador de existencia del cubo Inventario Refacciones (a diferencia de Inventario Autos, no lleva «uds-»).
+pub const INDICADOR_DE_EXISTENCIA_DE_REFACCIONES: &str = "existencia";
 /// Indicador de Venta ($) del cubo de servicio y refacciones.
 pub const INDICADOR_DE_VENTA: &str = "venta";
 /// Dimensión de fecha (el `dia`).

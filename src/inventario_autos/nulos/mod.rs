@@ -80,12 +80,41 @@ pub async fn leer_campo(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<(CampoAdicional, bool), String> {
-    let lectura = crate::lectura::leer_completa_con_indicador(
+    leer_campo_con_indicador(
         http,
         direccion_api,
         token,
         clave_del_cubo,
         INDICADOR_DE_EXISTENCIA,
+        dimension_de_servidor,
+        slug,
+        nombre,
+        desde,
+        hasta,
+    )
+    .await
+}
+
+/// Igual que [`leer_campo`] con el indicador de existencia que se indique (Inventario Refacciones lo llama `existencia`).
+#[allow(clippy::too_many_arguments)]
+pub async fn leer_campo_con_indicador(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicador: &str,
+    dimension_de_servidor: &str,
+    slug: &str,
+    nombre: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<(CampoAdicional, bool), String> {
+    let lectura = crate::lectura::leer_completa_con_indicador(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        indicador,
         &[dimension_de_servidor, slug],
         desde,
         hasta,
@@ -131,11 +160,23 @@ pub fn nulos(
     campos: &[CampoAdicional],
     dms_de: &BTreeMap<String, String>,
 ) -> Veredicto {
+    nulos_de(filas, &DIMENSIONES, campos, "Inventario Autos", dms_de)
+}
+
+/// La misma calificación para otro cubo de inventario: `dimensiones` son las que vienen en las columnas de cada fila
+/// (después del servidor y antes de la existencia; puede no haber ninguna) y `cubo` es el nombre del motivo.
+pub fn nulos_de(
+    filas: &[Vec<Option<String>>],
+    dimensiones: &[(&str, &str)],
+    campos: &[CampoAdicional],
+    cubo: &str,
+    dms_de: &BTreeMap<String, String>,
+) -> Veredicto {
     if filas.is_empty() && campos.iter().all(|campo| campo.filas.is_empty()) {
         return Veredicto {
             calificacion: 0.0,
             dms: Vec::new(),
-            motivo: "Sin filas de Inventario Autos con existencia en el periodo.".to_string(),
+            motivo: format!("Sin filas de {cubo} con existencia en el periodo."),
         };
     }
 
@@ -165,11 +206,11 @@ pub fn nulos(
     }
 
     // Columnas: servidor, una por dimensión, y al final la existencia.
-    let columna_unidades = DIMENSIONES.len() + 1;
+    let columna_unidades = dimensiones.len() + 1;
     let mut por_dms: BTreeMap<String, Vec<ServidorNulls>> = BTreeMap::new();
     for (servidor, filas_del_servidor) in por_servidor {
         let filas_evaluadas = filas_del_servidor.len() as i64;
-        let mut items: Vec<ItemDeHomologacion> = DIMENSIONES
+        let mut items: Vec<ItemDeHomologacion> = dimensiones
             .iter()
             .enumerate()
             .map(|(posicion, (_, nombre))| {
@@ -199,6 +240,12 @@ pub fn nulos(
             items.push(ItemDeHomologacion::desde_problemas(&campo.nombre, &problemas, del_servidor.len() as i64));
         }
 
+        // Sin dimensiones combinadas (Inventario Refacciones), las filas del servidor son las de su campo más leído.
+        let filas_evaluadas = if dimensiones.is_empty() {
+            items.iter().filter_map(|item| item.filas_evaluadas).max().unwrap_or(0)
+        } else {
+            filas_evaluadas
+        };
         let cumplen = items.iter().filter(|item| item.cumple).count();
         let calificacion = if cumplen == items.len() { CALIFICACION_MAXIMA } else { CALIFICACION_CON_FALLA };
         let nota = nota_del_servidor(&servidor, calificacion, &items);
@@ -235,7 +282,7 @@ pub fn nulos(
     let motivo = if con_falla == 0 {
         format!(
             "Los {total} servidores no tienen nulos, *NA ni vacíos en las {} dimensiones.",
-            DIMENSIONES.len() + campos.len()
+            dimensiones.len() + campos.len()
         )
     } else {
         format!("{con_falla} de {total} servidores tienen nulos, *NA o vacíos.")

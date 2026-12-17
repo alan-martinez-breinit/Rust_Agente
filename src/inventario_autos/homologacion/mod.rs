@@ -75,12 +75,27 @@ pub async fn filas(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<(Vec<Vec<Option<String>>>, bool), String> {
+    filas_con_indicador(http, direccion_api, token, clave_del_cubo, INDICADOR_DE_EXISTENCIA, dimensiones, desde, hasta).await
+}
+
+/// Igual que [`filas`] con el indicador de existencia que se indique (Inventario Refacciones lo llama `existencia`).
+#[allow(clippy::too_many_arguments)]
+pub async fn filas_con_indicador(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicador: &str,
+    dimensiones: &[&str],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<(Vec<Vec<Option<String>>>, bool), String> {
     let lectura = crate::lectura::leer_completa_con_indicador(
         http,
         direccion_api,
         token,
         clave_del_cubo,
-        INDICADOR_DE_EXISTENCIA,
+        indicador,
         dimensiones,
         desde,
         hasta,
@@ -103,12 +118,23 @@ pub async fn filas(
 /// Califica la homologación de Inventario Autos por servidor, DMS y cubo. Cada fila trae primero el servidor, luego un
 /// valor por cada dimensión de [`DIMENSIONES`] y al final la existencia. `dms_de` lleva servidor → DMS.
 pub fn homologacion(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, String>) -> Veredicto {
+    homologacion_de(filas, &DIMENSIONES, "Inventario Autos", dms_de)
+}
+
+/// La misma calificación para otro cubo de inventario: `dimensiones` son las que se evalúan (en el orden de las columnas
+/// de cada fila, después del servidor) y `cubo` es el nombre que va en el motivo.
+pub fn homologacion_de(
+    filas: &[Vec<Option<String>>],
+    dimensiones: &[(&str, &str, Regla)],
+    cubo: &str,
+    dms_de: &BTreeMap<String, String>,
+) -> Veredicto {
     if filas.is_empty() {
         return Veredicto {
             calificacion: 0.0,
             filas_evaluadas: 0,
             dms: Vec::new(),
-            motivo: "Sin filas de Inventario Autos con existencia en el periodo.".to_string(),
+            motivo: format!("Sin filas de {cubo} con existencia en el periodo."),
         };
     }
 
@@ -119,11 +145,11 @@ pub fn homologacion(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, Str
     }
 
     // Columnas: servidor, una por dimensión, y al final la existencia.
-    let columna_unidades = DIMENSIONES.len() + 1;
+    let columna_unidades = dimensiones.len() + 1;
     let mut por_dms: BTreeMap<String, Vec<ServidorHomologacion>> = BTreeMap::new();
     for (servidor, filas_del_servidor) in por_servidor {
         let filas_evaluadas = filas_del_servidor.len() as i64;
-        let items: Vec<ItemDeHomologacion> = DIMENSIONES
+        let items: Vec<ItemDeHomologacion> = dimensiones
             .iter()
             .enumerate()
             .map(|(posicion, (_, nombre, regla))| {
@@ -176,7 +202,7 @@ pub fn homologacion(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, Str
         .filter(|s| s.items.iter().any(|item| !item.cumple))
         .count();
     let motivo = if con_fallas == 0 {
-        format!("Los {total} servidores cumplen las {} dimensiones.", DIMENSIONES.len())
+        format!("Los {total} servidores cumplen las {} dimensiones.", dimensiones.len())
     } else {
         format!("{con_fallas} de {total} servidores tienen campos sin llenar o con NA.")
     };

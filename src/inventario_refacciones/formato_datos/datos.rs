@@ -13,7 +13,7 @@ use reqwest::StatusCode;
 use reqwest::header::ACCEPT;
 use serde_json::{Value, json};
 
-use crate::artus::INDICADOR_DE_UNIDADES;
+use crate::artus::INDICADOR_DE_EXISTENCIA_DE_REFACCIONES;
 use crate::calendario::formato_iso;
 use super::{Campo, Observacion};
 
@@ -88,7 +88,7 @@ async fn pares_de_campo(
         let cuerpo = json!({
             "cubeKey": clave_del_cubo,
             "dimensions": [dimension_de_servidor, slug],
-            "indicators": [INDICADOR_DE_UNIDADES],
+            "indicators": [INDICADOR_DE_EXISTENCIA_DE_REFACCIONES],
             "period": { "key": PERIODO_DIA, "start": inicio, "end": fin },
             "pageSize": TAMANO_DE_PAGINA,
             "currentPage": pagina,

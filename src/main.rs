@@ -106,6 +106,11 @@ async fn main() {
                 println!("  ERROR (Inventario Autos): {error}");
             }
         }
+        if cubos.contains(CUBO_INVENTARIO_REFACCIONES) {
+            if let Err(error) = evaluar_inventario_refacciones(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
+                println!("  ERROR (Inventario Refacciones): {error}");
+            }
+        }
         println!();
     }
 }
@@ -113,11 +118,12 @@ async fn main() {
 const CUBO_VENTA_AUTOS: &str = "venta-autos";
 const CUBO_VENTA_SERVICIO: &str = "venta-servicio";
 const CUBO_INVENTARIO_AUTOS: &str = "inventario-autos";
+const CUBO_INVENTARIO_REFACCIONES: &str = "inventario-refacciones";
 
-/// `CUBOS=inventario-autos` (o `CUBOS=venta-autos,inventario-autos`, o `CUBOS=todos`) elige qué cubos se evalúan. Sin la
+/// `CUBOS=inventario-autos` (o `CUBOS=venta-autos,inventario-refacciones`, o `CUBOS=todos`) elige qué cubos se evalúan. Sin la
 /// variable corren Venta Autos y Venta Servicio y Refacciones.
 fn cubos_a_evaluar() -> BTreeSet<String> {
-    let conocidos = [CUBO_VENTA_AUTOS, CUBO_VENTA_SERVICIO, CUBO_INVENTARIO_AUTOS];
+    let conocidos = [CUBO_VENTA_AUTOS, CUBO_VENTA_SERVICIO, CUBO_INVENTARIO_AUTOS, CUBO_INVENTARIO_REFACCIONES];
     let pedidos: BTreeSet<String> = env::var("CUBOS")
         .unwrap_or_default()
         .split(',')
@@ -1313,6 +1319,377 @@ async fn evaluar_inventario_autos(
     );
     enviar_al_backend(http, backend, &archivo).await;
     Ok(())
+}
+
+/// Evalúa el cubo «Inventario Refacciones» de un cliente. Por ahora solo tiene conectado el criterio de homologación
+/// (Compañía y Sucursal llenas); los demás se irán agregando.
+async fn evaluar_inventario_refacciones(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    let inicio = std::time::Instant::now();
+    artus::fijar_compania_del_cliente(&cliente.identificador);
+    let token = cliente.iniciar_sesion(http).await?;
+    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
+    let cubos = artus::extraer_cubos(&catalogo);
+    if !cubos.iter().any(|cubo| cubo.slug == artus::SLUG_DEL_CUBO_DE_INVENTARIO_REFACCIONES) {
+        println!("  No tiene el cubo \"Inventario Refacciones\"; no hay nada que evaluar ahí.");
+        return Ok(());
+    }
+    println!("  Inventario Refacciones:");
+    let Some(esquema) = artus::esquema_del_cubo(
+        http,
+        &cliente.direccion_api,
+        &token,
+        artus::SLUG_DEL_CUBO_DE_INVENTARIO_REFACCIONES,
+    )
+    .await?
+    else {
+        return Err("el catálogo trae \"Inventario Refacciones\" pero el esquema no responde con el cubo".into());
+    };
+    if inventario_refacciones::numero_de_refaccion(&esquema.nombres_de_dimensiones).is_none() {
+        println!("  Inventario Refacciones: el cubo no trae campo de número de refacción; no se evalúa.");
+        return Ok(());
+    }
+    let dimension = esquema
+        .dimension_de_servidor()
+        .ok_or("el cubo de Inventario Refacciones no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .to_string();
+    let indicador = artus::INDICADOR_DE_EXISTENCIA_DE_REFACCIONES;
+    if !esquema.indicadores.iter().any(|i| i == indicador) && !esquema.dimensiones.iter().any(|d| d == indicador) {
+        return Err(format!(
+            "al cubo de Inventario Refacciones le falta el indicador \"{indicador}\" (indicadores: {})",
+            esquema.indicadores.join(", ")
+        ));
+    }
+    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
+
+    let peticiones_al_inicio = red::peticiones();
+    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+
+    let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
+    match criterio_de_homologacion_de_refacciones(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &esquema.dimensiones,
+        &dms_de,
+    )
+    .await
+    {
+        Ok(criterio) => criterios.push(criterio),
+        Err(error) => println!("  Homologación (Inventario Refacciones): {error}"),
+    }
+    match criterio_de_nulos_de_refacciones(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &esquema.nombres_de_dimensiones,
+        &dms_de,
+    )
+    .await
+    {
+        Ok(criterio) => criterios.push(criterio),
+        Err(error) => println!("  Nulos (Inventario Refacciones): {error}"),
+    }
+    match criterio_de_formato_de_refacciones(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &esquema.nombres_de_dimensiones,
+        &dms_de,
+    )
+    .await
+    {
+        Ok(criterio) => criterios.push(criterio),
+        Err(error) => println!("  Formato de datos (Inventario Refacciones): {error}"),
+    }
+    // Prefijos en dimensiones claves: solo la dimensión Refacción, con la regla de Venta Autos.
+    if !artus::dimensiones_que_faltan(&[inventario_refacciones::prefijos_claves::DIMENSION], &esquema.dimensiones).is_empty() {
+        println!("  Prefijos (Inventario Refacciones): el cubo no trae la dimensión refaccion.");
+    } else {
+        let formato = venta_autos::prefijos_claves::formato_de_cliente(&cliente.identificador);
+        match inventario_refacciones::prefijos_claves::leer(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            &dimension,
+            homologacion::datos::primer_dia_del_mes(hoy),
+            hoy,
+            &cliente.identificador,
+            formato,
+        )
+        .await
+        {
+            Ok(datos) => {
+                let veredicto = inventario_refacciones::prefijos_claves::prefijos_de_refacciones(&datos, formato, &dms_de);
+                println!(
+                    "  Prefijos en claves (Inventario Refacciones): {} · {}",
+                    match veredicto.calificacion {
+                        Some(n) => format!("{n:.2} / 10"),
+                        None => "sin nota".to_string(),
+                    },
+                    veredicto.motivo
+                );
+                if !datos.sin_ubicar.is_empty() {
+                    println!(
+                        "  Aviso: {} nombres de refacciones no se encontraron en el catálogo (ej.: {}).",
+                        datos.sin_ubicar.len(),
+                        datos.sin_ubicar.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                    );
+                }
+                let mut criterio = salida::criterio_de_prefijos_de_refacciones(&veredicto);
+                if !datos.completa {
+                    salida::marcar_lectura_incompleta(&mut criterio, "prefijos");
+                }
+                criterios.push(criterio);
+            }
+            Err(error) => println!("  Prefijos (Inventario Refacciones): {error}"),
+        }
+    }
+
+    let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (servidor, dms) in &dms_de {
+        universo.entry(dms.clone()).or_default().push(servidor.clone());
+    }
+    let agregados = salida::completar_servidores_sin_registros(&mut criterios, &universo);
+    if agregados > 0 {
+        println!("  Sin registros en el mes: {agregados} servidor(es) quedan sin nota en sus criterios (no cuentan en los promedios).");
+    }
+
+    let cubo = salida::cubo("Inventario Refacciones", hoy, fecha_esperada, criterios);
+    let archivo = salida::ArchivoDelCliente {
+        cliente: cliente.identificador.clone(),
+        tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
+        cubo,
+    };
+    let ruta_del_archivo =
+        salida::guardar_en(&salida::CARPETA_DE_INVENTARIO_REFACCIONES, &cliente.identificador, &archivo)?;
+    println!(
+        "  Archivo guardado: {} ({} peticiones)",
+        ruta_del_archivo.display(),
+        red::peticiones() - peticiones_al_inicio
+    );
+    enviar_al_backend(http, backend, &archivo).await;
+    Ok(())
+}
+
+/// Homologación del cubo «Inventario Refacciones»: Compañía y Sucursal llenas, con sus subatributos (ver
+/// `inventario_refacciones::homologacion`).
+#[allow(clippy::too_many_arguments)]
+async fn criterio_de_homologacion_de_refacciones(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dimensiones_del_cubo: &[String],
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    use inventario_refacciones::homologacion::{DIMENSIONES, REGLA_TEXTO};
+
+    let mut pedidas: Vec<&str> = vec![dimension_de_servidor];
+    pedidas.extend(DIMENSIONES.iter().map(|(slug, _, _)| *slug));
+    let faltan = artus::dimensiones_que_faltan(&pedidas, dimensiones_del_cubo);
+    if !faltan.is_empty() {
+        return Err(format!("el cubo no trae: {}", faltan.join(", ")));
+    }
+
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (filas, completa) =
+        inventario_refacciones::homologacion::filas(http, direccion_api, token, clave_del_cubo, &pedidas, desde, hoy)
+            .await?;
+    let veredicto = inventario_refacciones::homologacion::homologacion(&filas, dms_de);
+
+    println!(
+        "  Inventario Refacciones › Homologación ({} dimensiones, {} filas con existencia, desde {}):",
+        DIMENSIONES.len(),
+        veredicto.filas_evaluadas,
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    let mut criterio = salida::criterio_de_homologacion(&veredicto);
+    criterio.regla = REGLA_TEXTO.to_string();
+    if !completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "homologación");
+    }
+    Ok(criterio)
+}
+
+/// Nulos, NA o vacíos del cubo «Inventario Refacciones»: compañía, sucursal, refacción, número de refacción y marca de
+/// sucursal sin NULL, *NA ni vacíos (ver `inventario_refacciones::nulos`). Cada dimensión se lee por separado.
+#[allow(clippy::too_many_arguments)]
+async fn criterio_de_nulos_de_refacciones(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    nombres: &[(String, String)],
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    use inventario_refacciones::nulos::{DIMENSIONES, REGLA_TEXTO};
+
+    let slugs_del_cubo: Vec<String> = nombres.iter().map(|(slug, _)| slug.clone()).collect();
+    let mut por_leer: Vec<(String, String)> =
+        DIMENSIONES.iter().map(|(slug, nombre)| (slug.to_string(), nombre.to_string())).collect();
+    let numero = inventario_refacciones::numero_de_refaccion(nombres);
+    match &numero {
+        Some((slug, nombre)) => {
+            println!("  Inventario Refacciones › número de refacción: «{nombre}» ({slug}).");
+            por_leer.push((slug.clone(), "Número de refacción".to_string()));
+        }
+        None => return Err("el cubo no trae el número de refacción (ni «Codigo Parte»)".to_string()),
+    }
+    let pedidas: Vec<&str> = por_leer.iter().map(|(slug, _)| slug.as_str()).collect();
+    let faltan = artus::dimensiones_que_faltan(&pedidas, &slugs_del_cubo);
+    if !faltan.is_empty() {
+        return Err(format!("el cubo no trae: {}", faltan.join(", ")));
+    }
+
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let peticiones_antes = red::peticiones();
+    let mut completa = true;
+    let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
+    for (slug, nombre) in &por_leer {
+        match inventario_autos::nulos::leer_campo_con_indicador(
+            http,
+            direccion_api,
+            token,
+            clave_del_cubo,
+            artus::INDICADOR_DE_EXISTENCIA_DE_REFACCIONES,
+            dimension_de_servidor,
+            slug,
+            nombre,
+            desde,
+            hoy,
+        )
+        .await
+        {
+            Ok((campo, completo)) => {
+                if !completo {
+                    completa = false;
+                }
+                campos.push(campo);
+            }
+            Err(error) => {
+                completa = false;
+                println!("  Nulos (Inventario Refacciones): no se pudo leer «{nombre}»: {error}");
+            }
+        }
+    }
+    let veredicto = inventario_refacciones::nulos::nulos(&campos, dms_de);
+
+    println!(
+        "  Inventario Refacciones › Nulos, NA o vacíos ({} dimensiones leídas de {}, {} peticiones, desde {}):",
+        campos.len(),
+        por_leer.len(),
+        red::peticiones() - peticiones_antes,
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    println!("  Calificación de nulos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    let mut criterio = salida::criterio_de_nulls(&veredicto);
+    criterio.regla = REGLA_TEXTO.to_string();
+    if !completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "nulos");
+    }
+    Ok(criterio)
+}
+
+/// Formato de datos del cubo «Inventario Refacciones»: la regla de los campos de fecha de Venta Autos, más Fecha Alta
+/// Refacción y Número Refacción llenos obligatoriamente (ver `inventario_refacciones::formato_datos`).
+#[allow(clippy::too_many_arguments)]
+async fn criterio_de_formato_de_refacciones(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    nombres: &[(String, String)],
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    use inventario_refacciones::formato_datos::{Campo, REGLA_TEXTO, datos, es_campo_de_fecha};
+
+    let numero = inventario_refacciones::numero_de_refaccion(nombres);
+    let numero_slug = numero.as_ref().map(|(slug, _)| slug.as_str());
+    // Los campos de fecha y, si no es de fecha, el número de refacción.
+    let campos: Vec<Campo> = nombres
+        .iter()
+        .filter(|(slug, _)| slug.as_str() != dimension_de_servidor)
+        .map(|(slug, nombre)| Campo { slug: slug.clone(), nombre: nombre.clone() })
+        .filter(|campo| es_campo_de_fecha(campo) || numero_slug == Some(campo.slug.as_str()))
+        .collect();
+    if numero.is_none() {
+        println!("  Formato de datos (Inventario Refacciones): el cubo no trae el número de refacción; solo se exige la fecha de alta.");
+    }
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (observaciones, incompletos, peticiones) = datos::observaciones(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        dimension_de_servidor,
+        &campos,
+        desde,
+        hoy,
+    )
+    .await?;
+
+    let veredicto = inventario_refacciones::formato_datos::formato_de_datos(&observaciones, dms_de, numero_slug);
+    println!(
+        "  Inventario Refacciones › Formato de datos ({} campos, {} observaciones, {} peticiones, desde {}):",
+        campos.len(),
+        observaciones.len(),
+        peticiones,
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    if !incompletos.is_empty() {
+        println!("  Campos incompletos (tope de 5000 filas): {}", incompletos.join(", "));
+    }
+    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    let mut criterio = salida::criterio_de_formato(&veredicto);
+    criterio.regla = REGLA_TEXTO.to_string();
+    if !incompletos.is_empty() {
+        salida::marcar_lectura_incompleta(&mut criterio, "formato de datos");
+    }
+    Ok(criterio)
 }
 
 /// Formato de datos del cubo «Inventario Autos»: la misma regla que en Venta Autos sobre los campos de fecha del cubo,

@@ -454,3 +454,35 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Límite a tener en cuenta:** Formato de datos lee todas las filas del periodo; Nulls solo las de existencia distinta de 0. Un `*NA` en un grupo con existencia 0 baja Formato de datos pero no Nulls.
 - **Pruebas:** nuevas en `nulos`: `*NA` en un campo de fecha baja al servidor aunque las seis dimensiones estén bien, fecha válida deja 10, VIN nulo baja, y el campo de otro servidor no afecta. **No se compiló ni se ejecutó** (no se corrió `cargo test` ni el evaluador).
 - **No cambia:** Venta Autos y Venta Servicio y Refacciones (sus Nulls siguen con sus dimensiones de antes).
+
+## 40. Inventario Refacciones: homologación (Compañía y Sucursal llenas)
+
+- **Fecha:** 2026-12-17 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Qué hay:** primer criterio conectado del cubo «Inventario Refacciones» (slug `inventario-refacciones`). El cubo ya tenía los módulos de información actualizada y formato de datos, pero no estaban en la corrida; ahora hay una evaluación propia (`main::evaluar_inventario_refacciones`) que por ahora solo trae Homologación. Se activa con `CUBOS=inventario-refacciones` (o `todos`) y escribe `evaluaciones/inventario refacciones/<CLIENTE>.json`.
+- **Regla:** por servidor, en las filas con existencia distinta de 0, **Compañía** y **Sucursal** deben estar llenas con sus subatributos: vacío, nulo, «(vacío)», «NULL» y «NA» no cumplen. Todo o nada: 10 si las dos cumplen, 5 si alguna falla; el DMS y el cubo promedian. Es la regla «Llena» de Inventario Autos.
+- **Lo que se verificó contra Artus (esquema de Plasencia II, solo lectura):** el cubo trae `servidor`, `compania` (la compañía se resuelve por cliente con `artus::slug_en_cubo`), `sucursal` y `marca-sucursal`, y su indicador de existencia se llama **`existencia`** (no `uds-existencia`; constante `INDICADOR_DE_EXISTENCIA_DE_REFACCIONES`). `existencia` es un saldo (agrega por el último valor del periodo).
+- **Implementación:** `inventario_refacciones/homologacion/mod.rs`; `inventario_autos::homologacion` se generalizó (`homologacion_de` y `filas_con_indicador`) y Inventario Autos sigue igual.
+- **Decisiones sin confirmar:** «subatributos» se tomó igual que en Inventario Autos (sin dimensiones extra); las filas se agrupan por servidor, compañía y sucursal (el cubo no se lee por refacción). El JSON se manda al backend con el nombre «Inventario Refacciones» si el envío está activo; no se verificó que el backend lo acepte.
+- **Pruebas:** nuevas en el módulo (diez, vacío/NA/NULL, sin filas). **No se compiló ni se ejecutó.**
+
+## 41. Inventario Refacciones: nulos y formato de datos
+
+- **Fecha:** 2026-12-17 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Nulls, NA o vacíos:** por servidor, en los grupos con existencia distinta de 0, Compañía, Sucursal, Refacción, Número de refacción y Marca sucursal no deben tener nulo, vacío, «(vacío)», «NULL» ni `*NA` (el «NA» sin asterisco es de homologación). Todo o nada: 10 si todas cumplen, 5 si alguna falla. Como Refacción y Número de refacción tienen miles de valores, cada dimensión se lee **por separado** (servidor + dimensión, indicador `existencia`) y no combinadas; un campo que no se puede leer no tumba el criterio y deja la lectura marcada como incompleta. Módulo `inventario_refacciones/nulos`; la calificación es la de Inventario Autos generalizada (`nulos_de`).
+- **Número de refacción:** se busca por nombre en este orden: «Número Refacción», «Número de Refacción», «No Refacción», «Num Refacción», «Número de Parte», «Código Refacción» y, si no existe, **Codigo Parte**. La corrida imprime cuál usó. A confirmar.
+- **Clientes sin campo de número:** si el cubo no trae ninguno de esos campos (sin Codigo Parte tampoco), el cubo **no se evalúa** para ese cliente: no hay criterios, no se guarda JSON y no se envía al backend. Se imprime «no se evalúa». Decisión del usuario. Al 2026-12-17 son 5: AUTOPOLIS, AUTOSUR, BRAVO, CAJEME y CAMPECHANA (ver `temp/numero_refaccion_por_cliente.xlsx`).
+- **Formato de datos:** la misma regla de Venta Autos (campos con «FECHA» en el nombre, AAAA-MM-DD o 1900-01-01) más dos campos **llenos obligatoriamente**: Fecha Alta Refacción y Número Refacción (sin nulo, vacío, «NA», «*NA» ni «NULL»). Los lee `inventario_refacciones/formato_datos/datos.rs` con el indicador `existencia`. Para eso `venta_autos::formato_datos` ganó `formato_de_datos_con(.., es_obligatorio)`; Venta Autos e Inventario Autos no cambian.
+- **Decisión sin confirmar:** en Fecha Alta Refacción el valor por defecto `1900-01-01` cuenta como lleno (la regla de fechas del cubo lo acepta). Si debe fallar, se cambia en `incumple_con`.
+- **Pruebas:** nuevas en `inventario_refacciones` (nulos, formato, número de refacción) y en `venta_autos::formato_datos`. **No se compiló ni se ejecutó.**
+
+## 42. Inventario Refacciones: prefijos en dimensiones claves
+
+- **Fecha:** 2026-12-17 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Regla:** la misma de Venta Autos (`venta_autos::prefijos_claves`): la clave debe traer prefijo alfanumérico antes del primer guion (en SUNROAD, después). Por servidor, todo o nada: 10 o 5; DMS y cubo promedian. Solo cambia la dimensión: **Refacción** (`refaccion`), no Clientes. Se toman las refacciones del mes con existencia distinta de 0 (indicador `existencia`).
+- **Dónde está:** `src/inventario_refacciones/prefijos_claves/` (reutiliza `venta_autos::prefijos_claves::datos::clientes_con_clave_de_vista` y `prefijos`), `salida::criterio_de_prefijos_de_refacciones`, y el bloque en `main::evaluar_inventario_refacciones`.
+- **Consecuencia a vigilar:** las claves de Refacción de muchos clientes no traen guion (p. ej. AUTOPOLIS `51758070788`, CONTINENTAL `55372198AE`, PLASCENCIA_II `EH1434700`). Con la regla de Venta Autos, basta una sin prefijo en el mes para que el servidor saque 5. Vista en la muestra del catálogo, no medida por mes.
+- **Redacción:** la nota y el motivo reutilizan el texto de Venta Autos («clientes del mes»); en Refacciones dicen «clientes», aunque el criterio mide refacciones. Pendiente de ajustar.
+- **Pruebas:** las de `venta_autos::prefijos_claves` cubren la regla; no hay pruebas nuevas para el módulo de Refacciones. **No se compiló ni se ejecutó.**

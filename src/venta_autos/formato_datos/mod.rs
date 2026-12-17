@@ -86,11 +86,22 @@ pub struct Veredicto {
 
 /// Califica formato de datos por servidor, DMS y cubo.
 pub fn formato_de_datos(observaciones: &[Observacion], dms_de: &BTreeMap<String, String>) -> Veredicto {
+    formato_de_datos_con(observaciones, dms_de, "Venta Autos", &|_| false)
+}
+
+/// Igual que [`formato_de_datos`] para otro cubo, con campos **obligatorios** (`es_obligatorio`): además de la regla de
+/// fecha, deben venir llenos (ni nulo, ni vacío, ni «NA», «*NA» o «NULL»). `cubo` es el nombre que va en el motivo.
+pub fn formato_de_datos_con(
+    observaciones: &[Observacion],
+    dms_de: &BTreeMap<String, String>,
+    cubo: &str,
+    es_obligatorio: &dyn Fn(&Campo) -> bool,
+) -> Veredicto {
     if observaciones.is_empty() {
         return Veredicto {
             calificacion: 0.0,
             dms: Vec::new(),
-            motivo: "Sin datos de Venta Autos en el periodo.".to_string(),
+            motivo: format!("Sin datos de {cubo} en el periodo."),
         };
     }
 
@@ -108,7 +119,8 @@ pub fn formato_de_datos(observaciones: &[Observacion], dms_de: &BTreeMap<String,
             .entry(observacion.campo.slug.clone())
             .or_insert_with(|| (observacion.campo.clone(), 0, None, 0));
         entrada.3 += 1;
-        if let Some(incumplido) = incumple(&observacion.campo, observacion.valor.as_deref()) {
+        let obligatorio = es_obligatorio(&observacion.campo);
+        if let Some(incumplido) = incumple_con(&observacion.campo, observacion.valor.as_deref(), obligatorio) {
             entrada.1 += 1;
             if entrada.2.is_none() {
                 entrada.2 = Some(incumplido);
@@ -215,7 +227,17 @@ fn tipo_de(campo: &Campo) -> &'static str {
 
 /// Devuelve el valor incumplido, o `None` si el valor cumple la regla del campo.
 pub fn incumple(campo: &Campo, valor: Option<&str>) -> Option<String> {
-    // Los campos que no son de fecha no se revisan, tengan el valor que tengan.
+    incumple_con(campo, valor, false)
+}
+
+/// Igual que [`incumple`]; con `obligatorio`, el campo además debe venir lleno aunque no sea de fecha.
+pub fn incumple_con(campo: &Campo, valor: Option<&str>, obligatorio: bool) -> Option<String> {
+    if obligatorio {
+        if let Some(sin_llenar) = valor_sin_llenar(valor) {
+            return Some(sin_llenar);
+        }
+    }
+    // Los campos que no son de fecha ni obligatorios no se revisan, tengan el valor que tengan.
     if !es_campo_de_fecha(campo) {
         return None;
     }
@@ -228,6 +250,22 @@ pub fn incumple(campo: &Campo, valor: Option<&str>) -> Option<String> {
     } else {
         Some(limpio.to_string())
     }
+}
+
+/// El valor con el que un campo obligatorio no está lleno: nulo, vacío, «(vacío)», «NA», «N/A», «*NA» o «NULL».
+fn valor_sin_llenar(valor: Option<&str>) -> Option<String> {
+    let Some(texto) = valor else {
+        return Some("(nulo)".to_string());
+    };
+    let limpio = texto.trim();
+    if limpio.is_empty() {
+        return Some("(vacío)".to_string());
+    }
+    let mayusculas = limpio.to_uppercase();
+    if limpio == "(vacío)" || matches!(mayusculas.as_str(), "NA" | "N/A" | "*NA" | "NULL") {
+        return Some(limpio.to_string());
+    }
+    None
 }
 
 /// Fecha válida en formato AAAA-MM-DD.
@@ -338,6 +376,27 @@ mod pruebas {
         let veredicto = formato_de_datos(&observaciones, &dms(&[("A", "X"), ("B", "Y")]));
         assert_eq!(veredicto.dms.len(), 2);
         assert_eq!(veredicto.calificacion, 7.5);
+    }
+
+    #[test]
+    fn un_campo_obligatorio_que_no_es_fecha_debe_venir_lleno() {
+        let numero = campo("Numero Refaccion");
+        assert!(incumple_con(&numero, None, true).is_some());
+        assert!(incumple_con(&numero, Some(""), true).is_some());
+        assert!(incumple_con(&numero, Some("*NA"), true).is_some());
+        assert_eq!(incumple_con(&numero, Some("A-123"), true), None);
+        // Sin ser obligatorio, un campo que no es de fecha no se revisa.
+        assert_eq!(incumple_con(&numero, Some("*NA"), false), None);
+    }
+
+    #[test]
+    fn un_obligatorio_baja_al_servidor_y_los_demas_campos_siguen_igual() {
+        let observaciones = vec![obs("A", "Fecha Venta", Some("2026-12-01")), obs("A", "Numero Refaccion", Some("NA"))];
+        let solo_numero = |campo: &Campo| campo.nombre == "Numero Refaccion";
+        let con = formato_de_datos_con(&observaciones, &dms(&[("A", "X")]), "Inventario Refacciones", &solo_numero);
+        assert_eq!(con.calificacion, 5.0);
+        let sin = formato_de_datos(&observaciones, &dms(&[("A", "X")]));
+        assert_eq!(sin.calificacion, 10.0);
     }
 
     #[test]
