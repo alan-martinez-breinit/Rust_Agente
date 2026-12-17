@@ -10,6 +10,7 @@ pub mod informacion_duplicada;
 pub mod nulls_na_vacios;
 pub mod prefijos_claves;
 pub mod informacion_actualizada;
+pub mod informacion_negativa_positiva;
 
 /// Dimensiones de la base temporal de Venta Servicio y Refacciones: las que usan homologación y nulos. Sin fechas
 /// (formato las lee campo por campo), sin folios (duplicados) y sin clientes ni refacciones (prefijos y el Cliente de

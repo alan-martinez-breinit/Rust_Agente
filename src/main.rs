@@ -1053,6 +1053,21 @@ async fn evaluar_servicio_y_refacciones(
         tokio::join!(fut_homologacion, fut_nulos, fut_formato, fut_prefijos, fut_duplicados);
 
     let mut criterios_servicio = vec![criterio, criterio_homologacion, criterio_nulos, criterio_formato, criterio_prefijos, criterio_duplicados];
+    match criterio_de_negativa_de_servicio(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &esquema.dimensiones,
+        &dms_de,
+    )
+    .await
+    {
+        Ok(negativa) => criterios_servicio.push(negativa),
+        Err(error) => println!("  Información negativa o positiva (Venta Servicio y Refacciones): {error}"),
+    }
     redactar_criterios_con_claude(&mut criterios_servicio, "Venta Servicio y Refacciones").await;
     let cubo = salida::cubo("Venta Servicio y Refacciones", hoy, fecha_esperada, criterios_servicio);
     let archivo = salida::ArchivoDelCliente {
@@ -1255,6 +1270,8 @@ async fn evaluar_inventario_autos(
         Ok(duplicados_criterio) => criterios.push(duplicados_criterio),
         Err(error) => println!("  Información duplicada (Inventario Autos): {error}"),
     }
+    let ruta_de_servidor =
+        |servidor: &str| ruta_de(inventario_autos::nulos::dms_de_servidor(&dms_de, servidor).as_str());
     match criterio_de_nulos_de_inventario(
         http,
         &token,
@@ -1263,7 +1280,9 @@ async fn evaluar_inventario_autos(
         hoy,
         &dimension,
         &esquema.dimensiones,
+        &esquema.nombres_de_dimensiones,
         &dms_de,
+        &ruta_de_servidor,
     )
     .await
     {
@@ -1470,8 +1489,11 @@ async fn criterio_de_duplicados_de_inventario(
     Ok(criterio)
 }
 
-/// Nulos, NA o vacíos del cubo «Inventario Autos»: compañía, sucursal, tipo de vehículo, versión, nuevo/usado y marca de
-/// sucursal sin NULL, *NA ni vacíos (ver `inventario_autos::nulos`).
+/// Nulos, NA o vacíos del cubo «Inventario Autos»: todas las dimensiones que usan los criterios de Inventario sin NULL,
+/// *NA ni vacíos. Las propias (compañía, sucursal, tipo de vehículo, versión, nuevo/usado y marca de sucursal) se leen
+/// juntas; el VIN, los campos de fecha de Formato de datos y la fecha de Información actualizada de la ruta de cada
+/// servidor se leen de uno en uno (ver `inventario_autos::nulos`). `nombres` son (slug, nombre) de las dimensiones del
+/// cubo y `ruta_de_servidor` dice qué fecha usa Información actualizada en cada servidor.
 #[allow(clippy::too_many_arguments)]
 async fn criterio_de_nulos_de_inventario(
     http: &Client,
@@ -1481,9 +1503,12 @@ async fn criterio_de_nulos_de_inventario(
     hoy: NaiveDate,
     dimension_de_servidor: &str,
     dimensiones_del_cubo: &[String],
+    nombres: &[(String, String)],
     dms_de: &BTreeMap<String, String>,
+    ruta_de_servidor: &dyn Fn(&str) -> inventario_autos::informacion_actualizada::Ruta,
 ) -> Result<CriterioDelArchivo, String> {
-    use inventario_autos::nulos::{DIMENSIONES, REGLA_TEXTO};
+    use inventario_autos::informacion_actualizada::Ruta;
+    use inventario_autos::nulos::{CampoAdicional, DIMENSIONES, REGLA_TEXTO};
 
     let mut pedidas: Vec<&str> = vec![dimension_de_servidor];
     pedidas.extend(DIMENSIONES.iter().map(|(slug, _)| *slug));
@@ -1503,11 +1528,95 @@ async fn criterio_de_nulos_de_inventario(
         hoy,
     )
     .await?;
-    let veredicto = inventario_autos::nulos::nulos(&filas, dms_de);
+    // Los demás campos que usan los criterios de Inventario: cada campo de fecha de Formato de datos (para todos los
+    // servidores, como ese criterio), la fecha de Información actualizada solo en los servidores que la usan (FinOP o
+    // Entrada de inventario, si Formato de datos no la revisa ya) y el VIN de Información duplicada.
+    let tiene = |slug: &str| dimensiones_del_cubo.iter().any(|dimension| dimension.as_str() == slug);
+    let nombre_de = |slug: &str| -> String {
+        nombres
+            .iter()
+            .find(|(candidato, _)| candidato.as_str() == slug)
+            .map(|(_, nombre)| nombre.clone())
+            .unwrap_or_else(|| slug.to_string())
+    };
+    let propias: Vec<&str> = DIMENSIONES.iter().map(|(slug, _)| *slug).collect();
+    // (slug, nombre, ruta): con ruta, el campo solo cuenta en los servidores que usan esa ruta.
+    let mut por_leer: Vec<(String, String, Option<Ruta>)> = Vec::new();
+    for (slug, nombre) in nombres {
+        if slug.as_str() == dimension_de_servidor || propias.contains(&slug.as_str()) {
+            continue;
+        }
+        let campo = inventario_autos::formato_datos::Campo { slug: slug.clone(), nombre: nombre.clone() };
+        if inventario_autos::formato_datos::es_campo_de_fecha(&campo) {
+            por_leer.push((slug.clone(), nombre.clone(), None));
+        }
+    }
+    // Campos que siempre se revisan, para todos los servidores, aunque su nombre no diga «FECHA». Se buscan en el cubo por
+    // su slug o por su nombre sin acentos ni signos («Número Inventario», «numero-inventario»).
+    for buscado in ["FECHADEMO", "FECHAENTRADAINVENTARIO", "VIN", "NUMEROINVENTARIO"] {
+        let encontrado = nombres.iter().find(|(slug, nombre)| {
+            backend::normalizar(slug) == buscado || backend::normalizar(nombre) == buscado
+        });
+        match encontrado {
+            Some((slug, nombre)) => {
+                if slug.as_str() != dimension_de_servidor
+                    && !por_leer.iter().any(|(existente, _, _)| existente == slug)
+                {
+                    por_leer.push((slug.clone(), nombre.clone(), None));
+                }
+            }
+            None => println!("  Nulos (Inventario Autos): el cubo no trae el campo «{buscado}»; no se revisa."),
+        }
+    }
+    for (slug, ruta) in [
+        (artus::DIMENSION_DE_FIN_DE_OP, Ruta::FechaFinOp),
+        (artus::DIMENSION_DE_ENTRADA_DE_INVENTARIO, Ruta::FechaEntradaInv),
+    ] {
+        if tiene(slug) && !por_leer.iter().any(|(existente, _, _)| existente.as_str() == slug) {
+            por_leer.push((slug.to_string(), nombre_de(slug), Some(ruta)));
+        }
+    }
+
+    let mut completa = completa;
+    let peticiones_de_campos = red::peticiones();
+    let mut campos: Vec<CampoAdicional> = Vec::new();
+    for (slug, nombre, ruta) in &por_leer {
+        match inventario_autos::nulos::leer_campo(
+            http,
+            direccion_api,
+            token,
+            clave_del_cubo,
+            dimension_de_servidor,
+            slug,
+            nombre,
+            desde,
+            hoy,
+        )
+        .await
+        {
+            Ok((mut campo, completo)) => {
+                if !completo {
+                    completa = false;
+                }
+                if let Some(ruta) = ruta {
+                    campo.filas.retain(|fila| ruta_de_servidor(fila.servidor.as_deref().unwrap_or("")) == *ruta);
+                }
+                campos.push(campo);
+            }
+            // Un campo que no se pudo leer no tumba el criterio: se avisa y la lectura queda como incompleta.
+            Err(error) => {
+                completa = false;
+                println!("  Nulos (Inventario Autos): no se pudo leer «{nombre}»: {error}");
+            }
+        }
+    }
+    let veredicto = inventario_autos::nulos::nulos(&filas, &campos, dms_de);
 
     println!(
-        "  Inventario Autos › Nulos, NA o vacíos ({} dimensiones, {} filas con existencia, desde {}):",
+        "  Inventario Autos › Nulos, NA o vacíos ({} dimensiones propias y {} campos de otros criterios [{} peticiones], {} filas con existencia, desde {}):",
         DIMENSIONES.len(),
+        campos.len(),
+        red::peticiones() - peticiones_de_campos,
         filas.len(),
         desde
     );
@@ -1523,6 +1632,53 @@ async fn criterio_de_nulos_de_inventario(
     criterio.regla = REGLA_TEXTO.to_string();
     if !completa {
         salida::marcar_lectura_incompleta(&mut criterio, "nulos");
+    }
+    Ok(criterio)
+}
+
+/// Información negativa o positiva del cubo «Venta Servicio y Refacciones»: por compañía, las cancelaciones no pasan del
+/// 10 % del total de venta (ver `venta_servicio_refacciones::informacion_negativa_positiva`).
+#[allow(clippy::too_many_arguments)]
+async fn criterio_de_negativa_de_servicio(
+    http: &Client,
+    token: &str,
+    clave_del_cubo: i64,
+    direccion_api: &str,
+    hoy: NaiveDate,
+    dimension_de_servidor: &str,
+    dimensiones_del_cubo: &[String],
+    dms_de: &BTreeMap<String, String>,
+) -> Result<CriterioDelArchivo, String> {
+    use venta_servicio_refacciones::informacion_negativa_positiva::{REGLA_TEXTO, datos, negativa_o_positiva};
+
+    let pedidas = datos::dimensiones(dimension_de_servidor);
+    let referencias: Vec<&str> = pedidas.iter().map(String::as_str).collect();
+    let faltan = artus::dimensiones_que_faltan(&referencias, dimensiones_del_cubo);
+    if !faltan.is_empty() {
+        return Err(format!("el cubo no trae: {}", faltan.join(", ")));
+    }
+
+    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (filas, completa) = datos::filas(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, desde, hoy).await?;
+    let veredicto = negativa_o_positiva(&filas, dms_de);
+
+    println!(
+        "  Venta Servicio y Refacciones › Información negativa o positiva ({} filas, desde {}):",
+        filas.len(),
+        desde
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  {}", veredicto.motivo);
+    let mut criterio = salida::criterio_de_negativa_o_positiva(&veredicto);
+    criterio.regla = REGLA_TEXTO.to_string();
+    if !completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "negativa o positiva");
     }
     Ok(criterio)
 }

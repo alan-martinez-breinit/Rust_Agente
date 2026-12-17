@@ -42,7 +42,7 @@ pub fn instrucciones(notas: &[NotaPorRedactar]) -> String {
     let lista = serde_json::to_string(&datos).unwrap_or_else(|_| "[]".to_string());
     format!(
         "Reescribe cada nota para que se lea directo, en español claro, en dos frases como máximo. \
-         Usa solo los datos que ya trae la nota: no agregues, no quites y no cambies fechas, números, \
+         Si la calificación no tiene decimales, escríbela como entero (5 y no 5.00). Usa solo los datos que ya trae la nota: no agregues, no quites y no cambies fechas, números, \
          calificaciones ni nombres de sucursal. Responde únicamente con un arreglo JSON con la forma \
          [{{\"id\": 1, \"nota\": \"...\"}}], sin texto antes ni después.\n\nNotas:\n{lista}"
     )

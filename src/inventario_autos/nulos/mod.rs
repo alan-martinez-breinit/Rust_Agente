@@ -1,8 +1,18 @@
 //! Criterio de nulos, NA o vacíos del cubo «Inventario Autos».
 //!
-//! Por cada servidor (Company), estas dimensiones no deben tener NULL, `*NA` ni vacíos: Compañía, Sucursal, Tipo de
-//! vehículo, Versión, Nuevo/usado y Marca sucursal. El texto «NA» (sin asterisco) es de homologación, no de este
-//! criterio. Solo se evalúan las filas con existencia distinta de 0.
+//! Por cada servidor (Company), este criterio revisa **todas las dimensiones que usan los criterios de Inventario**, y
+//! ninguna debe tener NULL, `*NA` ni vacíos:
+//! - las propias de este criterio, que se leen juntas ([`DIMENSIONES`]): Compañía, Sucursal, Tipo de vehículo,
+//!   Versión, Nuevo/usado y Marca sucursal (Compañía, Sucursal, Marca sucursal, Tipo de vehículo y Versión son también
+//!   las de Homologación);
+//! - el VIN (Información duplicada);
+//! - los campos de fecha que revisa Formato de datos (los que traen «FECHA» en el nombre): si ese criterio baja porque
+//!   un campo trae `*NA`, este baja también;
+//! - la fecha de Información actualizada de la ruta del servidor (FechaFinOP o Fecha Entrada Inventario).
+//!
+//! Los tres últimos son [`CampoAdicional`]: se leen de uno en uno con [`leer_campo`] y se agregan como una dimensión
+//! más de cada servidor. El texto «NA» (sin asterisco) es de homologación, no de este criterio. Solo se evalúan las
+//! filas con existencia distinta de 0.
 //!
 //! Calificación todo o nada por servidor: 10 si todas sus dimensiones cumplen; 5 si alguna falla. El DMS promedia a sus
 //! servidores y el cubo a sus DMS. Reutiliza los tipos y el criterio de salida de Venta Autos
@@ -10,6 +20,10 @@
 
 use std::collections::BTreeMap;
 
+use chrono::NaiveDate;
+use reqwest::Client;
+
+use crate::artus::INDICADOR_DE_EXISTENCIA;
 use crate::backend::normalizar;
 use crate::venta_autos::homologacion::{
     Hallazgo, ItemDeHomologacion, VALOR_VACIO, celda, detalle_de_dimensiones, unidades_de_fila,
@@ -21,7 +35,7 @@ use crate::venta_autos::nulls_na_vacios::{
 const SIN_SERVIDOR: &str = "(sin servidor)";
 const SIN_DMS: &str = "(sin DMS)";
 
-/// Dimensiones del criterio: (slug en Artus, nombre para mostrar). «nuevousado» también lee «nuevo-usado».
+/// Dimensiones propias del criterio: (slug en Artus, nombre para mostrar). «nuevousado» también lee «nuevo-usado».
 pub const DIMENSIONES: [(&str, &str); 6] = [
     ("companias", "Compañía"),
     ("sucursal", "Sucursal"),
@@ -32,7 +46,64 @@ pub const DIMENSIONES: [(&str, &str); 6] = [
 ];
 
 /// La regla del criterio, en una frase (va en el criterio del JSON).
-pub const REGLA_TEXTO: &str = "Compañía, Sucursal, Tipo de vehículo, Versión, Nuevo/usado y Marca sucursal no deben tener NULL, *NA ni vacíos. Solo se evalúan las filas con existencia distinta de 0. El servidor vale 10 si todo cumple y 5 si algo falla.";
+pub const REGLA_TEXTO: &str = "Todas las dimensiones que usan los criterios de Inventario no deben tener NULL, *NA ni vacíos: Compañía, Sucursal, Tipo de vehículo, Versión, Nuevo/usado, Marca sucursal, VIN, Número Inventario, Fecha Demo, Fecha Entrada Inventario, los demás campos de fecha de Formato de datos y la fecha de Información actualizada de la ruta del servidor (FechaFinOP o Fecha Entrada Inventario). Solo se evalúan las filas con existencia distinta de 0. El servidor vale 10 si todo cumple y 5 si algo falla.";
+
+/// Un campo que usan otros criterios de Inventario y que este también revisa: sus valores por servidor en el periodo.
+#[derive(Debug, Clone)]
+pub struct CampoAdicional {
+    /// Nombre del campo tal como lo muestra el cubo («Fecha Demo», «VIN»).
+    pub nombre: String,
+    /// Sus valores, solo de grupos con existencia distinta de 0.
+    pub filas: Vec<FilaDeCampo>,
+}
+
+/// El valor de un campo en un servidor, con la existencia del grupo.
+#[derive(Debug, Clone)]
+pub struct FilaDeCampo {
+    pub servidor: Option<String>,
+    /// `None` es vacío o nulo.
+    pub valor: Option<String>,
+    pub unidades: f64,
+}
+
+/// Lee un campo del cubo: servidor y `slug` con el indicador de existencia, solo los grupos con existencia distinta de
+/// 0 (igual que las demás dimensiones del criterio). Devuelve el campo y si la lectura quedó completa.
+#[allow(clippy::too_many_arguments)]
+pub async fn leer_campo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    dimension_de_servidor: &str,
+    slug: &str,
+    nombre: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<(CampoAdicional, bool), String> {
+    let lectura = crate::lectura::leer_completa_con_indicador(
+        http,
+        direccion_api,
+        token,
+        clave_del_cubo,
+        INDICADOR_DE_EXISTENCIA,
+        &[dimension_de_servidor, slug],
+        desde,
+        hasta,
+    )
+    .await?;
+    let completa = lectura.completa;
+    let filas = lectura
+        .filas
+        .into_iter()
+        .filter(|fila| fila.unidades.abs() > 1e-9)
+        .map(|fila| FilaDeCampo {
+            servidor: fila.valores.first().cloned().flatten(),
+            valor: fila.valores.get(1).cloned().flatten(),
+            unidades: fila.unidades,
+        })
+        .collect();
+    Ok((CampoAdicional { nombre: nombre.to_string(), filas }, completa))
+}
 
 /// El valor con el que falla la dimensión, o `None` si cumple. Falla si el valor es nulo o vacío, o si es el texto
 /// «NULL» o `*NA`. El «NA» sin asterisco no es de este criterio.
@@ -52,9 +123,15 @@ fn problema(valor: Option<&str>) -> Option<String> {
 }
 
 /// Califica nulos, NA o vacíos de Inventario Autos por servidor, DMS y cubo. Cada fila trae primero el servidor, luego un
-/// valor por cada dimensión de [`DIMENSIONES`] y al final la existencia. `dms_de` lleva servidor → DMS.
-pub fn nulos(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, String>) -> Veredicto {
-    if filas.is_empty() {
+/// valor por cada dimensión de [`DIMENSIONES`] y al final la existencia. `campos` son los demás campos que usan los
+/// criterios de Inventario (VIN, fechas); cada uno cuenta como una dimensión más del servidor. `dms_de` lleva
+/// servidor → DMS.
+pub fn nulos(
+    filas: &[Vec<Option<String>>],
+    campos: &[CampoAdicional],
+    dms_de: &BTreeMap<String, String>,
+) -> Veredicto {
+    if filas.is_empty() && campos.iter().all(|campo| campo.filas.is_empty()) {
         return Veredicto {
             calificacion: 0.0,
             dms: Vec::new(),
@@ -68,12 +145,31 @@ pub fn nulos(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, String>) -
         por_servidor.entry(servidor).or_default().push(fila);
     }
 
+    // Los valores de cada campo adicional, agrupados por servidor.
+    let campos_por_servidor: Vec<BTreeMap<String, Vec<&FilaDeCampo>>> = campos
+        .iter()
+        .map(|campo| {
+            let mut del_campo: BTreeMap<String, Vec<&FilaDeCampo>> = BTreeMap::new();
+            for fila in &campo.filas {
+                let servidor = fila.servidor.clone().unwrap_or_else(|| SIN_SERVIDOR.to_string());
+                del_campo.entry(servidor).or_default().push(fila);
+            }
+            del_campo
+        })
+        .collect();
+    // Un servidor que solo aparece en un campo adicional también se evalúa.
+    for del_campo in &campos_por_servidor {
+        for servidor in del_campo.keys() {
+            por_servidor.entry(servidor.clone()).or_default();
+        }
+    }
+
     // Columnas: servidor, una por dimensión, y al final la existencia.
     let columna_unidades = DIMENSIONES.len() + 1;
     let mut por_dms: BTreeMap<String, Vec<ServidorNulls>> = BTreeMap::new();
     for (servidor, filas_del_servidor) in por_servidor {
         let filas_evaluadas = filas_del_servidor.len() as i64;
-        let items: Vec<ItemDeHomologacion> = DIMENSIONES
+        let mut items: Vec<ItemDeHomologacion> = DIMENSIONES
             .iter()
             .enumerate()
             .map(|(posicion, (_, nombre))| {
@@ -91,6 +187,17 @@ pub fn nulos(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, String>) -
                 ItemDeHomologacion::desde_problemas(nombre, &problemas, filas_evaluadas)
             })
             .collect();
+        for (campo, del_campo) in campos.iter().zip(&campos_por_servidor) {
+            let del_servidor: &[&FilaDeCampo] = del_campo.get(&servidor).map(Vec::as_slice).unwrap_or(&[]);
+            let problemas: Vec<Hallazgo> = del_servidor
+                .iter()
+                .filter_map(|fila| {
+                    let valor = problema(fila.valor.as_deref())?;
+                    Some(Hallazgo { valor, contexto: String::new(), unidades: Some(fila.unidades) })
+                })
+                .collect();
+            items.push(ItemDeHomologacion::desde_problemas(&campo.nombre, &problemas, del_servidor.len() as i64));
+        }
 
         let cumplen = items.iter().filter(|item| item.cumple).count();
         let calificacion = if cumplen == items.len() { CALIFICACION_MAXIMA } else { CALIFICACION_CON_FALLA };
@@ -126,7 +233,10 @@ pub fn nulos(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, String>) -
         .filter(|s| s.items.iter().any(|item| !item.cumple))
         .count();
     let motivo = if con_falla == 0 {
-        format!("Los {total} servidores no tienen nulos, *NA ni vacíos en las {} dimensiones.", DIMENSIONES.len())
+        format!(
+            "Los {total} servidores no tienen nulos, *NA ni vacíos en las {} dimensiones.",
+            DIMENSIONES.len() + campos.len()
+        )
     } else {
         format!("{con_falla} de {total} servidores tienen nulos, *NA o vacíos.")
     };
@@ -139,7 +249,7 @@ pub fn nulos(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, String>) -
 }
 
 /// DMS de un servidor, comparando nombres sin mayúsculas, acentos ni signos.
-fn dms_de_servidor(dms_de: &BTreeMap<String, String>, servidor: &str) -> String {
+pub fn dms_de_servidor(dms_de: &BTreeMap<String, String>, servidor: &str) -> String {
     let buscado = normalizar(servidor);
     dms_de
         .iter()
@@ -172,6 +282,32 @@ fn promedio(valores: &[f64]) -> f64 {
 mod pruebas {
     use super::*;
 
+    /// Una fila con las seis dimensiones propias bien llenas y existencia 1.
+    fn fila_completa(servidor: &str) -> Vec<Option<String>> {
+        ["Compañía", "Sucursal", "Sedan", "Versión", "AUTOS NUEVOS", "Marca", "1"]
+            .iter()
+            .map(|valor| Some(valor.to_string()))
+            .fold(vec![Some(servidor.to_string())], |mut fila, valor| {
+                fila.push(valor);
+                fila
+            })
+    }
+
+    fn campo(nombre: &str, servidor: &str, valor: Option<&str>) -> CampoAdicional {
+        CampoAdicional {
+            nombre: nombre.to_string(),
+            filas: vec![FilaDeCampo {
+                servidor: Some(servidor.to_string()),
+                valor: valor.map(str::to_string),
+                unidades: 1.0,
+            }],
+        }
+    }
+
+    fn dms() -> BTreeMap<String, String> {
+        BTreeMap::from([("EuroFrance".to_string(), "TXT".to_string())])
+    }
+
     #[test]
     fn nulo_vacio_null_y_asterisco_na_no_cumplen() {
         assert!(problema(None).is_some());
@@ -185,5 +321,53 @@ mod pruebas {
         assert!(problema(Some("Sedan")).is_none());
         assert!(problema(Some("AUTOS NUEVOS")).is_none());
         assert!(problema(Some("NA")).is_none());
+    }
+
+    #[test]
+    fn un_asterisco_na_en_un_campo_de_fecha_baja_al_servidor_aunque_las_seis_dimensiones_esten_bien() {
+        let filas = vec![fila_completa("EuroFrance")];
+        let veredicto = nulos(&filas, &[campo("Fecha Demo", "EuroFrance", Some("*NA"))], &dms());
+
+        let servidor = &veredicto.dms[0].servidores[0];
+        assert_eq!(servidor.calificacion, CALIFICACION_CON_FALLA);
+        let item = servidor.items.iter().find(|item| item.dimension == "Fecha Demo").expect("el campo es un ítem");
+        assert!(!item.cumple);
+        assert_eq!(item.filas_con_na, 1);
+        assert!(servidor.nota.contains("Fecha Demo"), "la nota dice qué campo falló: {}", servidor.nota);
+        assert_eq!(veredicto.calificacion, CALIFICACION_CON_FALLA);
+    }
+
+    #[test]
+    fn un_campo_con_fecha_valida_deja_al_servidor_en_diez() {
+        let filas = vec![fila_completa("EuroFrance")];
+        let veredicto = nulos(&filas, &[campo("Fecha Demo", "EuroFrance", Some("2026-12-01"))], &dms());
+
+        let servidor = &veredicto.dms[0].servidores[0];
+        assert_eq!(servidor.calificacion, CALIFICACION_MAXIMA);
+        assert_eq!(servidor.items.len(), DIMENSIONES.len() + 1);
+        assert!(veredicto.motivo.contains("7 dimensiones"), "{}", veredicto.motivo);
+    }
+
+    #[test]
+    fn un_vin_nulo_o_vacio_tambien_baja_al_servidor() {
+        let filas = vec![fila_completa("EuroFrance")];
+        let veredicto = nulos(&filas, &[campo("VIN", "EuroFrance", None)], &dms());
+
+        assert_eq!(veredicto.dms[0].servidores[0].calificacion, CALIFICACION_CON_FALLA);
+    }
+
+    #[test]
+    fn el_campo_de_otro_servidor_no_baja_al_servidor_que_esta_bien() {
+        let filas = vec![fila_completa("EuroFrance"), fila_completa("Otro")];
+        let veredicto = nulos(&filas, &[campo("Fecha Demo", "Otro", Some("*NA"))], &dms());
+
+        let por_servidor: BTreeMap<&str, f64> = veredicto
+            .dms
+            .iter()
+            .flat_map(|dms| dms.servidores.iter())
+            .map(|servidor| (servidor.servidor.as_str(), servidor.calificacion))
+            .collect();
+        assert_eq!(por_servidor["EuroFrance"], CALIFICACION_MAXIMA);
+        assert_eq!(por_servidor["Otro"], CALIFICACION_CON_FALLA);
     }
 }

@@ -435,3 +435,22 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Corrida real (GOCAR, `ENVIAR_EVALUACIONES=no`, backend arriba):** ruta A: 8.47; 9 servidores con FechaFinOP de hoy (10), EuroFrance con la del día hábil anterior pero programado después de medianoche (5; 6 ejecuciones antes y 1066 después), MG METEPEC y MG TOLLOCAN sin FechaFinOP de hoy ni del día hábil anterior (5), y MG Metepec sin movimientos en el último año. Ruta B forzada sobre el mismo cubo: 9.17.
 - **Decisiones que tomé sin que se confirmaran:** el empate de tramos cuenta como después de medianoche; el servidor sin dato de programación vale 5; una fecha entre el día hábil anterior y hoy (p. ej. el domingo de un lunes) cuenta como día hábil anterior.
 - **Pendiente:** el criterio «Formato de datos» y los demás de Inventario Autos siguen sin conectarse. La ruta B no se ha corrido con un cubo que de verdad no traiga FechaFinOP (ninguno lo hace hoy).
+
+## 39. Inventario Autos: «Nulls, NA o vacíos» revisa las dimensiones de todos los criterios
+
+- **Fecha:** 2026-12-17 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Motivo:** EuroFrance (DMS TXT) salió con 5 en Formato de datos porque «Fecha Demo» traía `*NA`, pero Nulls salió con 10: ese campo no estaba entre las dimensiones de Nulls. Un `*NA` en cualquier campo que usa un criterio debe bajar también a Nulls.
+- **Qué revisa ahora Nulls (todo o nada por servidor: 10 si todo cumple, 5 si algo falla):**
+  1. Sus seis dimensiones de antes, leídas juntas: Compañía, Sucursal, Tipo de vehículo, Versión, Nuevo/usado y Marca sucursal (cinco de ellas son las de Homologación).
+  2. **Cada campo de fecha de Formato de datos** (nombre con «FECHA»), para todos los servidores, como ese criterio.
+  3. **La fecha de Información actualizada** (`fec-finop` o `fecha-entrada-inventario`) solo en los servidores que la usan según su ruta, y solo si Formato de datos no la revisa ya.
+  4. **El VIN**, que usa Información duplicada.
+  5. **Siempre, en todos los servidores:** Fecha Demo, Fecha Entrada Inventario, VIN y Número Inventario. Se buscan en el cubo por slug o por nombre sin acentos ni signos (el slug de Número Inventario no se verificó contra Artus); si el cubo no trae alguno, la corrida lo avisa y no lo revisa. Fecha Entrada Inventario, al ir aquí, se revisa en todos los servidores y no solo en los de la ruta B.
+  Falla un valor nulo, vacío, «(vacío)», «NULL» o `*NA`. El «NA» sin asterisco sigue siendo de Homologación.
+- **Lectura:** los puntos 2 a 4 se leen de uno en uno (servidor + campo, indicador de existencia, `nulos::leer_campo`) y cada uno cuenta como una dimensión más del servidor (`nulos::CampoAdicional`). Solo cuentan los grupos con existencia distinta de 0, igual que las demás dimensiones de Nulls. Un campo que no se puede leer no tumba el criterio: se avisa y la lectura queda marcada como incompleta.
+- **JSON:** cada campo nuevo es un ítem más del servidor (`items`, con `dimension` = nombre del campo), así que el backend y el modal «Por qué salió» lo muestran sin cambios. La `regla` y el `motivo` dicen cuántas dimensiones se revisaron.
+- **Implementación:** `inventario_autos/nulos/mod.rs` (`nulos`, `leer_campo`, `CampoAdicional`) y `main::criterio_de_nulos_de_inventario`.
+- **Límite a tener en cuenta:** Formato de datos lee todas las filas del periodo; Nulls solo las de existencia distinta de 0. Un `*NA` en un grupo con existencia 0 baja Formato de datos pero no Nulls.
+- **Pruebas:** nuevas en `nulos`: `*NA` en un campo de fecha baja al servidor aunque las seis dimensiones estén bien, fecha válida deja 10, VIN nulo baja, y el campo de otro servidor no afecta. **No se compiló ni se ejecutó** (no se corrió `cargo test` ni el evaluador).
+- **No cambia:** Venta Autos y Venta Servicio y Refacciones (sus Nulls siguen con sus dimensiones de antes).

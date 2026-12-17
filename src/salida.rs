@@ -572,6 +572,48 @@ mod pruebas {
 }
 
 /// Arma el bloque del cubo con sus criterios.
+/// Quita los decimales cero de las calificaciones dentro de una nota: «sacó 5.00» pasa a «sacó 5»; «sacó 8.50» pasa a
+/// «sacó 8.5»; «sacó 8.33» se queda igual. Aplica a «sacó» y «obtuvo», tanto en las notas del agente como en las
+/// reescritas por Claude Code.
+pub fn normalizar_calificaciones(nota: &str) -> String {
+    const MARCAS: [&str; 2] = ["sacó ", "obtuvo "];
+    let mut resultado = String::with_capacity(nota.len());
+    let mut resto = nota;
+    loop {
+        let siguiente = MARCAS
+            .iter()
+            .filter_map(|marca| resto.find(marca).map(|indice| (indice, marca.len())))
+            .min_by_key(|(indice, _)| *indice);
+        let Some((indice, largo)) = siguiente else {
+            resultado.push_str(resto);
+            return resultado;
+        };
+        let corte = indice + largo;
+        resultado.push_str(&resto[..corte]);
+        let despues = &resto[corte..];
+        // Un número son dígitos, y un punto solo cuenta si va seguido de dígitos (así «sacó 5.» conserva su punto).
+        let enteros = despues.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let mut largo = enteros;
+        if enteros > 0 && despues[enteros..].starts_with('.') {
+            let decimales = despues[enteros + 1..].bytes().take_while(|b| b.is_ascii_digit()).count();
+            if decimales > 0 {
+                largo = enteros + 1 + decimales;
+            }
+        }
+        resultado.push_str(&sin_ceros(&despues[..largo]));
+        resto = &despues[largo..];
+    }
+}
+
+/// «5.00» → «5»; «8.50» → «8.5»; «8.33» y «5» no cambian.
+fn sin_ceros(numero: &str) -> String {
+    let Some((entero, decimal)) = numero.split_once('.') else {
+        return numero.to_string();
+    };
+    let decimal = decimal.trim_end_matches('0');
+    if decimal.is_empty() { entero.to_string() } else { format!("{entero}.{decimal}") }
+}
+
 pub fn cubo(
     nombre: &str,
     hoy: NaiveDate,
@@ -579,6 +621,16 @@ pub fn cubo(
     criterios: Vec<CriterioDelArchivo>,
 ) -> CuboDelArchivo {
     let tiempo_ms_total: u128 = criterios.iter().filter_map(|c| c.tiempo_ms).sum();
+    let mut criterios = criterios;
+    for criterio in criterios.iter_mut() {
+        for dms in criterio.dms.iter_mut() {
+            for servidor in dms.servidores.iter_mut() {
+                if let Some(nota) = servidor.nota.as_mut() {
+                    *nota = normalizar_calificaciones(nota.as_str());
+                }
+            }
+        }
+    }
     CuboDelArchivo {
         nombre: nombre.to_string(),
         dia_evaluado: formato_dia(hoy),
@@ -1067,5 +1119,28 @@ mod pruebas_de_tiempo {
         assert_eq!(formato_de_tiempo(Duration::from_secs(0)), "0 s (00:00:00)");
         assert_eq!(formato_de_tiempo(Duration::from_secs(312)), "312 s (00:05:12)");
         assert_eq!(formato_de_tiempo(Duration::from_secs(3725)), "3725 s (01:02:05)");
+    }
+}
+
+#[cfg(test)]
+mod pruebas_de_calificaciones {
+    use super::normalizar_calificaciones;
+
+    #[test]
+    fn quita_los_decimales_cero_de_las_calificaciones_de_las_notas() {
+        assert_eq!(normalizar_calificaciones("El servidor X sacó 5.00 porque falla."), "El servidor X sacó 5 porque falla.");
+        assert_eq!(normalizar_calificaciones("obtuvo 10.00 porque cumple."), "obtuvo 10 porque cumple.");
+        assert_eq!(normalizar_calificaciones("sacó 8.50: ok"), "sacó 8.5: ok");
+    }
+
+    #[test]
+    fn las_calificaciones_con_decimales_reales_no_cambian() {
+        assert_eq!(normalizar_calificaciones("sacó 8.33 y luego 6.7"), "sacó 8.33 y luego 6.7");
+    }
+
+    #[test]
+    fn el_punto_final_y_las_fechas_no_se_tocan() {
+        assert_eq!(normalizar_calificaciones("El servidor X sacó 5."), "El servidor X sacó 5.");
+        assert_eq!(normalizar_calificaciones("Al día 2026/12/15 y sacó 7."), "Al día 2026/12/15 y sacó 7.");
     }
 }
