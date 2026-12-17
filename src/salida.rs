@@ -834,6 +834,50 @@ pub fn criterio_de_informacion_de_refacciones(
     }
 }
 
+/// Criterio «Homologación» de Objetivos Autos: examen por DMS (2.1 Compañía y Sucursal, 2.2 Tipo de venta). La nota de
+/// cada servidor dice cómo le fue en sus propias filas.
+pub fn criterio_de_homologacion_de_objetivo(
+    veredicto: &crate::objetivo_autos::homologacion::Veredicto,
+) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: "Homologación".to_string(),
+        regla: crate::objetivo_autos::homologacion::REGLA_TEXTO.to_string(),
+        calificacion: veredicto.calificacion,
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.examen.as_ref().map(|e| e.calificacion),
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        nota: servidor.examen.as_ref().map(|e| e.motivo.clone()),
+                        ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.examen.as_ref().map(|e| e.calificacion))
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Criterio sin calificación porque el cubo no trae lo que pide: «No aplica» con su motivo (sin DMS ni servidores).
+pub fn criterio_no_aplica(criterio: &str, regla: &str, motivo: &str) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: criterio.to_string(),
+        regla: regla.to_string(),
+        calificacion: None,
+        motivo: format!("No aplica: {motivo}."),
+        dms: Vec::new(),
+    }
+}
+
 /// Criterio «Información duplicada» de Venta Servicio y Refacciones.
 pub fn criterio_de_duplicados_de_servicio(
     veredicto: &crate::venta_servicio_refacciones::informacion_duplicada::Veredicto,
@@ -1137,6 +1181,7 @@ pub const CARPETA_DE_INVENTARIO_AUTOS: [&str; 2] = ["evaluaciones", "inventario 
 
 /// Carpeta de salida de Inventario Refacciones.
 pub const CARPETA_DE_INVENTARIO_REFACCIONES: [&str; 2] = ["evaluaciones", "inventario refacciones"];
+pub const CARPETA_DE_OBJETIVO_AUTOS: [&str; 2] = ["evaluaciones", "objetivos autos"];
 
 /// Escribe `<CLIENTE>.json` en la carpeta indicada y devuelve su ruta.
 pub fn guardar_en(carpeta: &[&str], cliente: &str, archivo: &ArchivoDelCliente) -> Result<PathBuf, String> {

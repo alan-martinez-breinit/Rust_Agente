@@ -38,6 +38,10 @@ pub const INDICADOR_DE_EXISTENCIA: &str = "uds-existencia";
 pub const SLUG_DEL_CUBO_DE_INVENTARIO_REFACCIONES: &str = "inventario-refacciones";
 /// Indicador de existencia del cubo Inventario Refacciones (a diferencia de Inventario Autos, no lleva «uds-»).
 pub const INDICADOR_DE_EXISTENCIA_DE_REFACCIONES: &str = "existencia";
+/// Cubo «Objetivos Autos» (clave 30004 en Plasencia II).
+pub const SLUG_DEL_CUBO_DE_OBJETIVO_AUTOS: &str = "objetivos-autos";
+/// Indicador de unidades del objetivo al día del cubo «Objetivos Autos» (`obj-vta-uds-al-dia`).
+pub const INDICADOR_DE_OBJETIVO_UDS: &str = "obj-vta-uds-al-dia";
 /// Indicador de Venta ($) del cubo de servicio y refacciones.
 pub const INDICADOR_DE_VENTA: &str = "venta";
 /// Dimensión de fecha (el `dia`).

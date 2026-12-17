@@ -172,6 +172,29 @@ pub fn nulos_de(
     cubo: &str,
     dms_de: &BTreeMap<String, String>,
 ) -> Veredicto {
+    nulos_de_con_regla(
+        filas,
+        dimensiones,
+        campos,
+        cubo,
+        dms_de,
+        &|_, valor| problema(valor),
+        ("nulos, *NA o vacíos", "nulos, *NA ni vacíos"),
+    )
+}
+
+/// Igual que [`nulos_de`], pero con la regla de qué valor falla: `problema_de(nombre del campo, valor)` devuelve el valor
+/// que incumple o `None` si cumple. `textos` son las frases de las notas: (lo que falla, lo que no tiene el que cumple).
+/// Objetivos Autos la usa para su Formateo de datos (todo o nada por servidor).
+pub fn nulos_de_con_regla(
+    filas: &[Vec<Option<String>>],
+    dimensiones: &[(&str, &str)],
+    campos: &[CampoAdicional],
+    cubo: &str,
+    dms_de: &BTreeMap<String, String>,
+    problema_de: &dyn Fn(&str, Option<&str>) -> Option<String>,
+    textos: (&str, &str),
+) -> Veredicto {
     if filas.is_empty() && campos.iter().all(|campo| campo.filas.is_empty()) {
         return Veredicto {
             calificacion: 0.0,
@@ -217,7 +240,7 @@ pub fn nulos_de(
                 let problemas: Vec<Hallazgo> = filas_del_servidor
                     .iter()
                     .filter_map(|fila| {
-                        let valor = problema(celda(fila, posicion + 1))?;
+                        let valor = problema_de(nombre, celda(fila, posicion + 1))?;
                         Some(Hallazgo {
                             valor,
                             contexto: String::new(),
@@ -233,7 +256,7 @@ pub fn nulos_de(
             let problemas: Vec<Hallazgo> = del_servidor
                 .iter()
                 .filter_map(|fila| {
-                    let valor = problema(fila.valor.as_deref())?;
+                    let valor = problema_de(&campo.nombre, fila.valor.as_deref())?;
                     Some(Hallazgo { valor, contexto: String::new(), unidades: Some(fila.unidades) })
                 })
                 .collect();
@@ -248,7 +271,7 @@ pub fn nulos_de(
         };
         let cumplen = items.iter().filter(|item| item.cumple).count();
         let calificacion = if cumplen == items.len() { CALIFICACION_MAXIMA } else { CALIFICACION_CON_FALLA };
-        let nota = nota_del_servidor(&servidor, calificacion, &items);
+        let nota = nota_del_servidor(&servidor, calificacion, &items, textos);
         let dms = dms_de_servidor(dms_de, &servidor);
         por_dms.entry(dms).or_default().push(ServidorNulls {
             servidor,
@@ -279,13 +302,14 @@ pub fn nulos_de(
         .flat_map(|d| d.servidores.iter())
         .filter(|s| s.items.iter().any(|item| !item.cumple))
         .count();
+    let (falla, sin_falla) = textos;
     let motivo = if con_falla == 0 {
         format!(
-            "Los {total} servidores no tienen nulos, *NA ni vacíos en las {} dimensiones.",
+            "Los {total} servidores no tienen {sin_falla} en las {} dimensiones.",
             dimensiones.len() + campos.len()
         )
     } else {
-        format!("{con_falla} de {total} servidores tienen nulos, *NA o vacíos.")
+        format!("{con_falla} de {total} servidores tienen {falla}.")
     };
 
     Veredicto {
@@ -306,15 +330,16 @@ pub fn dms_de_servidor(dms_de: &BTreeMap<String, String>, servidor: &str) -> Str
 }
 
 /// Nota del servidor: qué dimensión falla, con qué valor y en cuántas filas.
-fn nota_del_servidor(servidor: &str, calificacion: f64, items: &[ItemDeHomologacion]) -> String {
+fn nota_del_servidor(servidor: &str, calificacion: f64, items: &[ItemDeHomologacion], textos: (&str, &str)) -> String {
+    let (falla, sin_falla) = textos;
     let detalle = detalle_de_dimensiones(items);
     if detalle.is_empty() {
         format!(
-            "El servidor {servidor} sacó {calificacion:.2}: ninguna de sus {} dimensiones tiene nulos, *NA ni vacíos.",
+            "El servidor {servidor} sacó {calificacion:.2}: ninguna de sus {} dimensiones tiene {sin_falla}.",
             items.len()
         )
     } else {
-        format!("El servidor {servidor} sacó {calificacion:.2} porque tiene nulos, *NA o vacíos en: {detalle}.")
+        format!("El servidor {servidor} sacó {calificacion:.2} porque tiene {falla} en: {detalle}.")
     }
 }
 

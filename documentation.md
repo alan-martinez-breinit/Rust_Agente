@@ -497,4 +497,51 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Código:** `inventario_refacciones/informacion_actualizada/` (reescrito; antes era una copia de Venta Autos sin conectar). La función `escalon_de_ultima_fecha` se sacó de `inventario_autos::informacion_actualizada` para compartirla; Inventario Autos no cambia de resultado.
 - **Lectura:** cada campo se lee por separado (servidor + fecha, indicador `existencia`, último año) y con `leer_filtrada_con_indicador`. Sin notas redactadas por Claude Code: el texto es fijo.
 - **Pruebas:** 7 en el módulo nuevo (al día, campo vacío, hace dos meses, peor de tres, DMS y cubo, sin movimientos, unión por campo). **No se compiló ni se ejecutó.**
+
+## 44. Objetivos Autos: homologación (Compañía, Sucursal y Tipo de venta)
+
+- **Fecha:** 2026-12-17 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Cubo:** `objetivos-autos` (clave 30004 en Plasencia II; «Objetivos Autos»). Dimensiones usadas: servidor, `companias`, `sucursal` y `tipo-de-venta`. Indicador de lectura: `obj-vta-uds-al-dia` (Obj Vta Uds al Dia). Los nombres se tomaron del esquema de Plasencia II (solo lectura); otros clientes pueden variar.
+- **Regla (skill `Objetivos_Autos/2-homologacion` y la global):** examen de 10 puntos **por DMS**; el cubo promedia sus DMS. Se excluyen primero las filas con Tipo de venta «Intercambio».
+  - **2.1 Compañía y Sucursal llenas con sus subatributos** (5 puntos, 2.5 cada una): gana su mitad si ninguna fila tiene vacío, nulo, «NULL» o «NA»; si falla, la pierde. Subatributos = mismas dimensiones (igual que en Inventario Autos).
+  - **2.2 Tipo de venta solo Flotilla o Menudeo** (5 puntos): gana 5 × (valores válidos / valores distintos), contando vacío y «NA» como valores distintos.
+  - Calificación = suma redondeada al entero más cercano (la mitad sube).
+- **Decisiones sin confirmar:**
+  - El DMS se califica sobre **todas** sus filas, no como promedio de servidores (la skill dice «cada DMS es una evaluación aparte»). Cada servidor recibe su propio examen solo como detalle.
+  - El cubo promedia los DMS con nota; un DMS sin filas que evaluar (todo Intercambio) queda sin nota.
+  - El nombre del criterio es «Homologación» y el cubo se manda al backend como «Objetivos Autos» (ver §47).
+- **Código:** `src/objetivo_autos/homologacion/` (examen puro + lectura), `artus.rs` (slug e indicador), `salida::criterio_de_homologacion_de_objetivo` y `CARPETA_DE_OBJETIVO_AUTOS`, y `main::evaluar_objetivo_autos` con `CUBOS=objetivos-autos`. Solo corre si el cubo se pide con `CUBOS`.
+- **Pruebas:** 7 en `objetivo_autos::homologacion` (todo bien, compañía vacía con redondeo, tipo con valor no válido, NA como valor, Intercambio excluido, DMS sin nota, promedio de DMS). **No se compiló ni se ejecutó.**
+
+## 45. Objetivos Autos: información duplicada (no aplica)
+
+- **Fecha:** 2026-12-17 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Regla de la skill:** ningún VIN tiene un valor mayor a 1 en Unidades Vendidas.
+- **Resultado:** **No aplica**, sin calificación y sin DMS, con el motivo «el cubo «Objetivos Autos» no trae VIN ni Unidades Vendidas». El esquema de Plasencia II (solo lectura) no tiene VIN ni un indicador de unidades vendidas: sus indicadores son metas (`obj-vta-uds-al-dia`, `obj-vta-al-dia`, etc.). La skill global dice que no se adivine el identificador.
+- **Código:** `src/objetivo_autos/informacion_duplicada/` (motivo y regla), `salida::criterio_no_aplica` y el bloque en `main::evaluar_objetivo_autos`.
+- **Pendiente:** si algún cliente trae VIN y Unidades Vendidas, habrá que implementar la regla de la skill global (venta neta por VIN y sucursal, 10 × (1 − duplicados / reales) con tope de 9). **No se compiló ni se ejecutó.**
+
+## 46. Objetivos Autos: Nulls o *NA (todas las dimensiones) y Formateo de datos default
+
+- **Fecha:** 2026-12-17 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Nulls o *NA:** la skill del cubo lista 4 dimensiones (Compañía, Sucursal, Nuevo / Usado, Marca Sucursal), pero se aplica la regla pedida para todos los cubos: el criterio revisa **todas las dimensiones que usan los criterios del cubo**. Son todas las del esquema menos el servidor y las de tiempo (Día, Mes, Año, Nombre Mes, Nombre Largo Mes): además de las 4, Tipo de venta, Tipo de vehículo, Vendedor, Fuente venta, Ciudad sucursal, Director marca, Tipo agencia y Orden sucursal (según el esquema de cada cliente). Ninguna debe traer nulo, vacío, «NULL» ni `*NA`. Código: `objetivo_autos/nulos`.
+- **Formateo de datos default** (skill 6): 6.1 las demás dimensiones (todas menos Compañía, Sucursal y Tipo de venta) no pueden venir nulas ni en blanco (lo vacío es «NA»; el `*NA` es de Nulls); 6.2 Tipo de venta obligatorio (ni vacío ni «NA»). Sin fechas por omisión en este cubo. Código: `objetivo_autos/formateo_default`. El criterio se llama «Formato de datos» en el JSON.
+- **Lectura compartida:** las dos calificaciones usan una sola lectura (una consulta por dimensión: servidor + dimensión, indicador `obj-vta-uds-al-dia`, mes en curso). Se omiten las filas con valor 0 en el indicador (así lee `leer_campo_con_indicador`); la skill dice «no excluyas nada», así que si hay *NA solo en filas con objetivo 0 no se verían.
+- **Calificación:** todo o nada por servidor (10 / 5), DMS y cubo promedian, igual que Inventario Autos. La skill propone 10 × (1 − afectados / revisados) por DMS; no se usó para ser consistente con los demás cubos. Confirmado por el usuario (2026-12-17): todo o nada.
+- **Cambio compartido:** `inventario_autos::nulos::nulos_de_con_regla` (regla de qué valor falla y textos de las notas); `nulos_de` la llama con la regla de siempre, así que Inventario no cambia.
+- **Código viejo sin conectar:** `objetivo_autos/formato_datos` es una copia de la regla de fechas de Venta Autos y no corresponde a este cubo; no se usa.
+- **Pruebas:** 3 en `objetivo_autos::nulos` y 5 en `objetivo_autos::formateo_default`. **No se compiló ni se ejecutó.**
+
+## 47. Objetivos Autos: envío al backend
+
+- **Fecha:** 2026-12-17 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Qué se hizo:** `evaluar_objetivo_autos` ya llamaba a `enviar_al_backend`; faltaba que el nombre coincidiera con el del backend. El frontend (`EVALUATED_CUBES` y `CRITERIA_OF_CUBE` de ProyectoIADCA) usa **«Objetivos Autos»** en plural, así que el cubo se manda con ese nombre (antes iba «Objetivo Autos»). La carpeta del JSON local es ahora `evaluaciones/objetivos autos/`.
+- **Qué acepta el backend:** el cubo es texto libre, sin lista cerrada (`save_agent_evaluation_use_case.py`). Los criterios se ubican en su columna por nombre normalizado: «Homologación» → `homologation`, «Nulls, NA o vacíos» → `nulls_or_na`, «Formato de datos» → `data_format`. No hace falta cambiar el backend.
+- **Criterios que llegan:** Homologación, Nulls o *NA y Formato de datos. «Información duplicada» es «No aplica» (sin calificación) y `cubo_para_enviar` la quita antes de mandar, porque el backend exige un número en cada criterio.
+- **Lo que falta para completar el cubo en el frontend:** `CRITERIA_OF_CUBE` espera 5 criterios en «objetivos autos» (información actualizada, homologación, información duplicada, nulls o NA y formato de datos). Hoy llegan 3: falta **Información actualizada**, y Información duplicada queda sin nota por no aplicar.
+- **Cómo probar sin tocar el backend:** `ENVIAR_EVALUACIONES=no`. **No se compiló ni se ejecutó.**
 - **Pruebas:** las de `venta_autos::prefijos_claves` cubren la regla; no hay pruebas nuevas para el módulo de Refacciones. **No se compiló ni se ejecutó.**
