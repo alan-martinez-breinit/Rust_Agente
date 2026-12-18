@@ -73,6 +73,7 @@ pub struct Veredicto {
 }
 
 /// Califica «información actualizada» por servidor, DMS y cubo, sin servidores sin información.
+#[allow(dead_code)]
 pub fn informacion_actualizada(observados: &[ServidorObservado], fecha_esperada: NaiveDate) -> Veredicto {
     informacion_actualizada_con_sin_informacion(observados, &[], fecha_esperada)
 }

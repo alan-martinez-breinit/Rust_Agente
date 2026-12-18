@@ -48,6 +48,7 @@ const SIN_DMS: &str = "(sin DMS)";
 
 /// Lee Venta ($) por servidor y por cada dimensión de [`DIMENSIONES`], solo filas con venta distinta de 0; la venta
 /// va como texto al final de cada fila. Devuelve también si la lectura quedó completa.
+#[allow(dead_code)]
 pub async fn filas(
     http: &Client,
     direccion_api: &str,
@@ -230,6 +231,7 @@ pub fn nulls_por_dimension(lecturas: &[LecturaDeDimension], dms_de: &BTreeMap<St
 
 /// Califica nulos, NA o vacíos por servidor, DMS y cubo. Cada fila trae el servidor, un valor por dimensión de
 /// [`DIMENSIONES`] y, al final, la venta.
+#[allow(dead_code)]
 pub fn nulls_na_vacios(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, String>) -> Veredicto {
     if filas.is_empty() {
         return Veredicto {

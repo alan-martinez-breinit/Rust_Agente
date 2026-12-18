@@ -65,6 +65,7 @@ pub fn dimensiones_disponibles(del_cubo: &[String]) -> (Vec<(&'static str, &'sta
 /// Lee Venta ($) por servidor y por cada dimensión indicada (en ese orden), entre `desde` y `hasta`.
 /// Devuelve solo las filas con venta distinta de 0, cada una con su venta como texto al final, y si la lectura
 /// quedó completa. Un valor vacío o nulo llega como `None`.
+#[allow(dead_code)]
 pub async fn filas(
     http: &Client,
     direccion_api: &str,
@@ -109,6 +110,7 @@ pub async fn filas_de_dimensiones(
 
 /// Califica homologación por servidor, DMS y cubo. Cada fila trae el servidor, un valor por dimensión de
 /// [`DIMENSIONES`] y, al final, la venta.
+#[allow(dead_code)]
 pub fn homologacion(filas: &[Vec<Option<String>>], dms_de: &BTreeMap<String, String>) -> Veredicto {
     homologacion_con_dimensiones(filas, &DIMENSIONES, &[], dms_de)
 }

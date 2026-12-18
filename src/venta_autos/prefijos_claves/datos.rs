@@ -83,6 +83,7 @@ impl Vista {
 }
 
 /// Dimensiones que se piden, en este orden: servidor y la dimensión de la clave.
+#[allow(dead_code)]
 pub fn dimensiones(dimension_de_servidor: &str) -> [String; 2] {
     [dimension_de_servidor.to_string(), DIMENSION_DE_CLIENTES.to_string()]
 }

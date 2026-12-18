@@ -90,6 +90,7 @@ pub struct Veredicto {
 
 /// Lee el indicador por servidor, compañía, sucursal, folio de orden y folio de factura entre `desde` y `hasta`,
 /// y si la lectura quedó completa. Enumera primero los servidores con datos en el periodo.
+#[allow(dead_code)]
 pub async fn filas(
     http: &Client,
     direccion_api: &str,
