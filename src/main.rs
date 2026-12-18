@@ -8,6 +8,7 @@ mod calendario;
 mod redaccion;
 mod cxc;
 mod finanzas;
+mod informacion_fin_op;
 mod inventario_autos;
 mod inventario_refacciones;
 mod lealtad_predictivo;
@@ -66,7 +67,9 @@ async fn main() {
         .build()
         .expect("no se pudo construir el cliente HTTP");
 
-    let clientes = seleccionar_clientes(auth::credenciales_desde_el_entorno());
+    let mut clientes = seleccionar_clientes(auth::credenciales_desde_el_entorno());
+    // Orden alfabético por identificador (ACASA, ADC, AUTOPOLIS…).
+    clientes.sort_by_key(|cliente| cliente.identificador.to_uppercase());
     if clientes.is_empty() {
         eprintln!("No hay clientes CLIENTE_* completos en el .env (ni coinciden con SOLO_CLIENTES).");
         std::process::exit(1);
@@ -89,39 +92,78 @@ async fn main() {
     let cubos = cubos_a_evaluar();
     println!("Cubos a evaluar: {}\n", cubos.iter().cloned().collect::<Vec<_>>().join(", "));
 
-    for cliente in &clientes {
-        println!("== {} ==", cliente.identificador);
-        if cubos.contains(CUBO_VENTA_AUTOS) {
-            if let Err(error) = evaluar_cliente(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
-                println!("  ERROR: {error}");
-            }
+    // Cubo por cubo, en el orden de `ORDEN_DE_CUBOS`; dentro de cada cubo, los clientes en orden alfabético. Así ACASA
+    // termina el cubo 1, sigue ADC con el cubo 1 y así hasta el último cliente; después empieza el cubo 2 con ACASA.
+    for cubo in ORDEN_DE_CUBOS {
+        if !cubos.contains(cubo) {
+            continue;
         }
-        if cubos.contains(CUBO_VENTA_SERVICIO) {
-            if let Err(error) = evaluar_servicio_y_refacciones(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
-                println!("  ERROR (Venta Servicio y Refacciones): {error}");
-            }
+        println!("######## {} ########", nombre_del_cubo_para_pantalla(cubo));
+        for cliente in &clientes {
+            println!("== {} · {} ==", cliente.identificador, nombre_del_cubo_para_pantalla(cubo));
+            evaluar_un_cubo(cubo, &http, backend.as_ref(), cliente, hoy, fecha_esperada).await;
+            println!();
         }
-        if cubos.contains(CUBO_INVENTARIO_AUTOS) {
-            if let Err(error) = evaluar_inventario_autos(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
-                println!("  ERROR (Inventario Autos): {error}");
-            }
+    }
+}
+
+/// Evalúa un cubo de un cliente; un error se imprime y no detiene la corrida.
+async fn evaluar_un_cubo(
+    cubo: &str,
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) {
+    let resultado = match cubo {
+        CUBO_OBJETIVO_AUTOS => evaluar_objetivo_autos(http, backend, cliente, hoy, fecha_esperada).await,
+        CUBO_OBJETIVO_SERVICIO => evaluar_objetivo_servicio(http, backend, cliente, hoy, fecha_esperada).await,
+        CUBO_INVENTARIO_AUTOS => evaluar_inventario_autos(http, backend, cliente, hoy, fecha_esperada).await,
+        CUBO_INVENTARIO_REFACCIONES => evaluar_inventario_refacciones(http, backend, cliente, hoy, fecha_esperada).await,
+        CUBO_VENTA_AUTOS => evaluar_cliente(http, backend, cliente, hoy, fecha_esperada).await,
+        CUBO_CXC => evaluar_cxc(http, backend, cliente, hoy, fecha_esperada).await,
+        CUBO_VENTA_VS_INVENTARIO => {
+            println!("  Venta vs inventario todavía no está implementado; se omite.");
+            Ok(())
         }
-        if cubos.contains(CUBO_INVENTARIO_REFACCIONES) {
-            if let Err(error) = evaluar_inventario_refacciones(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
-                println!("  ERROR (Inventario Refacciones): {error}");
-            }
-        }
-        if cubos.contains(CUBO_OBJETIVO_AUTOS) {
-            if let Err(error) = evaluar_objetivo_autos(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
-                println!("  ERROR (Objetivos Autos): {error}");
-            }
-        }
-        if cubos.contains(CUBO_OBJETIVO_SERVICIO) {
-            if let Err(error) = evaluar_objetivo_servicio(&http, backend.as_ref(), cliente, hoy, fecha_esperada).await {
-                println!("  ERROR (Objetivos Servicio): {error}");
-            }
-        }
-        println!();
+        CUBO_LEALTAD_PREDICTIVO => evaluar_lealtad_predictivo(http, backend, cliente, hoy, fecha_esperada).await,
+        CUBO_VENTA_SERVICIO => evaluar_servicio_y_refacciones(http, backend, cliente, hoy, fecha_esperada).await,
+        CUBO_FINANZAS => evaluar_finanzas(http, backend, cliente, hoy, fecha_esperada).await,
+        otro => Err(format!("cubo desconocido: {otro}")),
+    };
+    if let Err(error) = resultado {
+        println!("  ERROR ({}): {error}", nombre_del_cubo_para_pantalla(cubo));
+    }
+}
+
+/// El orden en que corren los cubos con `cargo run`.
+const ORDEN_DE_CUBOS: [&str; 10] = [
+    CUBO_OBJETIVO_AUTOS,
+    CUBO_OBJETIVO_SERVICIO,
+    CUBO_INVENTARIO_AUTOS,
+    CUBO_INVENTARIO_REFACCIONES,
+    CUBO_VENTA_AUTOS,
+    CUBO_CXC,
+    CUBO_VENTA_VS_INVENTARIO,
+    CUBO_LEALTAD_PREDICTIVO,
+    CUBO_VENTA_SERVICIO,
+    CUBO_FINANZAS,
+];
+
+fn nombre_del_cubo_para_pantalla(cubo: &str) -> &str {
+    match cubo {
+        CUBO_OBJETIVO_AUTOS => "Objetivos Autos",
+        CUBO_OBJETIVO_SERVICIO => "Objetivos Servicio",
+        CUBO_INVENTARIO_AUTOS => "Inventario Autos",
+        CUBO_INVENTARIO_REFACCIONES => "Inventario Refacciones",
+        CUBO_VENTA_AUTOS => "Venta Autos",
+        CUBO_CXC => "CxC",
+        CUBO_VENTA_VS_INVENTARIO => "Venta vs inventario",
+        CUBO_LEALTAD_PREDICTIVO => "Lealtad Predictivo",
+        CUBO_VENTA_SERVICIO => "Venta Servicio y Refacciones",
+        CUBO_FINANZAS => "Finanzas",
+        otro => otro,
     }
 }
 
@@ -131,9 +173,13 @@ const CUBO_INVENTARIO_AUTOS: &str = "inventario-autos";
 const CUBO_INVENTARIO_REFACCIONES: &str = "inventario-refacciones";
 const CUBO_OBJETIVO_AUTOS: &str = "objetivos-autos";
 const CUBO_OBJETIVO_SERVICIO: &str = "objetivos-servicio";
+const CUBO_LEALTAD_PREDICTIVO: &str = "lealtad-predictivo";
+const CUBO_CXC: &str = "cxc";
+const CUBO_VENTA_VS_INVENTARIO: &str = "venta-vs-inventario";
+const CUBO_FINANZAS: &str = "finanzas";
 
 /// `CUBOS=inventario-autos` (o `CUBOS=venta-autos,inventario-refacciones`, o `CUBOS=todos`) elige qué cubos se evalúan. Sin la
-/// variable corren Venta Autos y Venta Servicio y Refacciones.
+/// variable corren todos, en el orden de `ORDEN_DE_CUBOS`.
 fn cubos_a_evaluar() -> BTreeSet<String> {
     let conocidos = [
         CUBO_VENTA_AUTOS,
@@ -142,6 +188,10 @@ fn cubos_a_evaluar() -> BTreeSet<String> {
         CUBO_INVENTARIO_REFACCIONES,
         CUBO_OBJETIVO_AUTOS,
         CUBO_OBJETIVO_SERVICIO,
+        CUBO_LEALTAD_PREDICTIVO,
+        CUBO_CXC,
+        CUBO_VENTA_VS_INVENTARIO,
+        CUBO_FINANZAS,
     ];
     let pedidos: BTreeSet<String> = env::var("CUBOS")
         .unwrap_or_default()
@@ -150,7 +200,7 @@ fn cubos_a_evaluar() -> BTreeSet<String> {
         .filter(|cubo| !cubo.is_empty())
         .collect();
     if pedidos.is_empty() {
-        return [CUBO_VENTA_AUTOS, CUBO_VENTA_SERVICIO].iter().map(|cubo| cubo.to_string()).collect();
+        return conocidos.iter().map(|cubo| cubo.to_string()).collect();
     }
     if pedidos.contains("todos") {
         return conocidos.iter().map(|cubo| cubo.to_string()).collect();
@@ -1599,6 +1649,22 @@ async fn evaluar_objetivo_autos(
     let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
 
     let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
+    if let Some(criterio) = criterio_de_fin_op(
+        http,
+        cliente,
+        &token,
+        "Objetivos Autos",
+        esquema.clave,
+        esquema.dimensiones.iter().any(|d| d == artus::DIMENSION_DE_FIN_DE_OP),
+        indicador,
+        &dimension,
+        &dms_de,
+        hoy,
+    )
+    .await
+    {
+        criterios.push(criterio);
+    }
     match objetivo_autos::homologacion::filas(
         http,
         &cliente.direccion_api,
@@ -1754,9 +1820,72 @@ async fn evaluar_objetivo_autos(
     Ok(())
 }
 
-/// Evalúa el cubo «Objetivos Servicio» de un cliente: Homologación (Compañía y Sucursal llenas), Nulls o *NA y Formato de
-/// datos sobre todas las dimensiones de texto, e Información duplicada como «No aplica» (ver `objetivo_servicios`).
-/// Información actualizada no está conectada.
+/// «Información actualizada» de un cubo de Objetivos o de Lealtad Predictivo: la FechaFinOP (`fec-finop`) de cada servidor
+/// debe ser la del día actual (ver `informacion_fin_op`). Lee de Artus con las credenciales del cliente. `None` si el cubo
+/// no trae `fec-finop` o la lectura falla: se avisa y el criterio no se manda.
+#[allow(clippy::too_many_arguments)]
+async fn criterio_de_fin_op(
+    http: &Client,
+    cliente: &Credenciales,
+    token: &str,
+    nombre_del_cubo: &str,
+    clave_del_cubo: i64,
+    tiene_fin_op: bool,
+    indicador: &str,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+    hoy: NaiveDate,
+) -> Option<CriterioDelArchivo> {
+    if !tiene_fin_op {
+        println!(
+            "  Información actualizada ({nombre_del_cubo}): el cubo no trae {}; no se califica.",
+            artus::DIMENSION_DE_FIN_DE_OP
+        );
+        return None;
+    }
+    let peticiones_antes = red::peticiones();
+    let (filas, completa) = match informacion_fin_op::leer(
+        http,
+        &cliente.direccion_api,
+        token,
+        clave_del_cubo,
+        indicador,
+        dimension_de_servidor,
+        hoy,
+    )
+    .await
+    {
+        Ok(lectura) => lectura,
+        Err(error) => {
+            println!("  Información actualizada ({nombre_del_cubo}): no se pudo leer FechaFinOP: {error}");
+            return None;
+        }
+    };
+    avisar_si_incompleta("FechaFinOP", completa);
+    let veredicto = informacion_fin_op::informacion_actualizada(&filas, dms_de, hoy);
+    println!(
+        "  Información actualizada ({nombre_del_cubo}, FechaFinOP, {} filas, {} peticiones): {} · {}",
+        filas.len(),
+        red::peticiones() - peticiones_antes,
+        nota_o_sin_nota(veredicto.calificacion),
+        veredicto.motivo
+    );
+    for dms in &veredicto.dms {
+        println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.calificacion));
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.0} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    let mut criterio = salida::criterio_de_informacion_de_fin_op(&veredicto);
+    if !completa {
+        salida::marcar_lectura_incompleta(&mut criterio, "FechaFinOP");
+    }
+    Some(criterio)
+}
+
+/// Evalúa el cubo «Objetivos Servicio» de un cliente: Información actualizada (FechaFinOP de hoy), Homologación
+/// (Compañía y Sucursal llenas), Nulls o *NA y Formato de datos sobre todas las dimensiones de texto, e Información
+/// duplicada como «No aplica» (ver `objetivo_servicios`).
 async fn evaluar_objetivo_servicio(
     http: &Client,
     backend: Option<&SesionDelBackend>,
@@ -1798,6 +1927,22 @@ async fn evaluar_objetivo_servicio(
     let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
 
     let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
+    if let Some(criterio) = criterio_de_fin_op(
+        http,
+        cliente,
+        &token,
+        "Objetivos Servicio",
+        esquema.clave,
+        esquema.dimensiones.iter().any(|d| d == artus::DIMENSION_DE_FIN_DE_OP),
+        indicador,
+        &dimension,
+        &dms_de,
+        hoy,
+    )
+    .await
+    {
+        criterios.push(criterio);
+    }
     match objetivo_servicios::homologacion::filas(
         http,
         &cliente.direccion_api,
@@ -1944,6 +2089,851 @@ async fn evaluar_objetivo_servicio(
         cubo,
     };
     let ruta_del_archivo = salida::guardar_en(&salida::CARPETA_DE_OBJETIVO_SERVICIO, &cliente.identificador, &archivo)?;
+    println!(
+        "  Archivo guardado: {} ({} peticiones)",
+        ruta_del_archivo.display(),
+        red::peticiones() - peticiones_al_inicio
+    );
+    enviar_al_backend(http, backend, &archivo).await;
+    Ok(())
+}
+
+/// Evalúa el cubo «Lealtad Predictivo» de un cliente: Homologación (Compañía y Sucursal llenas), Nulls o *NA (Compañía,
+/// Sucursal, Marca Sucursal y Razón Próximo Servicio), Lealtad predictivo (los 4 tipos de razón de próximo servicio) y
+/// Prefijos en dimensiones claves (Clientes, como Venta Autos), más Información actualizada (FechaFinOP de hoy).
+async fn evaluar_lealtad_predictivo(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    let inicio = std::time::Instant::now();
+    artus::fijar_compania_del_cliente(&cliente.identificador);
+    let token = cliente.iniciar_sesion(http).await?;
+    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
+    let cubos = artus::extraer_cubos(&catalogo);
+    if !cubos.iter().any(|cubo| cubo.slug == artus::SLUG_DEL_CUBO_DE_LEALTAD_PREDICTIVO) {
+        println!("  No tiene el cubo \"Lealtad Predictivo\"; no hay nada que evaluar ahí.");
+        return Ok(());
+    }
+    println!("  Lealtad Predictivo:");
+    let Some(esquema) =
+        artus::esquema_del_cubo(http, &cliente.direccion_api, &token, artus::SLUG_DEL_CUBO_DE_LEALTAD_PREDICTIVO).await?
+    else {
+        return Err("el catálogo trae \"Lealtad Predictivo\" pero el esquema no responde con el cubo".into());
+    };
+    let dimension = esquema
+        .dimension_de_servidor()
+        .ok_or("el cubo de Lealtad Predictivo no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .to_string();
+    let faltan = artus::dimensiones_que_faltan(&objetivo_servicios::homologacion::DIMENSIONES, &esquema.dimensiones);
+    if !faltan.is_empty() {
+        return Err(format!("al cubo de Lealtad Predictivo le faltan: {}", faltan.join(", ")));
+    }
+    let indicador = artus::INDICADOR_DE_LEALTAD_PREDICTIVO;
+    if !esquema.indicadores.iter().any(|i| i == indicador) && !esquema.dimensiones.iter().any(|d| d == indicador) {
+        return Err(format!("al cubo de Lealtad Predictivo le falta el indicador \"{indicador}\""));
+    }
+    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
+
+    let peticiones_al_inicio = red::peticiones();
+    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+
+    let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
+
+    // Información actualizada: la FechaFinOP de cada servidor debe ser la del día actual.
+    if let Some(criterio) = criterio_de_fin_op(
+        http,
+        cliente,
+        &token,
+        "Lealtad Predictivo",
+        esquema.clave,
+        esquema.dimensiones.iter().any(|d| d == artus::DIMENSION_DE_FIN_DE_OP),
+        indicador,
+        &dimension,
+        &dms_de,
+        hoy,
+    )
+    .await
+    {
+        criterios.push(criterio);
+    }
+
+    // Homologación: el examen de Compañía y Sucursal llenas (el mismo de Objetivos Servicio).
+    match objetivo_servicios::homologacion::filas_con_indicador(
+        http,
+        &cliente.direccion_api,
+        &token,
+        esquema.clave,
+        indicador,
+        &dimension,
+        desde_mes,
+        hoy,
+    )
+    .await
+    {
+        Ok((filas, completa)) => {
+            let veredicto = objetivo_servicios::homologacion::homologacion_de("Lealtad Predictivo", &filas, &dms_de);
+            println!(
+                "  Homologación (Lealtad Predictivo, {} filas): {}",
+                filas.len(),
+                nota_o_sin_nota(veredicto.calificacion)
+            );
+            println!("  {}", veredicto.motivo);
+            for dms in &veredicto.dms {
+                println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.examen.as_ref().map(|e| e.calificacion)));
+                if let Some(examen) = &dms.examen {
+                    println!("      {}", examen.motivo);
+                }
+            }
+            let mut criterio = salida::criterio_de_homologacion_de_objetivo(&veredicto);
+            criterio.regla = objetivo_servicios::homologacion::REGLA_TEXTO.to_string();
+            if !completa {
+                salida::marcar_lectura_incompleta(&mut criterio, "homologación");
+            }
+            criterios.push(criterio);
+        }
+        Err(error) => println!("  Homologación (Lealtad Predictivo): {error}"),
+    }
+
+    // Nulls o *NA: Compañía, Sucursal, Marca Sucursal y Razón Próximo Servicio (las que el cubo trae). La lectura de la
+    // razón también sirve a «Lealtad predictivo».
+    let por_leer = lealtad_predictivo::nulos::dimensiones_a_revisar(&esquema.nombres_de_dimensiones, &dimension);
+    let peticiones_antes = red::peticiones();
+    let mut dimensiones_completas = true;
+    let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
+    for (slug, nombre) in &por_leer {
+        match inventario_autos::nulos::leer_campo_con_indicador(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            indicador,
+            &dimension,
+            slug,
+            nombre,
+            desde_mes,
+            hoy,
+        )
+        .await
+        {
+            Ok((campo, completo)) => {
+                if !completo {
+                    dimensiones_completas = false;
+                }
+                campos.push(campo);
+            }
+            Err(error) => {
+                dimensiones_completas = false;
+                println!("  Nulls (Lealtad Predictivo): no se pudo leer «{nombre}»: {error}");
+            }
+        }
+    }
+    println!(
+        "  Lealtad Predictivo › {} dimensiones leídas de {} ({} peticiones, desde {desde_mes}).",
+        campos.len(),
+        por_leer.len(),
+        red::peticiones() - peticiones_antes
+    );
+    if !por_leer.iter().any(|(slug, nombre)| {
+        backend::normalizar(slug) == "MARCASUCURSAL" || backend::normalizar(nombre) == "MARCASUCURSAL"
+    }) {
+        println!("  Aviso: el cubo de Lealtad Predictivo no trae la dimensión Marca Sucursal; no se revisa.");
+    }
+
+    let veredicto_nulos = lealtad_predictivo::nulos::nulos(&campos, &dms_de);
+    println!("  Nulls o *NA (Lealtad Predictivo): {:.2} / 10 · {}", veredicto_nulos.calificacion, veredicto_nulos.motivo);
+    for dms in &veredicto_nulos.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
+    criterio_nulos.regla = lealtad_predictivo::nulos::REGLA_TEXTO.to_string();
+    if !dimensiones_completas {
+        salida::marcar_lectura_incompleta(&mut criterio_nulos, "nulls");
+    }
+    criterios.push(criterio_nulos);
+
+    // Lealtad predictivo de todos los tipos: los 4 tipos de razón de próximo servicio, sobre la misma lectura de la razón.
+    let nombre_de_la_razon = por_leer
+        .iter()
+        .find(|(slug, _)| slug == lealtad_predictivo::nulos::DIMENSION_DE_RAZON)
+        .map(|(_, nombre)| nombre.clone());
+    match nombre_de_la_razon.and_then(|nombre| campos.iter().find(|campo| campo.nombre == nombre)) {
+        Some(campo_de_la_razon) => {
+            let veredicto = lealtad_predictivo::consideraciones_del_modelo::razones(campo_de_la_razon, &dms_de);
+            println!("  Lealtad predictivo (los 4 tipos de razón): {}", nota_o_sin_nota(veredicto.calificacion));
+            println!("  {}", veredicto.motivo);
+            for dms in &veredicto.dms {
+                println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.examen.as_ref().map(|e| e.calificacion)));
+                if let Some(examen) = &dms.examen {
+                    println!("      {}", examen.nota);
+                }
+            }
+            let mut criterio = salida::criterio_de_lealtad_predictivo(&veredicto);
+            if !dimensiones_completas {
+                salida::marcar_lectura_incompleta(&mut criterio, "lealtad predictivo");
+            }
+            criterios.push(criterio);
+        }
+        None => println!(
+            "  Lealtad predictivo: el cubo no trae la dimensión {} o no se pudo leer; no se califica.",
+            lealtad_predictivo::nulos::DIMENSION_DE_RAZON
+        ),
+    }
+
+    // Prefijos en dimensiones claves: la dimensión Clientes, con la regla de Venta Autos.
+    if !artus::dimensiones_que_faltan(&[lealtad_predictivo::prefijos_claves::DIMENSION], &esquema.dimensiones).is_empty() {
+        println!("  Prefijos (Lealtad Predictivo): el cubo no trae la dimensión clientes.");
+    } else {
+        let formato = venta_autos::prefijos_claves::formato_de_cliente(&cliente.identificador);
+        match lealtad_predictivo::prefijos_claves::leer(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            &dimension,
+            desde_mes,
+            hoy,
+            &cliente.identificador,
+            formato,
+        )
+        .await
+        {
+            Ok(datos) => {
+                let veredicto = lealtad_predictivo::prefijos_claves::prefijos_de_lealtad(&datos, formato, &dms_de);
+                println!(
+                    "  Prefijos en claves (Lealtad Predictivo): {} · {}",
+                    nota_o_sin_nota(veredicto.calificacion),
+                    veredicto.motivo
+                );
+                if !datos.sin_ubicar.is_empty() {
+                    println!(
+                        "  Aviso: {} nombres de clientes no se encontraron en el catálogo (ej.: {}).",
+                        datos.sin_ubicar.len(),
+                        datos.sin_ubicar.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                    );
+                }
+                let mut criterio = salida::criterio_de_prefijos_de_lealtad(&veredicto);
+                if !datos.completa {
+                    salida::marcar_lectura_incompleta(&mut criterio, "prefijos");
+                }
+                criterios.push(criterio);
+            }
+            Err(error) => println!("  Prefijos (Lealtad Predictivo): {error}"),
+        }
+    }
+
+    let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (servidor, dms) in &dms_de {
+        universo.entry(dms.clone()).or_default().push(servidor.clone());
+    }
+    let agregados = salida::completar_servidores_sin_registros(&mut criterios, &universo);
+    if agregados > 0 {
+        println!("  Sin registros en el mes: {agregados} servidor(es) quedan sin nota en sus criterios (no cuentan en los promedios).");
+    }
+
+    // El nombre del cubo es el que usa el frontend para contar los cubos que se califican («Lealtad Predictivo»).
+    let cubo = salida::cubo("Lealtad Predictivo", hoy, fecha_esperada, criterios);
+    let archivo = salida::ArchivoDelCliente {
+        cliente: cliente.identificador.clone(),
+        tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
+        cubo,
+    };
+    let ruta_del_archivo = salida::guardar_en(&salida::CARPETA_DE_LEALTAD_PREDICTIVO, &cliente.identificador, &archivo)?;
+    println!(
+        "  Archivo guardado: {} ({} peticiones)",
+        ruta_del_archivo.display(),
+        red::peticiones() - peticiones_al_inicio
+    );
+    enviar_al_backend(http, backend, &archivo).await;
+    Ok(())
+}
+
+/// Evalúa el cubo «CxC» de un cliente: Información actualizada (la Fecha más reciente de cada servidor debe llegar al día
+/// hábil anterior), Homologación (Compañía y Sucursal llenas; Área de Negocio con sus 5 valores), Nulls o *NA (incluye
+/// Rango Antigüedad), Formato de datos (Fecha Venc = 1900-01-01; Folio, Cliente y Fecha llenos) y Prefijos en dimensiones
+/// claves (Clientes, como Venta Autos). Todo se agrupa por servidor (ver `cxc`).
+async fn evaluar_cxc(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    let inicio = std::time::Instant::now();
+    artus::fijar_compania_del_cliente(&cliente.identificador);
+    let token = cliente.iniciar_sesion(http).await?;
+    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
+    let cubos = artus::extraer_cubos(&catalogo);
+    if !cubos.iter().any(|cubo| cubo.slug == artus::SLUG_DEL_CUBO_DE_CXC) {
+        println!("  No tiene el cubo \"CxC\"; no hay nada que evaluar ahí.");
+        return Ok(());
+    }
+    println!("  CxC:");
+    let Some(esquema) =
+        artus::esquema_del_cubo(http, &cliente.direccion_api, &token, artus::SLUG_DEL_CUBO_DE_CXC).await?
+    else {
+        return Err("el catálogo trae \"CxC\" pero el esquema no responde con el cubo".into());
+    };
+    let dimension = esquema
+        .dimension_de_servidor()
+        .ok_or("el cubo de CxC no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .to_string();
+    let faltan = artus::dimensiones_que_faltan(&cxc::homologacion::DIMENSIONES, &esquema.dimensiones);
+    if !faltan.is_empty() {
+        return Err(format!("al cubo de CxC le faltan: {}", faltan.join(", ")));
+    }
+    let indicador = artus::INDICADOR_DE_CXC;
+    if !esquema.indicadores.iter().any(|i| i == indicador) && !esquema.dimensiones.iter().any(|d| d == indicador) {
+        return Err(format!("al cubo de CxC le falta el indicador \"{indicador}\""));
+    }
+    let tiene = |nombre: &str| esquema.dimensiones.iter().any(|d| d == nombre);
+    let con_area = tiene(cxc::homologacion::DIMENSION_DE_AREA);
+    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
+
+    let peticiones_al_inicio = red::peticiones();
+    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+
+    let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
+
+    // Información actualizada: la Fecha más reciente de cada servidor debe llegar al día hábil anterior.
+    if !tiene(artus::DIMENSION_DE_FECHA_DE_CXC) {
+        println!("  Información actualizada (CxC): el cubo no trae {}; no se califica.", artus::DIMENSION_DE_FECHA_DE_CXC);
+    } else {
+        match cxc::informacion_actualizada::leer(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            indicador,
+            &dimension,
+            desde_mes,
+            hoy,
+        )
+        .await
+        {
+            Ok((filas, completa)) => {
+                avisar_si_incompleta("Fecha", completa);
+                let esperada = cxc::informacion_actualizada::fecha_esperada_efectiva(&filas, hoy, fecha_esperada);
+                println!("  Fecha esperada efectiva (CxC): {esperada}");
+                let veredicto = cxc::informacion_actualizada::informacion_actualizada(&filas, &dms_de, esperada, hoy);
+                println!(
+                    "  Información actualizada (CxC, Fecha, {} filas): {} · {}",
+                    filas.len(),
+                    nota_o_sin_nota(veredicto.calificacion),
+                    veredicto.motivo
+                );
+                for dms in &veredicto.dms {
+                    println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.calificacion));
+                    for servidor in &dms.servidores {
+                        println!("      - {}: {:.0} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                    }
+                }
+                let mut criterio = salida::criterio_de_informacion_de_fin_op(&veredicto);
+                criterio.regla = cxc::informacion_actualizada::REGLA_TEXTO.to_string();
+                if !completa {
+                    salida::marcar_lectura_incompleta(&mut criterio, "Fecha");
+                }
+                criterios.push(criterio);
+            }
+            Err(error) => println!("  Información actualizada (CxC): no se pudo leer Fecha: {error}"),
+        }
+    }
+
+    // Homologación: Compañía y Sucursal llenas; Área de Negocio con sus 5 valores (si el cubo la trae).
+    if !con_area {
+        println!("  Aviso: el cubo de CxC no trae Área de Negocio; la homologación se hace solo con Compañía y Sucursal.");
+    }
+    match cxc::homologacion::filas(
+        http,
+        &cliente.direccion_api,
+        &token,
+        esquema.clave,
+        indicador,
+        &dimension,
+        con_area,
+        desde_mes,
+        hoy,
+    )
+    .await
+    {
+        Ok((filas, completa)) => {
+            let veredicto = cxc::homologacion::homologacion(&filas, &dms_de, con_area);
+            println!("  Homologación (CxC, {} filas): {}", filas.len(), nota_o_sin_nota(veredicto.calificacion));
+            println!("  {}", veredicto.motivo);
+            for dms in &veredicto.dms {
+                println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.examen.as_ref().map(|e| e.calificacion)));
+                if let Some(examen) = &dms.examen {
+                    println!("      {}", examen.motivo);
+                }
+            }
+            let mut criterio = salida::criterio_de_homologacion_de_objetivo(&veredicto);
+            criterio.regla = cxc::homologacion::REGLA_TEXTO.to_string();
+            if !completa {
+                salida::marcar_lectura_incompleta(&mut criterio, "homologación");
+            }
+            criterios.push(criterio);
+        }
+        Err(error) => println!("  Homologación (CxC): {error}"),
+    }
+
+    // Nulls o *NA y Formato de datos: leen las mismas dimensiones (todas las del cubo menos el servidor y las de tiempo),
+    // una sola vez; Nulls revisa las que le tocan (ver cxc::nulos) y Formato de datos todas (ver cxc::formateo_default).
+    let por_leer = cxc::formateo_default::dimensiones_a_revisar(&esquema.nombres_de_dimensiones, &dimension);
+    let peticiones_antes = red::peticiones();
+    let mut dimensiones_completas = true;
+    let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
+    for (slug, nombre) in &por_leer {
+        match inventario_autos::nulos::leer_campo_con_indicador(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            indicador,
+            &dimension,
+            slug,
+            nombre,
+            desde_mes,
+            hoy,
+        )
+        .await
+        {
+            Ok((campo, completo)) => {
+                if !completo {
+                    dimensiones_completas = false;
+                    println!("  Nulls/Formato (CxC): la lectura de «{nombre}» quedó incompleta.");
+                }
+                campos.push(campo);
+            }
+            Err(error) => {
+                dimensiones_completas = false;
+                println!("  Nulls/Formato (CxC): no se pudo leer «{nombre}»: {error}");
+            }
+        }
+    }
+    println!(
+        "  CxC › {} dimensiones leídas de {} ({} peticiones, desde {desde_mes}).",
+        campos.len(),
+        por_leer.len(),
+        red::peticiones() - peticiones_antes
+    );
+
+    let revisados = cxc::nulos::nombres_revisados(&por_leer);
+    let veredicto_nulos = cxc::nulos::nulos(&campos, &revisados, &dms_de);
+    println!(
+        "  Nulls o *NA (CxC, {} dimensiones): {:.2} / 10 · {}",
+        revisados.len(),
+        veredicto_nulos.calificacion,
+        veredicto_nulos.motivo
+    );
+    for dms in &veredicto_nulos.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
+    criterio_nulos.regla = cxc::nulos::REGLA_TEXTO.to_string();
+    if !dimensiones_completas {
+        salida::marcar_lectura_incompleta(&mut criterio_nulos, "nulls");
+    }
+    criterios.push(criterio_nulos);
+
+    let roles: BTreeMap<String, cxc::formateo_default::Rol> = por_leer
+        .iter()
+        .map(|(slug, nombre)| (nombre.clone(), cxc::formateo_default::rol_de(slug, nombre)))
+        .collect();
+    let veredicto_formato = cxc::formateo_default::formateo(&campos, &roles, &dms_de);
+    println!("  Formato de datos (CxC): {:.2} / 10 · {}", veredicto_formato.calificacion, veredicto_formato.motivo);
+    for dms in &veredicto_formato.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
+    criterio_formato.criterio = "Formato de datos".to_string();
+    criterio_formato.regla = cxc::formateo_default::REGLA_TEXTO.to_string();
+    if !dimensiones_completas {
+        salida::marcar_lectura_incompleta(&mut criterio_formato, "formateo de datos");
+    }
+    criterios.push(criterio_formato);
+
+    // Prefijos en dimensiones claves: la dimensión Clientes, con la regla de Venta Autos.
+    if !tiene(cxc::prefijos_claves::DIMENSION) {
+        println!("  Prefijos (CxC): el cubo no trae la dimensión clientes.");
+    } else {
+        let formato = venta_autos::prefijos_claves::formato_de_cliente(&cliente.identificador);
+        match cxc::prefijos_claves::leer(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            &dimension,
+            desde_mes,
+            hoy,
+            &cliente.identificador,
+            formato,
+        )
+        .await
+        {
+            Ok(datos) => {
+                let veredicto = cxc::prefijos_claves::prefijos_de_cxc(&datos, formato, &dms_de);
+                println!(
+                    "  Prefijos en claves (CxC): {} · {}",
+                    nota_o_sin_nota(veredicto.calificacion),
+                    veredicto.motivo
+                );
+                if !datos.sin_ubicar.is_empty() {
+                    println!(
+                        "  Aviso: {} nombres de clientes no se encontraron en el catálogo (ej.: {}).",
+                        datos.sin_ubicar.len(),
+                        datos.sin_ubicar.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                    );
+                }
+                let mut criterio = salida::criterio_de_prefijos_de_cxc(&veredicto);
+                if !datos.completa {
+                    salida::marcar_lectura_incompleta(&mut criterio, "prefijos");
+                }
+                criterios.push(criterio);
+            }
+            Err(error) => println!("  Prefijos (CxC): {error}"),
+        }
+    }
+
+    let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (servidor, dms) in &dms_de {
+        universo.entry(dms.clone()).or_default().push(servidor.clone());
+    }
+    let agregados = salida::completar_servidores_sin_registros(&mut criterios, &universo);
+    if agregados > 0 {
+        println!("  Sin registros en el mes: {agregados} servidor(es) quedan sin nota en sus criterios (no cuentan en los promedios).");
+    }
+
+    // El nombre del cubo es el que usa el frontend para contar los cubos que se califican («CxC»).
+    let cubo = salida::cubo("CxC", hoy, fecha_esperada, criterios);
+    let archivo = salida::ArchivoDelCliente {
+        cliente: cliente.identificador.clone(),
+        tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
+        cubo,
+    };
+    let ruta_del_archivo = salida::guardar_en(&salida::CARPETA_DE_CXC, &cliente.identificador, &archivo)?;
+    println!(
+        "  Archivo guardado: {} ({} peticiones)",
+        ruta_del_archivo.display(),
+        red::peticiones() - peticiones_al_inicio
+    );
+    enviar_al_backend(http, backend, &archivo).await;
+    Ok(())
+}
+
+/// Imprime en pantalla el resultado de un criterio de Finanzas: el cubo, cada DMS y cada servidor con su nota.
+fn mostrar_resultado_de_finanzas(titulo: &str, resultado: &finanzas::Resultado) {
+    println!("  {titulo}: {} · {}", nota_o_sin_nota(resultado.calificacion), resultado.motivo);
+    for dms in &resultado.dms {
+        println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.calificacion));
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.0} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+}
+
+/// Evalúa el cubo «Finanzas» de un cliente: homologación (Compañía y Sucursal), información negativa o positiva, nulls o
+/// *NA, formato de datos y las tres consideraciones del cubo (Cuentas por mapear, Balanceo de finanzas y Saldo mensual
+/// final), con Información actualizada sobre FechaFinOP. Todo lo demás se revisa en el mes más reciente que tenga datos (ver
+/// `finanzas`). No lleva Prefijos. Guarda el JSON en `evaluaciones\finanzas\<CLIENTE>.json` y, si hay backend, lo envía.
+async fn evaluar_finanzas(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    let inicio = std::time::Instant::now();
+    artus::fijar_compania_del_cliente(&cliente.identificador);
+    let token = cliente.iniciar_sesion(http).await?;
+    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
+    let cubos = artus::extraer_cubos(&catalogo);
+    if !cubos.iter().any(|cubo| cubo.slug == artus::SLUG_DEL_CUBO_DE_FINANZAS) {
+        println!("  No tiene el cubo \"Finanzas\"; no hay nada que evaluar ahí.");
+        return Ok(());
+    }
+    println!("  Finanzas:");
+    let Some(esquema) =
+        artus::esquema_del_cubo(http, &cliente.direccion_api, &token, artus::SLUG_DEL_CUBO_DE_FINANZAS).await?
+    else {
+        return Err("el catálogo trae \"Finanzas\" pero el esquema no responde con el cubo".into());
+    };
+    let dimension = esquema
+        .dimension_de_servidor()
+        .ok_or("el cubo de Finanzas no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .to_string();
+    let faltan = artus::dimensiones_que_faltan(&["companias", "sucursal", "reporte", "rubro", "mes"], &esquema.dimensiones);
+    if !faltan.is_empty() {
+        return Err(format!("al cubo de Finanzas le faltan: {}", faltan.join(", ")));
+    }
+    for indicador in [artus::INDICADOR_DE_FINANZAS, artus::INDICADOR_DE_SALDO_MENSUAL, artus::INDICADOR_DE_SALDO_INICIAL] {
+        if !esquema.indicadores.iter().any(|i| i == indicador) {
+            return Err(format!("al cubo de Finanzas le falta el indicador \"{indicador}\""));
+        }
+    }
+    let tiene = |nombre: &str| esquema.dimensiones.iter().any(|d| d == nombre);
+    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
+
+    let peticiones_al_inicio = red::peticiones();
+    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+    let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
+
+    // Información actualizada: la FechaFinOP de cada servidor debe ser la del día actual (ver `informacion_fin_op`).
+    if let Some(criterio) = criterio_de_fin_op(
+        http,
+        cliente,
+        &token,
+        "Finanzas",
+        esquema.clave,
+        tiene(artus::DIMENSION_DE_FIN_DE_OP),
+        artus::INDICADOR_DE_FINANZAS,
+        &dimension,
+        &dms_de,
+        hoy,
+    )
+    .await
+    {
+        criterios.push(criterio);
+    }
+
+    // Los tres saldos por compañía, reporte, rubro y mes: de aquí salen el mes que se evalúa, la información negativa o
+    // positiva, el balanceo y el saldo mensual.
+    let (saldos, saldos_completos) = finanzas::leer_saldos(
+        http,
+        &cliente.direccion_api,
+        &token,
+        esquema.clave,
+        &dimension,
+        finanzas::inicio_de_la_lectura(hoy),
+        hoy,
+    )
+    .await?;
+    avisar_si_incompleta("saldos", saldos_completos);
+    let Some(mes) = finanzas::mes_mas_reciente(&saldos) else {
+        println!("  El cubo de Finanzas no tiene saldos en el periodo; los criterios quedan sin nota.");
+        let mut sin_datos: Vec<CriterioDelArchivo> = std::mem::take(&mut criterios);
+        for (criterio, regla) in [
+            ("Homologación", finanzas::homologacion::REGLA_TEXTO),
+            ("Información negativa o positiva", finanzas::signos::REGLA_TEXTO),
+            ("Nulls, NA o vacíos", finanzas::nulos::REGLA_TEXTO),
+            ("Formato de datos", finanzas::formateo_default::REGLA_TEXTO),
+            ("Cuentas por mapear", finanzas::consideraciones::REGLA_DE_CUENTAS),
+            ("Balanceo de finanzas", finanzas::consideraciones::REGLA_DE_BALANCEO),
+            ("Saldo mensual final", finanzas::consideraciones::REGLA_DE_SALDO_MENSUAL),
+        ] {
+            sin_datos.push(salida::criterio_no_aplica(criterio, regla, "el cubo no tiene saldos en el periodo"));
+        }
+        let cubo = salida::cubo("Finanzas", hoy, fecha_esperada, sin_datos);
+        let archivo = salida::ArchivoDelCliente {
+            cliente: cliente.identificador.clone(),
+            tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
+            cubo,
+        };
+        let ruta = salida::guardar_en(&salida::CARPETA_DE_FINANZAS, &cliente.identificador, &archivo)?;
+        println!("  Archivo guardado: {} ({} peticiones)", ruta.display(), red::peticiones() - peticiones_al_inicio);
+        enviar_al_backend(http, backend, &archivo).await;
+        return Ok(());
+    };
+    let (desde_mes, hasta_mes) =
+        finanzas::ventana_del_mes(&mes, hoy).ok_or_else(|| format!("el mes «{mes}» del cubo de Finanzas no es AAAA/MM"))?;
+    println!("  Finanzas › mes evaluado: {mes} ({} filas de saldos).", saldos.len());
+
+    // Homologación: Compañía y Sucursal llenas con sus subatributos.
+    match finanzas::homologacion::filas(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hasta_mes).await {
+        Ok((filas, completa)) => {
+            let veredicto = finanzas::homologacion::homologacion_de("Finanzas", &filas, &dms_de);
+            println!("  Homologación (Finanzas, {} filas): {}", filas.len(), nota_o_sin_nota(veredicto.calificacion));
+            println!("  {}", veredicto.motivo);
+            for dms in &veredicto.dms {
+                println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.examen.as_ref().map(|e| e.calificacion)));
+                if let Some(examen) = &dms.examen {
+                    println!("      {}", examen.motivo);
+                }
+            }
+            let mut criterio = salida::criterio_de_homologacion_de_objetivo(&veredicto);
+            criterio.regla = finanzas::homologacion::REGLA_TEXTO.to_string();
+            if !completa {
+                salida::marcar_lectura_incompleta(&mut criterio, "homologación");
+            }
+            criterios.push(criterio);
+        }
+        Err(error) => println!("  Homologación (Finanzas): {error}"),
+    }
+
+    // Información negativa o positiva: los saldos concuerdan con su signo.
+    let signos = finanzas::signos::informacion_negativa_positiva(&saldos, &dms_de);
+    mostrar_resultado_de_finanzas("Información negativa o positiva (Finanzas)", &signos);
+    let mut criterio_signos =
+        salida::criterio_de_finanzas("Información negativa o positiva", finanzas::signos::REGLA_TEXTO, &signos);
+    if !saldos_completos {
+        salida::marcar_lectura_incompleta(&mut criterio_signos, "saldos");
+    }
+    criterios.push(criterio_signos);
+
+    // Nulls o *NA y Formato de datos: leen las mismas dimensiones (todas las del cubo menos el servidor y las de tiempo) del
+    // mes evaluado, una sola vez; Nulls revisa las que le tocan (ver finanzas::nulos) y Formato de datos todas.
+    let por_leer = finanzas::formateo_default::dimensiones_a_revisar(&esquema.nombres_de_dimensiones, &dimension);
+    let peticiones_antes = red::peticiones();
+    let mut dimensiones_completas = true;
+    let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
+    for (slug, nombre) in &por_leer {
+        match inventario_autos::nulos::leer_campo_con_indicador(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            artus::INDICADOR_DE_FINANZAS,
+            &dimension,
+            slug,
+            nombre,
+            desde_mes,
+            hasta_mes,
+        )
+        .await
+        {
+            Ok((campo, completo)) => {
+                if !completo {
+                    dimensiones_completas = false;
+                    println!("  Nulls/Formato (Finanzas): la lectura de «{nombre}» quedó incompleta.");
+                }
+                campos.push(campo);
+            }
+            Err(error) => {
+                dimensiones_completas = false;
+                println!("  Nulls/Formato (Finanzas): no se pudo leer «{nombre}»: {error}");
+            }
+        }
+    }
+    println!(
+        "  Finanzas › {} dimensiones leídas de {} ({} peticiones, {desde_mes} a {hasta_mes}).",
+        campos.len(),
+        por_leer.len(),
+        red::peticiones() - peticiones_antes
+    );
+
+    let revisados = finanzas::nulos::nombres_revisados(&por_leer);
+    let veredicto_nulos = finanzas::nulos::nulos(&campos, &revisados, &dms_de);
+    println!(
+        "  Nulls o *NA (Finanzas, {} dimensiones): {:.2} / 10 · {}",
+        revisados.len(),
+        veredicto_nulos.calificacion,
+        veredicto_nulos.motivo
+    );
+    for dms in &veredicto_nulos.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
+    criterio_nulos.regla = finanzas::nulos::REGLA_TEXTO.to_string();
+    if !dimensiones_completas {
+        salida::marcar_lectura_incompleta(&mut criterio_nulos, "nulls");
+    }
+    criterios.push(criterio_nulos);
+
+    let roles: BTreeMap<String, finanzas::formateo_default::Rol> = por_leer
+        .iter()
+        .map(|(slug, nombre)| (nombre.clone(), finanzas::formateo_default::rol_de(slug, nombre)))
+        .collect();
+    let veredicto_formato = finanzas::formateo_default::formateo(&campos, &roles, &dms_de);
+    println!("  Formato de datos (Finanzas): {:.2} / 10 · {}", veredicto_formato.calificacion, veredicto_formato.motivo);
+    for dms in &veredicto_formato.dms {
+        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        for servidor in &dms.servidores {
+            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+        }
+    }
+    let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
+    criterio_formato.criterio = "Formato de datos".to_string();
+    criterio_formato.regla = finanzas::formateo_default::REGLA_TEXTO.to_string();
+    if !dimensiones_completas {
+        salida::marcar_lectura_incompleta(&mut criterio_formato, "formateo de datos");
+    }
+    criterios.push(criterio_formato);
+
+    // Consideraciones del modelo: Cuentas por mapear, Balanceo de finanzas y Saldo mensual final.
+    if !tiene("cuenta-contable") {
+        println!("  Cuentas por mapear (Finanzas): el cubo no trae la dimensión cuenta-contable; no se califica.");
+    } else {
+        match finanzas::consideraciones::leer_cuentas(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            &dimension,
+            desde_mes,
+            hasta_mes,
+        )
+        .await
+        {
+            Ok((cuentas, completa)) => {
+                let resultado = finanzas::consideraciones::cuentas_por_mapear(&cuentas, &dms_de);
+                mostrar_resultado_de_finanzas("Cuentas por mapear (Finanzas)", &resultado);
+                let mut criterio = salida::criterio_de_finanzas(
+                    "Cuentas por mapear",
+                    finanzas::consideraciones::REGLA_DE_CUENTAS,
+                    &resultado,
+                );
+                if !completa {
+                    salida::marcar_lectura_incompleta(&mut criterio, "cuentas contables");
+                }
+                criterios.push(criterio);
+            }
+            Err(error) => println!("  Cuentas por mapear (Finanzas): no se pudo leer: {error}"),
+        }
+    }
+
+    let balanceo = finanzas::consideraciones::balanceo(&saldos, &dms_de);
+    mostrar_resultado_de_finanzas("Balanceo de finanzas (Finanzas)", &balanceo);
+    let mut criterio_balanceo =
+        salida::criterio_de_finanzas("Balanceo de finanzas", finanzas::consideraciones::REGLA_DE_BALANCEO, &balanceo);
+    if !saldos_completos {
+        salida::marcar_lectura_incompleta(&mut criterio_balanceo, "saldos");
+    }
+    criterios.push(criterio_balanceo);
+
+    let saldo_mensual = finanzas::consideraciones::saldo_mensual_final(&saldos, &dms_de);
+    mostrar_resultado_de_finanzas("Saldo mensual final (Finanzas)", &saldo_mensual);
+    let mut criterio_saldo_mensual = salida::criterio_de_finanzas(
+        "Saldo mensual final",
+        finanzas::consideraciones::REGLA_DE_SALDO_MENSUAL,
+        &saldo_mensual,
+    );
+    if !saldos_completos {
+        salida::marcar_lectura_incompleta(&mut criterio_saldo_mensual, "saldos");
+    }
+    criterios.push(criterio_saldo_mensual);
+
+    let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (servidor, dms) in &dms_de {
+        universo.entry(dms.clone()).or_default().push(servidor.clone());
+    }
+    let agregados = salida::completar_servidores_sin_registros(&mut criterios, &universo);
+    if agregados > 0 {
+        println!("  Sin registros en el mes: {agregados} servidor(es) quedan sin nota en sus criterios (no cuentan en los promedios).");
+    }
+
+    // El nombre del cubo es el que usa el frontend para contar los cubos que se califican («Finanzas»).
+    let cubo = salida::cubo("Finanzas", hoy, fecha_esperada, criterios);
+    let archivo = salida::ArchivoDelCliente {
+        cliente: cliente.identificador.clone(),
+        tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
+        cubo,
+    };
+    let ruta_del_archivo = salida::guardar_en(&salida::CARPETA_DE_FINANZAS, &cliente.identificador, &archivo)?;
     println!(
         "  Archivo guardado: {} ({} peticiones)",
         ruta_del_archivo.display(),

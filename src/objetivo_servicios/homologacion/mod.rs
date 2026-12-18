@@ -52,13 +52,29 @@ pub async fn filas(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<(Vec<Fila>, bool), String> {
+    filas_con_indicador(http, direccion_api, token, clave_del_cubo, INDICADOR_DE_OBJETIVO_SERVICIO, dimension_de_servidor, desde, hasta)
+        .await
+}
+
+/// Igual que [`filas`] con el indicador que se indique: Lealtad Predictivo usa el mismo examen con `cantidad-de-vins`.
+#[allow(clippy::too_many_arguments)]
+pub async fn filas_con_indicador(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    clave_del_cubo: i64,
+    indicador: &str,
+    dimension_de_servidor: &str,
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Result<(Vec<Fila>, bool), String> {
     let dimensiones = [dimension_de_servidor, DIMENSIONES[0], DIMENSIONES[1]];
     let lectura = crate::lectura::leer_completa_con_indicador(
         http,
         direccion_api,
         token,
         clave_del_cubo,
-        INDICADOR_DE_OBJETIVO_SERVICIO,
+        indicador,
         &dimensiones,
         desde,
         hasta,
@@ -127,6 +143,11 @@ pub fn examen(filas: &[&Fila]) -> Option<Examen> {
 
 /// Califica la homologación de Objetivos Servicio por DMS y cubo. `dms_de` lleva servidor → DMS.
 pub fn homologacion(filas: &[Fila], dms_de: &BTreeMap<String, String>) -> Veredicto {
+    homologacion_de("Objetivos Servicio", filas, dms_de)
+}
+
+/// Lo mismo que [`homologacion`] para el cubo que se diga (Lealtad Predictivo usa el mismo examen).
+pub fn homologacion_de(cubo: &str, filas: &[Fila], dms_de: &BTreeMap<String, String>) -> Veredicto {
     let mut por_dms: BTreeMap<String, Vec<&Fila>> = BTreeMap::new();
     for fila in filas {
         por_dms.entry(dms_de_servidor(dms_de, &fila.servidor)).or_default().push(fila);
@@ -152,7 +173,7 @@ pub fn homologacion(filas: &[Fila], dms_de: &BTreeMap<String, String>) -> Veredi
         return Veredicto {
             calificacion: None,
             dms,
-            motivo: "Sin filas de Objetivos Servicio que evaluar (no hay datos en el periodo).".to_string(),
+            motivo: format!("Sin filas de {cubo} que evaluar (no hay datos en el periodo)."),
         };
     }
     let calificacion = promedio(&calificaciones);

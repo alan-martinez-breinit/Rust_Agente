@@ -834,6 +834,38 @@ pub fn criterio_de_informacion_de_refacciones(
     }
 }
 
+/// Criterio «Información actualizada» de Objetivos Autos, Objetivos Servicio y Lealtad Predictivo: la FechaFinOP de cada
+/// servidor debe ser la del día actual (10) o no (5).
+pub fn criterio_de_informacion_de_fin_op(veredicto: &crate::informacion_fin_op::Veredicto) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: "Información actualizada".to_string(),
+        regla: crate::informacion_fin_op::REGLA_TEXTO.to_string(),
+        calificacion: veredicto.calificacion,
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.calificacion,
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        ultimo_dia: servidor.ultimo_dia.map(formato_dia),
+                        al_dia: Some(servidor.al_dia),
+                        filas_evaluadas: Some(Some(servidor.filas)),
+                        nota: Some(servidor.nota.clone()),
+                        ..ServidorDelArchivo::con_nota(&servidor.servidor, Some(servidor.calificacion))
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
 /// Criterio «Homologación» de Objetivos Autos: examen por DMS (2.1 Compañía y Sucursal, 2.2 Tipo de venta). La nota de
 /// cada servidor dice cómo le fue en sus propias filas.
 pub fn criterio_de_homologacion_de_objetivo(
@@ -858,6 +890,87 @@ pub fn criterio_de_homologacion_de_objetivo(
                     .map(|servidor| ServidorDelArchivo {
                         nota: servidor.examen.as_ref().map(|e| e.motivo.clone()),
                         ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.examen.as_ref().map(|e| e.calificacion))
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Criterio «Lealtad predictivo» (consideración del modelo): los 4 tipos de razón de próximo servicio. El nombre es el que
+/// reconoce el backend (`lealtad predictivo` → `predictive_loyalty`). La nota de cada servidor dice cómo le fue en sus
+/// propias filas.
+pub fn criterio_de_lealtad_predictivo(
+    veredicto: &crate::lealtad_predictivo::consideraciones_del_modelo::Veredicto,
+) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: "Lealtad predictivo".to_string(),
+        regla: crate::lealtad_predictivo::consideraciones_del_modelo::REGLA_TEXTO.to_string(),
+        calificacion: veredicto.calificacion,
+        motivo: veredicto.motivo.clone(),
+        dms: veredicto
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.examen.as_ref().map(|e| e.calificacion),
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        nota: servidor.examen.as_ref().map(|e| e.nota.clone()),
+                        ..ServidorDelArchivo::con_nota(&servidor.servidor, servidor.examen.as_ref().map(|e| e.calificacion))
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Criterio «Prefijos en dimensiones claves» de Lealtad Predictivo: la regla de Venta Autos sobre la dimensión Clientes.
+pub fn criterio_de_prefijos_de_lealtad(veredicto: &crate::venta_autos::prefijos_claves::Veredicto) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        criterio: "Prefijos en dimensiones claves".to_string(),
+        regla: crate::lealtad_predictivo::prefijos_claves::REGLA_TEXTO.to_string(),
+        ..criterio_de_prefijos(veredicto)
+    }
+}
+
+/// Criterio «Prefijos en dimensiones claves» de CxC: la regla de Venta Autos sobre la dimensión Clientes.
+pub fn criterio_de_prefijos_de_cxc(veredicto: &crate::venta_autos::prefijos_claves::Veredicto) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        criterio: "Prefijos en dimensiones claves".to_string(),
+        regla: crate::cxc::prefijos_claves::REGLA_TEXTO.to_string(),
+        ..criterio_de_prefijos(veredicto)
+    }
+}
+
+/// Criterio de Finanzas calculado por servidor (información negativa o positiva y las tres consideraciones del cubo):
+/// `nombre` es el que reconoce el backend o el frontend y `regla` la frase de la regla. Cada servidor lleva su nota y
+/// cuántos elementos se revisaron.
+pub fn criterio_de_finanzas(nombre: &str, regla: &str, resultado: &crate::finanzas::Resultado) -> CriterioDelArchivo {
+    CriterioDelArchivo {
+        tiempo_ms: None,
+        tiempo_de_evaluacion: None,
+        criterio: nombre.to_string(),
+        regla: regla.to_string(),
+        calificacion: resultado.calificacion,
+        motivo: resultado.motivo.clone(),
+        dms: resultado
+            .dms
+            .iter()
+            .map(|dms| DmsDelArchivo {
+                dms: dms.dms.clone(),
+                calificacion: dms.calificacion,
+                servidores: dms
+                    .servidores
+                    .iter()
+                    .map(|servidor| ServidorDelArchivo {
+                        nota: Some(servidor.nota.clone()),
+                        filas_evaluadas: Some(Some(servidor.revisados)),
+                        ..ServidorDelArchivo::basico(&servidor.servidor, servidor.calificacion)
                     })
                     .collect(),
             })
@@ -1182,6 +1295,15 @@ pub const CARPETA_DE_INVENTARIO_AUTOS: [&str; 2] = ["evaluaciones", "inventario 
 /// Carpeta de salida de Inventario Refacciones.
 pub const CARPETA_DE_INVENTARIO_REFACCIONES: [&str; 2] = ["evaluaciones", "inventario refacciones"];
 pub const CARPETA_DE_OBJETIVO_AUTOS: [&str; 2] = ["evaluaciones", "objetivos autos"];
+
+/// Carpeta de salida de Finanzas.
+pub const CARPETA_DE_FINANZAS: [&str; 2] = ["evaluaciones", "finanzas"];
+
+/// Carpeta de salida de CxC.
+pub const CARPETA_DE_CXC: [&str; 2] = ["evaluaciones", "cxc"];
+
+/// Carpeta de salida de Lealtad Predictivo.
+pub const CARPETA_DE_LEALTAD_PREDICTIVO: [&str; 2] = ["evaluaciones", "lealtad predictivo"];
 
 /// Carpeta de salida de Objetivos Servicio.
 pub const CARPETA_DE_OBJETIVO_SERVICIO: [&str; 2] = ["evaluaciones", "objetivos servicio"];

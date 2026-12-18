@@ -46,6 +46,24 @@ pub const INDICADOR_DE_OBJETIVO_UDS: &str = "obj-vta-uds-al-dia";
 pub const SLUG_DEL_CUBO_DE_OBJETIVO_SERVICIO: &str = "objetivos-servicio";
 /// Indicador de venta ($) del objetivo al día del cubo «Objetivos Servicio» (`obj-vta-al-dia`).
 pub const INDICADOR_DE_OBJETIVO_SERVICIO: &str = "obj-vta-al-dia";
+/// Cubo «Lealtad Predictivo» (clave 30023 en Plasencia II).
+pub const SLUG_DEL_CUBO_DE_LEALTAD_PREDICTIVO: &str = "lealtad-predictivo";
+/// Indicador de VINs del cubo «Lealtad Predictivo» (`cantidad-de-vins`): lo que se lee para saber qué filas existen.
+pub const INDICADOR_DE_LEALTAD_PREDICTIVO: &str = "cantidad-de-vins";
+/// Cubo «CxC» (clave 30010 en Plasencia II).
+pub const SLUG_DEL_CUBO_DE_CXC: &str = "cxc";
+/// Indicador de saldo del cubo «CxC» (`saldo`): lo que se lee para saber qué filas existen. Lo traen todos los clientes.
+pub const INDICADOR_DE_CXC: &str = "saldo";
+/// Dimensión Fecha de «CxC» (valores `AAAA-MM-DD`): con ella se mide «Información actualizada».
+pub const DIMENSION_DE_FECHA_DE_CXC: &str = "fecha";
+/// Cubo «Finanzas» (clave 30021 en Plasencia II).
+pub const SLUG_DEL_CUBO_DE_FINANZAS: &str = "finanzas";
+/// Indicador de saldo final del cubo «Finanzas»: con el que se sabe qué filas existen (saldo distinto de 0).
+pub const INDICADOR_DE_FINANZAS: &str = "saldo-final";
+/// Indicador de saldo mensual (movimiento del mes) de «Finanzas».
+pub const INDICADOR_DE_SALDO_MENSUAL: &str = "saldo-mensual";
+/// Indicador de saldo inicial (saldo con el que abre el mes) de «Finanzas».
+pub const INDICADOR_DE_SALDO_INICIAL: &str = "saldo-inicial";
 /// Indicador de Venta ($) del cubo de servicio y refacciones.
 pub const INDICADOR_DE_VENTA: &str = "venta";
 /// Dimensión de fecha (el `dia`).
