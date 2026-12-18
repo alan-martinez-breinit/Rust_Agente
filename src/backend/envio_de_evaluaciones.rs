@@ -33,14 +33,11 @@ struct Solicitud<'a, T: Serialize> {
     cubo: &'a T,
 }
 
-/// El cubo tal como se manda: sin los criterios sin nota (`calificacion: null`). El backend exige un número en cada
-/// criterio y rechazaría toda la evaluación (422) por uno solo sin nota, p. ej. prefijos sin claves que evaluar.
+/// El cubo tal como se manda: **con** los criterios sin nota (`calificacion: null`). Su motivo («Sin servidores con filas en el
+/// último año…») es lo que explica en la pantalla por qué un criterio salió sin calificación. El backend los guarda sin nota
+/// y con su motivo (antes exigía un número en cada criterio y por eso se descartaban aquí).
 pub fn cubo_para_enviar(cubo: &CuboDelArchivo) -> Result<serde_json::Value, String> {
-    let mut valor = serde_json::to_value(cubo).map_err(|e| format!("no se pudo preparar el cubo: {e}"))?;
-    if let Some(criterios) = valor.get_mut("criterios").and_then(|c| c.as_array_mut()) {
-        criterios.retain(|criterio| !criterio.get("calificacion").is_some_and(|c| c.is_null()));
-    }
-    Ok(valor)
+    serde_json::to_value(cubo).map_err(|e| format!("no se pudo preparar el cubo: {e}"))
 }
 
 /// Lo que responde el backend (`201` si creó alguna evaluación, `200` si todas ya existían y las actualizó).
@@ -211,7 +208,7 @@ mod pruebas {
     }
 
     #[test]
-    fn los_criterios_sin_nota_no_se_mandan() {
+    fn los_criterios_sin_nota_se_mandan_con_su_motivo() {
         let mut cubo = cubo_de_prueba();
         cubo.criterios.push(CriterioDelArchivo {
             criterio: "Prefijos en dimensiones claves".into(),
@@ -224,7 +221,10 @@ mod pruebas {
         });
         let valor = cubo_para_enviar(&cubo).unwrap();
         let nombres: Vec<&str> = valor["criterios"].as_array().unwrap().iter().map(|c| c["criterio"].as_str().unwrap()).collect();
-        assert_eq!(nombres, ["Homologación"]);
+        assert_eq!(nombres, ["Homologación", "Prefijos en dimensiones claves"]);
+        let sin_nota = &valor["criterios"][1];
+        assert!(sin_nota["calificacion"].is_null());
+        assert_eq!(sin_nota["motivo"], "Sin nota.");
     }
 
     #[test]

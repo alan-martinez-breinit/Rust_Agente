@@ -623,6 +623,11 @@ pub fn cubo(
     let tiempo_ms_total: u128 = criterios.iter().filter_map(|c| c.tiempo_ms).sum();
     let mut criterios = criterios;
     for criterio in criterios.iter_mut() {
+        // Un criterio sin ningún DMS no tuvo filas que calificar (cubo vacío en el periodo): queda sin nota, con su motivo. Sin esto
+        // las calificaciones mínimas (el piso de 5) lo convertían en un 5 que nadie ganó.
+        if criterio.dms.is_empty() {
+            criterio.calificacion = None;
+        }
         for dms in criterio.dms.iter_mut() {
             for servidor in dms.servidores.iter_mut() {
                 if let Some(nota) = servidor.nota.as_mut() {
@@ -1295,6 +1300,9 @@ pub const CARPETA_DE_INVENTARIO_AUTOS: [&str; 2] = ["evaluaciones", "inventario 
 /// Carpeta de salida de Inventario Refacciones.
 pub const CARPETA_DE_INVENTARIO_REFACCIONES: [&str; 2] = ["evaluaciones", "inventario refacciones"];
 pub const CARPETA_DE_OBJETIVO_AUTOS: [&str; 2] = ["evaluaciones", "objetivos autos"];
+
+/// Carpeta de salida de Venta vs inventario.
+pub const CARPETA_DE_VENTA_VS_INVENTARIO: [&str; 2] = ["evaluaciones", "venta vs inventario"];
 
 /// Carpeta de salida de Finanzas.
 pub const CARPETA_DE_FINANZAS: [&str; 2] = ["evaluaciones", "finanzas"];

@@ -56,6 +56,10 @@ pub const SLUG_DEL_CUBO_DE_CXC: &str = "cxc";
 pub const INDICADOR_DE_CXC: &str = "saldo";
 /// Dimensión Fecha de «CxC» (valores `AAAA-MM-DD`): con ella se mide «Información actualizada».
 pub const DIMENSION_DE_FECHA_DE_CXC: &str = "fecha";
+/// Cubo «Venta vs inventario»: en Artus se llama «Ventas vs Días Inv Mayor» (clave 30017, 30018 o 30023 según el cliente).
+pub const SLUG_DEL_CUBO_DE_VENTA_VS_INVENTARIO: &str = "ventas-vs-dias-inv-mayor";
+/// Indicador con el que se sabe qué filas existen en «Venta vs inventario» (unidades en inventario disponible).
+pub const INDICADOR_DE_VENTA_VS_INVENTARIO: &str = "unidades-en-inventario-disp";
 /// Cubo «Finanzas» (clave 30021 en Plasencia II).
 pub const SLUG_DEL_CUBO_DE_FINANZAS: &str = "finanzas";
 /// Indicador de saldo final del cubo «Finanzas»: con el que se sabe qué filas existen (saldo distinto de 0).

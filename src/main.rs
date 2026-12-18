@@ -123,10 +123,7 @@ async fn evaluar_un_cubo(
         CUBO_INVENTARIO_REFACCIONES => evaluar_inventario_refacciones(http, backend, cliente, hoy, fecha_esperada).await,
         CUBO_VENTA_AUTOS => evaluar_cliente(http, backend, cliente, hoy, fecha_esperada).await,
         CUBO_CXC => evaluar_cxc(http, backend, cliente, hoy, fecha_esperada).await,
-        CUBO_VENTA_VS_INVENTARIO => {
-            println!("  Venta vs inventario todavía no está implementado; se omite.");
-            Ok(())
-        }
+        CUBO_VENTA_VS_INVENTARIO => evaluar_venta_vs_inventario(http, backend, cliente, hoy, fecha_esperada).await,
         CUBO_LEALTAD_PREDICTIVO => evaluar_lealtad_predictivo(http, backend, cliente, hoy, fecha_esperada).await,
         CUBO_VENTA_SERVICIO => evaluar_servicio_y_refacciones(http, backend, cliente, hoy, fecha_esperada).await,
         CUBO_FINANZAS => evaluar_finanzas(http, backend, cliente, hoy, fecha_esperada).await,
@@ -2633,6 +2630,188 @@ async fn evaluar_cxc(
     Ok(())
 }
 
+/// Evalúa el cubo «Venta vs inventario» («Ventas vs Días Inv Mayor» en Artus) de un cliente. Por ahora solo lleva Información
+/// actualizada con FechaFinOP, igual que Objetivos Autos (ver `venta_vs_inventario`). Guarda el JSON en
+/// `evaluaciones\venta vs inventario\<CLIENTE>.json` y, si hay backend, lo envía.
+async fn evaluar_venta_vs_inventario(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    let inicio = std::time::Instant::now();
+    artus::fijar_compania_del_cliente(&cliente.identificador);
+    let token = cliente.iniciar_sesion(http).await?;
+    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
+    let cubos = artus::extraer_cubos(&catalogo);
+    if !cubos.iter().any(|cubo| cubo.slug == artus::SLUG_DEL_CUBO_DE_VENTA_VS_INVENTARIO) {
+        println!("  No tiene el cubo \"Venta vs inventario\"; no hay nada que evaluar ahí.");
+        return Ok(());
+    }
+    println!("  Venta vs inventario:");
+    let Some(esquema) =
+        artus::esquema_del_cubo(http, &cliente.direccion_api, &token, artus::SLUG_DEL_CUBO_DE_VENTA_VS_INVENTARIO).await?
+    else {
+        return Err("el catálogo trae \"Venta vs inventario\" pero el esquema no responde con el cubo".into());
+    };
+    let dimension = esquema
+        .dimension_de_servidor()
+        .ok_or("el cubo de Venta vs inventario no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .to_string();
+    let indicador = artus::INDICADOR_DE_VENTA_VS_INVENTARIO;
+    if !esquema.indicadores.iter().any(|i| i == indicador) {
+        return Err(format!("al cubo de Venta vs inventario le falta el indicador \"{indicador}\""));
+    }
+    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
+
+    let faltan = artus::dimensiones_que_faltan(&venta_vs_inventario::homologacion::DIMENSIONES, &esquema.dimensiones);
+    if !faltan.is_empty() {
+        return Err(format!("al cubo de Venta vs inventario le faltan: {}", faltan.join(", ")));
+    }
+
+    let peticiones_al_inicio = red::peticiones();
+    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
+    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+    let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
+    if let Some(criterio) = criterio_de_fin_op(
+        http,
+        cliente,
+        &token,
+        "Venta vs inventario",
+        esquema.clave,
+        esquema.dimensiones.iter().any(|d| d == artus::DIMENSION_DE_FIN_DE_OP),
+        indicador,
+        &dimension,
+        &dms_de,
+        hoy,
+    )
+    .await
+    {
+        criterios.push(criterio);
+    }
+
+    // Homologación: Compañía y Sucursal llenas con sus subatributos (mismo examen que Objetivos Servicio).
+    match venta_vs_inventario::homologacion::filas(
+        http,
+        &cliente.direccion_api,
+        &token,
+        esquema.clave,
+        &dimension,
+        desde_mes,
+        hoy,
+    )
+    .await
+    {
+        Ok((filas, completa)) => {
+            let veredicto = venta_vs_inventario::homologacion::homologacion_de("Venta vs inventario", &filas, &dms_de);
+            println!(
+                "  Homologación (Venta vs inventario, {} filas): {}",
+                filas.len(),
+                nota_o_sin_nota(veredicto.calificacion)
+            );
+            println!("  {}", veredicto.motivo);
+            let mut criterio = salida::criterio_de_homologacion_de_objetivo(&veredicto);
+            criterio.regla = venta_vs_inventario::homologacion::REGLA_TEXTO.to_string();
+            if !completa {
+                salida::marcar_lectura_incompleta(&mut criterio, "homologación");
+            }
+            criterios.push(criterio);
+        }
+        Err(error) => println!("  Homologación (Venta vs inventario): {error}"),
+    }
+
+    // Nulls o *NA y Formato de datos: leen las mismas dimensiones (todas las del cubo menos el servidor y las de tiempo),
+    // una sola vez, y las dos calificaciones se arman sobre esa lectura (ver venta_vs_inventario::nulos y ::formateo_default).
+    let por_leer = venta_vs_inventario::formateo_default::dimensiones_a_revisar(&esquema.nombres_de_dimensiones, &dimension);
+    let peticiones_antes = red::peticiones();
+    let mut dimensiones_completas = true;
+    let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
+    for (slug, nombre) in &por_leer {
+        match inventario_autos::nulos::leer_campo_con_indicador(
+            http,
+            &cliente.direccion_api,
+            &token,
+            esquema.clave,
+            indicador,
+            &dimension,
+            slug,
+            nombre,
+            desde_mes,
+            hoy,
+        )
+        .await
+        {
+            Ok((campo, completo)) => {
+                if !completo {
+                    dimensiones_completas = false;
+                }
+                campos.push(campo);
+            }
+            Err(error) => {
+                dimensiones_completas = false;
+                println!("  Nulls/Formato (Venta vs inventario): no se pudo leer «{nombre}»: {error}");
+            }
+        }
+    }
+    println!(
+        "  Venta vs inventario › {} dimensiones leídas de {} ({} peticiones, desde {desde_mes}).",
+        campos.len(),
+        por_leer.len(),
+        red::peticiones() - peticiones_antes
+    );
+
+    let veredicto_nulos = venta_vs_inventario::nulos::nulos(&campos, &dms_de);
+    println!("  Nulls o *NA (Venta vs inventario): {:.2} / 10 · {}", veredicto_nulos.calificacion, veredicto_nulos.motivo);
+    let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
+    criterio_nulos.regla = venta_vs_inventario::nulos::REGLA_TEXTO.to_string();
+    if !dimensiones_completas {
+        salida::marcar_lectura_incompleta(&mut criterio_nulos, "nulls");
+    }
+    criterios.push(criterio_nulos);
+
+    let roles: BTreeMap<String, venta_vs_inventario::formateo_default::Rol> = por_leer
+        .iter()
+        .map(|(slug, nombre)| (nombre.clone(), venta_vs_inventario::formateo_default::rol_de(slug, nombre)))
+        .collect();
+    let veredicto_formato = venta_vs_inventario::formateo_default::formateo(&campos, &roles, &dms_de);
+    println!(
+        "  Formato de datos (Venta vs inventario): {:.2} / 10 · {}",
+        veredicto_formato.calificacion, veredicto_formato.motivo
+    );
+    let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
+    criterio_formato.criterio = "Formato de datos".to_string();
+    criterio_formato.regla = venta_vs_inventario::formateo_default::REGLA_TEXTO.to_string();
+    if !dimensiones_completas {
+        salida::marcar_lectura_incompleta(&mut criterio_formato, "formateo de datos");
+    }
+    criterios.push(criterio_formato);
+
+    let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (servidor, dms) in &dms_de {
+        universo.entry(dms.clone()).or_default().push(servidor.clone());
+    }
+    let agregados = salida::completar_servidores_sin_registros(&mut criterios, &universo);
+    if agregados > 0 {
+        println!("  Sin registros en el último año: {agregados} servidor(es) quedan sin nota (no cuentan en los promedios).");
+    }
+
+    let cubo = salida::cubo("Venta vs Inventario", hoy, fecha_esperada, criterios);
+    let archivo = salida::ArchivoDelCliente {
+        cliente: cliente.identificador.clone(),
+        tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
+        cubo,
+    };
+    let ruta_del_archivo = salida::guardar_en(&salida::CARPETA_DE_VENTA_VS_INVENTARIO, &cliente.identificador, &archivo)?;
+    println!(
+        "  Archivo guardado: {} ({} peticiones)",
+        ruta_del_archivo.display(),
+        red::peticiones() - peticiones_al_inicio
+    );
+    enviar_al_backend(http, backend, &archivo).await;
+    Ok(())
+}
+
 /// Imprime en pantalla el resultado de un criterio de Finanzas: el cubo, cada DMS y cada servidor con su nota.
 fn mostrar_resultado_de_finanzas(titulo: &str, resultado: &finanzas::Resultado) {
     println!("  {titulo}: {} · {}", nota_o_sin_nota(resultado.calificacion), resultado.motivo);
@@ -3745,7 +3924,7 @@ async fn enviar_al_backend(http: &Client, backend: Option<&SesionDelBackend>, ar
     {
         Ok(guardada) => {
             println!(
-                "  Backend: {} evaluaciones guardadas (una por DMS) del cliente «{}», {} criterios con nota:",
+                "  Backend: {} evaluaciones guardadas (una por DMS) del cliente «{}», {} criterios (con o sin nota):",
                 guardada.evaluaciones.len(),
                 guardada.cliente,
                 guardada.criterios_guardados.len()
