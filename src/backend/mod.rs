@@ -165,6 +165,7 @@ impl SesionDelBackend {
         loop {
             let numero = pagina.to_string();
             crate::red::pausa().await;
+            let t_respuesta = std::time::Instant::now();
             let respuesta = http
                 .get(&direccion)
                 .header(ACCEPT, "application/json")
@@ -190,6 +191,7 @@ impl SesionDelBackend {
                 .json()
                 .await
                 .map_err(|error| format!("respuesta del monitor con formato inesperado: {error}"))?;
+            crate::red::sumar_respuesta_del_backend(t_respuesta.elapsed());
 
             let tareas = carga
                 .get("tasks")
@@ -275,6 +277,7 @@ async fn catalogo_de_erp(http: &Client, direccion: &str, cookie: &str) -> Result
 /// GET con la cookie de sesión que devuelve JSON.
 async fn leer_json(http: &Client, direccion: &str, cookie: &str) -> Result<Value, String> {
     crate::red::pausa().await;
+    let t_respuesta = std::time::Instant::now();
     let respuesta = http
         .get(direccion)
         .header(ACCEPT, "application/json")
@@ -288,10 +291,12 @@ async fn leer_json(http: &Client, direccion: &str, cookie: &str) -> Result<Value
         let cuerpo = respuesta.text().await.unwrap_or_default();
         return Err(format!("el backend respondió {estado} ({direccion}): {}", recortar(&cuerpo)));
     }
-    respuesta
+    let carga = respuesta
         .json::<Value>()
         .await
-        .map_err(|error| format!("respuesta con formato inesperado ({direccion}): {error}"))
+        .map_err(|error| format!("respuesta con formato inesperado ({direccion}): {error}"));
+    crate::red::sumar_respuesta_del_backend(t_respuesta.elapsed());
+    carga
 }
 
 fn items_de(carga: &Value) -> Vec<Value> {

@@ -8,7 +8,7 @@
 //!
 //! El servidor vale 10 solo si sus tres campos llegan al día hábil anterior; si cualquiera no llega (o no tiene fecha
 //! válida), el servidor vale 5. El DMS promedia a sus servidores
-//! con nota y el cubo a sus DMS. Un servidor sin movimientos en el último año no se califica y su nota lo dice.
+//! con nota y el cubo a sus DMS. Un servidor sin movimientos en el mes en curso no se califica y su nota lo dice.
 //!
 //! Esta parte es pura: no hace red ni lee archivos, solo califica datos ya obtenidos.
 
@@ -33,7 +33,7 @@ pub const CAMPOS: [(&str, &str); 3] = [
 pub const CALIFICACION_MALA: f64 = 5.0;
 
 /// Texto de la regla para el archivo de salida.
-pub const REGLA_TEXTO: &str = "Por servidor, con existencia distinta de 0 y la fecha máxima de cada campo (Fecha Última Venta, Fecha Última Compra y Fecha Alta Refacción): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso o si el campo no tiene fecha válida. El servidor vale 10 solo si sus tres campos llegan al día hábil anterior; si cualquiera no llega (o no tiene fecha válida), vale 5. El DMS y el cubo promedian. Un servidor sin movimientos en el último año no se califica.";
+pub const REGLA_TEXTO: &str = "Por servidor, con existencia distinta de 0 y la fecha máxima de cada campo (Fecha Última Venta, Fecha Última Compra y Fecha Alta Refacción): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso o si el campo no tiene fecha válida. El servidor vale 10 solo si sus tres campos llegan al día hábil anterior; si cualquiera no llega (o no tiene fecha válida), vale 5. El DMS y el cubo promedian. Un servidor sin movimientos en el mes en curso no se califica.";
 
 /// La última fecha de un servidor en cada campo (`None` si el campo no tiene fecha válida con existencia).
 #[derive(Debug, Clone)]
@@ -54,7 +54,7 @@ pub struct CampoDelServidor {
     pub calificacion: f64,
 }
 
-/// Veredicto de un servidor. `None` si no tuvo movimientos en el último año (no se califica).
+/// Veredicto de un servidor. `None` si no tuvo movimientos en el mes en curso (no se califica).
 #[derive(Debug, Clone)]
 pub struct VeredictoDeServidor {
     pub servidor: String,
@@ -81,7 +81,7 @@ pub struct Veredicto {
 
 /// Junta las filas de cada campo por servidor: la última fecha de cada campo. `filas_por_campo` trae, por campo (nombre
 /// en el mismo orden que [`CAMPOS`]), sus filas ya leídas (servidor, fecha, existencia). Devuelve los servidores con
-/// movimientos y los del DMS sin movimientos en el último año.
+/// movimientos y los del DMS sin movimientos en el mes en curso.
 pub fn fechas_por_servidor(
     filas_por_campo: &[(&str, Vec<FilaDeInventario>)],
     dms_de: &BTreeMap<String, String>,
@@ -162,7 +162,7 @@ pub fn informacion_actualizada(
             servidor: faltante.servidor.clone(),
             calificacion: None,
             campos: Vec::new(),
-            nota: "Sin movimientos con existencia en el último año: no se califica.".to_string(),
+            nota: "Sin movimientos con existencia en el mes en curso: no se califica.".to_string(),
         });
     }
 
@@ -179,7 +179,7 @@ pub fn informacion_actualizada(
         return Veredicto {
             calificacion: 0.0,
             dms,
-            motivo: "Sin servidores con fechas de Inventario Refacciones en el último año.".to_string(),
+            motivo: "Sin servidores con fechas de Inventario Refacciones en el mes en curso.".to_string(),
         };
     }
     let calificacion = promedio(&calificaciones_de_dms);
@@ -221,7 +221,7 @@ fn motivo_del_cubo(dms: &[VeredictoDeDms]) -> String {
     );
     let sin_nota = todos.len() - calificados.len();
     if sin_nota > 0 {
-        motivo.push_str(&format!(" {sin_nota} servidor(es) sin movimientos en el último año no se califican."));
+        motivo.push_str(&format!(" {sin_nota} servidor(es) sin movimientos en el mes en curso no se califican."));
     }
     motivo
 }

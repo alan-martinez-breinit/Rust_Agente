@@ -34,7 +34,7 @@ struct Solicitud<'a, T: Serialize> {
 }
 
 /// El cubo tal como se manda: **con** los criterios sin nota (`calificacion: null`). Su motivo («Sin servidores con filas en el
-/// último año…») es lo que explica en la pantalla por qué un criterio salió sin calificación. El backend los guarda sin nota
+/// mes en curso…») es lo que explica en la pantalla por qué un criterio salió sin calificación. El backend los guarda sin nota
 /// y con su motivo (antes exigía un número en cada criterio y por eso se descartaban aquí).
 pub fn cubo_para_enviar(cubo: &CuboDelArchivo) -> Result<serde_json::Value, String> {
     serde_json::to_value(cubo).map_err(|e| format!("no se pudo preparar el cubo: {e}"))

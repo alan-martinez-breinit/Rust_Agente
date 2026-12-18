@@ -13,3 +13,9 @@ cache/
 
 # Bases SQLite temporales de cada corrida. No versionar.
 temp/
+
+# Logs de correr_paralelo.ps1. No versionar.
+logs/
+
+# Traza de tiempos por cliente y cubo (traza.rs). No versionar.
+trazas/

@@ -759,9 +759,9 @@ fn rutas_de(
     veredicto.dms.iter().flat_map(|dms| dms.servidores.iter().map(|servidor| servidor.ruta)).collect()
 }
 
-const REGLA_FECHA_FIN_OP: &str = "Se usa FechaFinOP, con existencia distinta de 0. Por servidor: 10 si su FechaFinOP es hoy. Si es la del día hábil anterior: 10 si el servidor corre antes de medianoche y 5 si corre después o no hay dato de su horario. Cualquier otra fecha: 5. El horario sale de «Cargas de noche» del backend (cuenta el tramo con más ejecuciones). El DMS y el cubo promedian. Un servidor sin movimientos en el último año no se califica.";
-const REGLA_FECHA_ENTRADA: &str = "Se usa Fecha Entrada Inventario, con existencia distinta de 0 y la fecha máxima por servidor. 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en cualquier otro caso. El DMS y el cubo promedian. Un servidor sin movimientos en el último año no se califica.";
-const REGLA_MIXTA: &str = "Cada servidor usa la ruta de su DMS. SIA, QUITER e INTEGRAL van por Fecha Entrada Inventario; los demás van por FechaFinOP si el cubo la trae, y por Fecha Entrada Inventario si no. Con FechaFinOP: 10 si es hoy; si es el día hábil anterior, 10 si el servidor corre antes de medianoche y 5 si corre después o no hay dato; cualquier otra fecha, 5. Con Fecha Entrada Inventario (fecha máxima por servidor): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso. El DMS y el cubo promedian. Un servidor sin movimientos en el último año no se califica.";
+const REGLA_FECHA_FIN_OP: &str = "Se usa FechaFinOP, con existencia distinta de 0. Por servidor: 10 si su FechaFinOP es hoy. Si es la del día hábil anterior: 10 si el servidor corre antes de medianoche y 5 si corre después o no hay dato de su horario. Cualquier otra fecha: 5. El horario sale de «Cargas de noche» del backend (cuenta el tramo con más ejecuciones). El DMS y el cubo promedian. Un servidor sin movimientos en el mes en curso no se califica.";
+const REGLA_FECHA_ENTRADA: &str = "Se usa Fecha Entrada Inventario, con existencia distinta de 0 y la fecha máxima por servidor. 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en cualquier otro caso. El DMS y el cubo promedian. Un servidor sin movimientos en el mes en curso no se califica.";
+const REGLA_MIXTA: &str = "Cada servidor usa la ruta de su DMS. SIA, QUITER e INTEGRAL van por Fecha Entrada Inventario; los demás van por FechaFinOP si el cubo la trae, y por Fecha Entrada Inventario si no. Con FechaFinOP: 10 si es hoy; si es el día hábil anterior, 10 si el servidor corre antes de medianoche y 5 si corre después o no hay dato; cualquier otra fecha, 5. Con Fecha Entrada Inventario (fecha máxima por servidor): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso. El DMS y el cubo promedian. Un servidor sin movimientos en el mes en curso no se califica.";
 
 /// Criterio «Información actualizada» de Inventario Autos: calificación del servidor por la ruta del cubo (FechaFinOP o
 /// Fecha Entrada Inventario), con el detalle por sucursal en las notas.
@@ -1318,6 +1318,7 @@ pub const CARPETA_DE_OBJETIVO_SERVICIO: [&str; 2] = ["evaluaciones", "objetivos 
 
 /// Escribe `<CLIENTE>.json` en la carpeta indicada y devuelve su ruta.
 pub fn guardar_en(carpeta: &[&str], cliente: &str, archivo: &ArchivoDelCliente) -> Result<PathBuf, String> {
+    let _paso = crate::traza::paso("Cierre · escribir el JSON de resultado en disco");
     let carpeta: PathBuf = carpeta.iter().collect();
     fs::create_dir_all(&carpeta)
         .map_err(|error| format!("no se pudo crear '{}': {error}", carpeta.display()))?;

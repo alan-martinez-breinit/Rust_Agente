@@ -35,8 +35,48 @@ pub const VALORES_PERMITIDOS: [&str; 2] = ["Flotilla", "Menudeo"];
 /// Dimensiones que se leen, en orden: Compañía, Sucursal y Tipo de venta. El servidor va antes, en la lectura.
 pub const DIMENSIONES: [&str; 3] = ["companias", "sucursal", "tipo-de-venta"];
 
+/// Cuáles de [`DIMENSIONES`] trae el cubo de un cliente. Lo que no trae no se lee ni se califica: el examen se hace con lo
+/// que sí hay y se reescala a 10 (igual que CxC cuando no trae Área de Negocio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Presentes {
+    pub companias: bool,
+    pub sucursal: bool,
+    pub tipo_de_venta: bool,
+}
+
+impl Presentes {
+    pub const TODAS: Presentes = Presentes { companias: true, sucursal: true, tipo_de_venta: true };
+
+    /// Las dimensiones que trae el cubo, con el nombre que le da cada cliente (ver `artus::slug_en_cubo`).
+    pub fn del_cubo(dimensiones: &[String]) -> Presentes {
+        let faltan = crate::artus::dimensiones_que_faltan(&DIMENSIONES, dimensiones);
+        let esta = |canonica: &str| !faltan.iter().any(|f| f == canonica);
+        Presentes { companias: esta(DIMENSIONES[0]), sucursal: esta(DIMENSIONES[1]), tipo_de_venta: esta(DIMENSIONES[2]) }
+    }
+
+    /// `false` si el cubo no trae ninguna: no hay nada que calificar.
+    pub fn alguna(&self) -> bool {
+        self.companias || self.sucursal || self.tipo_de_venta
+    }
+
+    /// Los nombres de lo que el cubo no trae.
+    pub fn faltantes(&self) -> Vec<&'static str> {
+        let mut faltan = Vec::new();
+        if !self.companias {
+            faltan.push("Compañía");
+        }
+        if !self.sucursal {
+            faltan.push("Sucursal");
+        }
+        if !self.tipo_de_venta {
+            faltan.push("Tipo de venta");
+        }
+        faltan
+    }
+}
+
 /// La regla del criterio, en una frase (va en el criterio del JSON).
-pub const REGLA_TEXTO: &str = "Examen de 10 puntos por DMS, sin las filas de Tipo de venta Intercambio. 2.1: Compañía y Sucursal llenas con sus subatributos (2.5 cada una; vacío, NULL o NA la pierde). 2.2: Tipo de venta solo Flotilla o Menudeo (5 × valores válidos / valores distintos; vacío y NA cuentan como valores). La suma se redondea al entero más cercano; el cubo promedia sus DMS.";
+pub const REGLA_TEXTO: &str = "Examen de 10 puntos por DMS, sin las filas de Tipo de venta Intercambio. 2.1: Compañía y Sucursal llenas con sus subatributos (2.5 cada una; vacío, NULL o NA la pierde). 2.2: Tipo de venta solo Flotilla o Menudeo (5 × valores válidos / valores distintos; vacío y NA cuentan como valores). La suma se redondea al entero más cercano; Si el cubo no trae alguna de esas dimensiones, esa parte no se califica y el examen se reescala a 10. El cubo promedia sus DMS.";
 
 /// Una fila de la lectura: el servidor y los valores de cada dimensión (`None` si vino nulo).
 #[derive(Debug, Clone)]
@@ -96,10 +136,16 @@ pub async fn filas(
     token: &str,
     clave_del_cubo: i64,
     dimension_de_servidor: &str,
+    presentes: Presentes,
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<(Vec<Fila>, bool), String> {
-    let dimensiones = [dimension_de_servidor, DIMENSIONES[0], DIMENSIONES[1], DIMENSIONES[2]];
+    let mut dimensiones = vec![dimension_de_servidor];
+    for (slug, presente) in DIMENSIONES.iter().zip([presentes.companias, presentes.sucursal, presentes.tipo_de_venta]) {
+        if presente {
+            dimensiones.push(slug);
+        }
+    }
     let lectura = crate::lectura::leer_completa_con_indicador(
         http,
         direccion_api,
@@ -115,11 +161,26 @@ pub async fn filas(
     let filas = lectura
         .filas
         .into_iter()
-        .map(|fila| Fila {
-            servidor: fila.valores.first().cloned().flatten().unwrap_or_else(|| SIN_SERVIDOR.to_string()),
-            companias: fila.valores.get(1).cloned().flatten(),
-            sucursal: fila.valores.get(2).cloned().flatten(),
-            tipo_de_venta: fila.valores.get(3).cloned().flatten(),
+        .map(|fila| {
+            // Las columnas llegan en orden y solo las dimensiones que el cubo trae: las ausentes quedan en `None`.
+            let mut posicion = 1;
+            let mut siguiente = |presente: bool| {
+                if !presente {
+                    return None;
+                }
+                let valor = fila.valores.get(posicion).cloned().flatten();
+                posicion += 1;
+                valor
+            };
+            let companias = siguiente(presentes.companias);
+            let sucursal = siguiente(presentes.sucursal);
+            let tipo_de_venta = siguiente(presentes.tipo_de_venta);
+            Fila {
+                servidor: fila.valores.first().cloned().flatten().unwrap_or_else(|| SIN_SERVIDOR.to_string()),
+                companias,
+                sucursal,
+                tipo_de_venta,
+            }
         })
         .collect();
     Ok((filas, completa))
@@ -174,7 +235,11 @@ fn es_intercambio(valor: Option<&str>) -> bool {
 }
 
 /// Califica el examen sobre estas filas. `None` si no queda ninguna después de excluir «Intercambio».
-pub fn examen(filas: &[&Fila]) -> Option<Examen> {
+pub fn examen(filas: &[&Fila], presentes: Presentes) -> Option<Examen> {
+    if !presentes.alguna() {
+        return None;
+    }
+    // Sin la dimensión de Tipo de venta no hay filas de Intercambio que excluir.
     let consideradas: Vec<&Fila> = filas.iter().copied().filter(|fila| !es_intercambio(tipo_de_venta(fila))).collect();
     if consideradas.is_empty() {
         return None;
@@ -183,7 +248,13 @@ pub fn examen(filas: &[&Fila]) -> Option<Examen> {
     // 2.1: Compañía y Sucursal, cada una vale la mitad y se pierde si alguna fila falla.
     let mitad = PUNTOS_2_1 / 2.0;
     let mut preguntas_2_1 = Vec::new();
-    for (nombre, valor_de) in [("Compañía", companias as fn(&Fila) -> Option<&str>), ("Sucursal", sucursal as fn(&Fila) -> Option<&str>)] {
+    for (nombre, valor_de, presente) in [
+        ("Compañía", companias as fn(&Fila) -> Option<&str>, presentes.companias),
+        ("Sucursal", sucursal as fn(&Fila) -> Option<&str>, presentes.sucursal),
+    ] {
+        if !presente {
+            continue;
+        }
         let malas: Vec<String> = consideradas
             .iter()
             .filter(|fila| incumple(Regla::Llena, valor_de(fila)))
@@ -205,43 +276,71 @@ pub fn examen(filas: &[&Fila]) -> Option<Examen> {
         preguntas_2_1.push(Pregunta { nombre, valor: mitad, ganado, detalle });
     }
     let ganado_2_1: f64 = preguntas_2_1.iter().map(|p| p.ganado).sum();
+    let disponible_2_1 = mitad * preguntas_2_1.len() as f64;
 
-    // 2.2: Tipo de venta, valores válidos sobre valores distintos.
-    let distintos: BTreeSet<String> = consideradas.iter().map(|fila| clave_de(tipo_de_venta(fila))).collect();
-    let permitidos: BTreeSet<String> = VALORES_PERMITIDOS.iter().map(|valor| clave_de(Some(valor))).collect();
-    let validos: BTreeSet<&String> = distintos.iter().filter(|clave| permitidos.contains(*clave)).collect();
-    let no_validos: Vec<&String> = distintos.iter().filter(|clave| !permitidos.contains(*clave)).collect();
-    let ganado_2_2 = PUNTOS_2_2 * validos.len() as f64 / distintos.len() as f64;
-    let mut detalle_2_2 = Vec::new();
-    if !no_validos.is_empty() {
-        detalle_2_2.push(format!(
-            "Tipo de venta: {} de {} valores no son válidos ({})",
-            no_validos.len(),
-            distintos.len(),
-            no_validos.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ")
-        ));
-    }
-    let pregunta_2_2 = Pregunta { nombre: "Tipo de venta", valor: PUNTOS_2_2, ganado: ganado_2_2, detalle: detalle_2_2 };
+    // 2.2: Tipo de venta, valores válidos sobre valores distintos (solo si el cubo la trae).
+    let pregunta_2_2 = if presentes.tipo_de_venta {
+        let distintos: BTreeSet<String> = consideradas.iter().map(|fila| clave_de(tipo_de_venta(fila))).collect();
+        let permitidos: BTreeSet<String> = VALORES_PERMITIDOS.iter().map(|valor| clave_de(Some(valor))).collect();
+        let validos: BTreeSet<&String> = distintos.iter().filter(|clave| permitidos.contains(*clave)).collect();
+        let no_validos: Vec<&String> = distintos.iter().filter(|clave| !permitidos.contains(*clave)).collect();
+        let ganado_2_2 = PUNTOS_2_2 * validos.len() as f64 / distintos.len() as f64;
+        let mut detalle_2_2 = Vec::new();
+        if !no_validos.is_empty() {
+            detalle_2_2.push(format!(
+                "Tipo de venta: {} de {} valores no son válidos ({})",
+                no_validos.len(),
+                distintos.len(),
+                no_validos.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        Some((
+            Pregunta { nombre: "Tipo de venta", valor: PUNTOS_2_2, ganado: ganado_2_2, detalle: detalle_2_2 },
+            format!(
+                "2.2 Tipo de venta: {} de {} valores válidos; gana {ganado_2_2:.2} de {PUNTOS_2_2:.0}.",
+                validos.len(),
+                distintos.len()
+            ),
+        ))
+    } else {
+        None
+    };
 
-    let total = ganado_2_1 + ganado_2_2;
+    // Lo que el cubo no trae no se califica: se suman solo los puntos de lo que sí hay y el examen se reescala a 10.
+    let disponible = disponible_2_1 + if pregunta_2_2.is_some() { PUNTOS_2_2 } else { 0.0 };
+    let ganado = ganado_2_1 + pregunta_2_2.as_ref().map(|(p, _)| p.ganado).unwrap_or(0.0);
+    let total = ganado * (PUNTOS_2_1 + PUNTOS_2_2) / disponible;
     let calificacion = ((total + 0.5).floor()).clamp(0.0, 10.0);
 
-    let mut partes = vec![format!(
-        "2.1 Compañía y Sucursal: gana {ganado_2_1:.1} de {PUNTOS_2_1:.0}.",
-    )];
-    partes.push(format!(
-        "2.2 Tipo de venta: {} de {} valores válidos; gana {ganado_2_2:.2} de {PUNTOS_2_2:.0}.",
-        validos.len(),
-        distintos.len()
-    ));
-    let detalle: Vec<String> = preguntas_2_1.iter().chain(std::iter::once(&pregunta_2_2)).flat_map(|p| p.detalle.clone()).collect();
+    let nombres_2_1: Vec<&str> = preguntas_2_1.iter().map(|p| p.nombre).collect();
+    let de_2_1 = if (disponible_2_1 - PUNTOS_2_1).abs() < 1e-9 { format!("{PUNTOS_2_1:.0}") } else { format!("{disponible_2_1:.1}") };
+    let mut partes = Vec::new();
+    if !nombres_2_1.is_empty() {
+        partes.push(format!("2.1 {}: gana {ganado_2_1:.1} de {de_2_1}.", nombres_2_1.join(" y ")));
+    }
+    if let Some((_, texto)) = &pregunta_2_2 {
+        partes.push(texto.clone());
+    }
+    let ausentes = presentes.faltantes();
+    if !ausentes.is_empty() {
+        partes.push(format!(
+            "El cubo no trae {}: no se califica{} y el examen se reescala a 10.",
+            ausentes.join(", "),
+            if ausentes.len() == 1 { "" } else { "n" }
+        ));
+    }
+    let detalle: Vec<String> = preguntas_2_1
+        .iter()
+        .chain(pregunta_2_2.iter().map(|(p, _)| p))
+        .flat_map(|p| p.detalle.clone())
+        .collect();
     if !detalle.is_empty() {
         partes.push(format!("Falla en: {}.", detalle.join("; ")));
     }
     partes.push(format!("Total {total:.2}, calificación {calificacion:.0}."));
 
     let mut preguntas = preguntas_2_1;
-    preguntas.push(pregunta_2_2);
+    preguntas.extend(pregunta_2_2.map(|(p, _)| p));
     Some(Examen {
         calificacion,
         filas: consideradas.len(),
@@ -262,6 +361,11 @@ pub fn dms_de_servidor(dms_de: &BTreeMap<String, String>, servidor: &str) -> Str
 
 /// Califica la homologación de Objetivos Autos por DMS y cubo. `dms_de` lleva servidor → DMS.
 pub fn homologacion(filas: &[Fila], dms_de: &BTreeMap<String, String>) -> Veredicto {
+    homologacion_con(filas, dms_de, Presentes::TODAS)
+}
+
+/// Lo mismo que [`homologacion`] para un cubo que no trae todas las dimensiones: lo que falta no se califica.
+pub fn homologacion_con(filas: &[Fila], dms_de: &BTreeMap<String, String>, presentes: Presentes) -> Veredicto {
     let mut por_dms: BTreeMap<String, Vec<&Fila>> = BTreeMap::new();
     for fila in filas {
         por_dms.entry(dms_de_servidor(dms_de, &fila.servidor)).or_default().push(fila);
@@ -278,10 +382,10 @@ pub fn homologacion(filas: &[Fila], dms_de: &BTreeMap<String, String>) -> Veredi
                 .into_iter()
                 .map(|(servidor, del_servidor)| ServidorObjetivo {
                     servidor: servidor.to_string(),
-                    examen: examen(&del_servidor),
+                    examen: examen(&del_servidor, presentes),
                 })
                 .collect();
-            DmsObjetivo { dms: nombre, examen: examen(&del_dms), servidores }
+            DmsObjetivo { dms: nombre, examen: examen(&del_dms, presentes), servidores }
         })
         .collect();
 
@@ -389,5 +493,32 @@ mod pruebas {
         // BPRO: 10. TXT: 8 (compañía vacía). Cubo: 9.
         let veredicto = homologacion(&filas, &dms);
         assert_eq!(veredicto.calificacion, Some(9.0));
+    }
+
+    #[test]
+    fn sin_la_dimension_de_tipo_de_venta_se_ignora_y_se_reescala_a_diez() {
+        // Cubo sin Tipo de venta: Compañía y Sucursal bien => 5 de 5 => 10 de 10.
+        let presentes = Presentes { companias: true, sucursal: true, tipo_de_venta: false };
+        let filas = vec![fila("A", Some("X"), Some("Y"), None)];
+        let examen = homologacion_con(&filas, &dms(), presentes).dms[0].examen.clone().expect("examen");
+        assert_eq!(examen.calificacion, 10.0);
+        assert_eq!(examen.preguntas.len(), 2);
+        assert!(examen.motivo.contains("El cubo no trae Tipo de venta"), "{}", examen.motivo);
+    }
+
+    #[test]
+    fn sin_tipo_de_venta_una_sucursal_vacia_pierde_la_mitad_reescalada() {
+        // Compañía bien (2.5) y Sucursal vacía (0) de 5 disponibles => 5 de 10.
+        let presentes = Presentes { companias: true, sucursal: true, tipo_de_venta: false };
+        let filas = vec![fila("A", Some("X"), None, None)];
+        let examen = homologacion_con(&filas, &dms(), presentes).dms[0].examen.clone().expect("examen");
+        assert_eq!(examen.calificacion, 5.0);
+    }
+
+    #[test]
+    fn sin_ninguna_dimension_no_hay_nota() {
+        let presentes = Presentes { companias: false, sucursal: false, tipo_de_venta: false };
+        let filas = vec![fila("A", None, None, None)];
+        assert_eq!(homologacion_con(&filas, &dms(), presentes).calificacion, None);
     }
 }

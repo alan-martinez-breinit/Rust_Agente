@@ -46,7 +46,14 @@ pub fn leer_en(carpeta: &Path, nombre: &str, vigencia: Duration) -> Option<Strin
 
 pub fn guardar_en(carpeta: &Path, nombre: &str, contenido: &str) -> io::Result<()> {
     fs::create_dir_all(carpeta)?;
-    fs::write(ruta_de(carpeta, nombre), contenido)
+    // Se escribe en un archivo aparte y se renombra: si otra corrida en paralelo lee el caché a la vez, nunca ve un
+    // archivo a medias.
+    let destino = ruta_de(carpeta, nombre);
+    let temporal = destino.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temporal, contenido)?;
+    fs::rename(&temporal, &destino).inspect_err(|_| {
+        let _ = fs::remove_file(&temporal);
+    })
 }
 
 fn ruta_de(carpeta: &Path, nombre: &str) -> PathBuf {

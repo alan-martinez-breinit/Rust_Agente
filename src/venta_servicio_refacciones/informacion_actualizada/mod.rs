@@ -180,7 +180,7 @@ fn nota_sin_informacion(ultimo_dia: Option<NaiveDate>) -> String {
             "Sin información en la ventana de revisión: no se califica. Su última fecha de información es {}.",
             formato_dia(dia)
         ),
-        None => "Sin información en la ventana de revisión ni en el último año: no se califica.".to_string(),
+        None => "Sin información en el mes en curso: no se califica.".to_string(),
     }
 }
 
@@ -348,6 +348,6 @@ mod pruebas {
         assert_eq!(veredicto.calificacion, 0.0);
         let b = &veredicto.dms[0].servidores[0];
         assert_eq!(b.calificacion, None);
-        assert!(b.nota.as_deref().unwrap_or("").contains("último año"), "nota: {:?}", b.nota);
+        assert!(b.nota.as_deref().unwrap_or("").contains("mes en curso"), "nota: {:?}", b.nota);
     }
 }

@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use reqwest::Client;
 
 use crate::artus::INDICADOR_DE_FINANZAS;
-pub use crate::objetivo_servicios::homologacion::{DIMENSIONES, Fila, REGLA_TEXTO, homologacion_de};
+pub use crate::objetivo_servicios::homologacion::{Fila, Presentes, REGLA_TEXTO, homologacion_de};
 
 /// Filas del cubo con servidor, Compañía y Sucursal y Saldo Final distinto de 0. Devuelve también si la lectura quedó completa.
 pub async fn filas(
@@ -16,10 +16,12 @@ pub async fn filas(
     token: &str,
     clave_del_cubo: i64,
     dimension_de_servidor: &str,
+    presentes: Presentes,
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<(Vec<Fila>, bool), String> {
-    let dimensiones = [dimension_de_servidor, DIMENSIONES[0], DIMENSIONES[1]];
+    let mut dimensiones = vec![dimension_de_servidor];
+    dimensiones.extend(presentes.a_leer());
     let lectura = crate::lectura::leer_completa_con_indicador(
         http,
         direccion_api,
@@ -36,10 +38,13 @@ pub async fn filas(
         .filas
         .into_iter()
         .filter(|fila| fila.unidades.abs() > 0.005)
-        .map(|fila| Fila {
-            servidor: fila.valores.first().cloned().flatten().unwrap_or_else(|| "(sin servidor)".to_string()),
-            companias: fila.valores.get(1).cloned().flatten(),
-            sucursal: fila.valores.get(2).cloned().flatten(),
+        .map(|fila| {
+            let (companias, sucursal) = presentes.repartir(&fila.valores);
+            Fila {
+                servidor: fila.valores.first().cloned().flatten().unwrap_or_else(|| "(sin servidor)".to_string()),
+                companias,
+                sucursal,
+            }
         })
         .collect();
     Ok((filas, completa))

@@ -56,6 +56,7 @@ pub struct Lectura {
 }
 
 /// Una consulta suelta: sus filas y si Artus la dio exacta.
+#[derive(Clone)]
 struct Pagina {
     filas: Vec<Fila>,
     exacta: bool,
@@ -87,6 +88,17 @@ pub struct Extraccion {
 
 static BASE_TEMPORAL: Mutex<Option<BaseAncha>> = Mutex::new(None);
 
+/// Lecturas ya hechas a Artus en esta evaluación (cliente × cubo), por consulta exacta (cubo, indicadores, dimensiones,
+/// filtros y periodo): si un criterio pide lo mismo que otro ya leyó, sale de aquí y no se vuelve a pedir.
+static LECTURAS_HECHAS: Mutex<Option<std::collections::HashMap<String, Pagina>>> = Mutex::new(None);
+
+/// Vacía las lecturas guardadas. Se llama al empezar cada cliente y cubo, para no mezclar datos de otro.
+pub fn reiniciar_lecturas_hechas() {
+    if let Ok(mut hechas) = LECTURAS_HECHAS.lock() {
+        *hechas = None;
+    }
+}
+
 /// Hace una sola lectura del periodo con `dimensiones` (slugs del cubo) y la devuelve como base temporal.
 pub async fn extraer_base(
     http: &Client,
@@ -99,7 +111,11 @@ pub async fn extraer_base(
     hasta: NaiveDate,
 ) -> Result<Extraccion, String> {
     let referencias: Vec<&str> = dimensiones.iter().map(String::as_str).collect();
+    let mut paso = crate::traza::paso("Extracción ancha de Artus (una lectura con todas las dimensiones)");
+    paso.detalle(format!("{} dimensiones, periodo {desde} → {hasta}", dimensiones.len()));
     let lectura = leer_completa_repartida(http, direccion_api, token, clave_del_cubo, indicadores, &referencias, desde, hasta).await?;
+    paso.detalle(format!("{} dimensiones, periodo {desde} → {hasta}, {} filas", dimensiones.len(), lectura.filas.len()));
+    paso.fin();
     Ok(Extraccion {
         clave_del_cubo,
         desde,
@@ -225,6 +241,8 @@ fn dias_entre(desde: NaiveDate, hasta: NaiveDate) -> Vec<NaiveDate> {
 /// Guarda la extracción en una tabla del archivo SQLite de `ruta` (el almacén temporal) y la deja activa: desde aquí
 /// los criterios se resuelven con consultas a esa tabla, sin volver a Artus.
 pub fn activar_base(extraccion: Extraccion, ruta: &Path) -> Result<usize, String> {
+    let mut paso = crate::traza::paso("Base temporal (SQLite): crear tabla e insertar la extracción");
+    paso.detalle(format!("{} filas × {} dimensiones", extraccion.filas.len(), extraccion.dimensiones.len()));
     let base = BaseAncha::crear(
         ruta,
         extraccion.clave_del_cubo,
@@ -287,6 +305,20 @@ fn leer_desde_base(
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Option<Lectura> {
+    let t = std::time::Instant::now();
+    let lectura = leer_desde_base_sin_traza(clave_del_cubo, dimensiones, indicador, filtros, desde, hasta)?;
+    crate::traza::consulta_a_base(dimensiones, lectura.filas.len(), t.elapsed());
+    Some(lectura)
+}
+
+fn leer_desde_base_sin_traza(
+    clave_del_cubo: i64,
+    dimensiones: &[&str],
+    indicador: &str,
+    filtros: &[Value],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+) -> Option<Lectura> {
     let activa = BASE_TEMPORAL.lock().ok()?;
     let base = activa.as_ref()?;
     if base.clave_del_cubo != clave_del_cubo || base.desde != desde || base.hasta != hasta {
@@ -319,7 +351,7 @@ pub async fn leer_completa_en_red(
     leer_completa_multi(http, direccion_api, token, clave_del_cubo, &[INDICADOR_DE_UNIDADES], &[], dimensiones, desde, hasta).await
 }
 
-/// Igual que [`leer_completa_en_red`] pero sobre el indicador que se indique (no usa la base temporal).
+/// Igual que [`leer_completa_en_red`] pero sobre el indicador que se indique (sí sale de la base temporal si esta cubre el periodo, las dimensiones y el indicador).
 #[allow(clippy::too_many_arguments)]
 pub async fn leer_completa_con_indicador(
     http: &Client,
@@ -554,7 +586,35 @@ fn filtro_de_servidor(dimension: &str, nombre: &str) -> Value {
 }
 
 impl Consulta<'_> {
+    /// Una lectura a Artus; si esa misma consulta ya se hizo en esta evaluación, se devuelve la guardada.
     async fn leer(
+        &self,
+        dimensiones: &[&str],
+        filtros: &[Value],
+        desde: NaiveDate,
+        hasta: NaiveDate,
+    ) -> Result<Pagina, String> {
+        let clave = format!(
+            "{}|{}|{:?}|{:?}|{}|{desde}|{hasta}",
+            self.direccion,
+            self.clave_del_cubo,
+            self.indicadores,
+            dimensiones,
+            serde_json::to_string(filtros).unwrap_or_default()
+        );
+        let t = std::time::Instant::now();
+        if let Some(pagina) = LECTURAS_HECHAS.lock().ok().and_then(|hechas| hechas.as_ref()?.get(&clave).cloned()) {
+            crate::traza::lectura_repetida(dimensiones, desde, hasta, pagina.filas.len(), t.elapsed());
+            return Ok(pagina);
+        }
+        let pagina = self.leer_de_artus(dimensiones, filtros, desde, hasta).await?;
+        if let Ok(mut hechas) = LECTURAS_HECHAS.lock() {
+            hechas.get_or_insert_with(Default::default).insert(clave, pagina.clone());
+        }
+        Ok(pagina)
+    }
+
+    async fn leer_de_artus(
         &self,
         dimensiones: &[&str],
         filtros: &[Value],
@@ -637,8 +697,9 @@ impl Consulta<'_> {
     /// POST con pausa y reintentos ante 429 (demasiadas peticiones).
     async fn pedir(&self, cuerpo: &Value) -> Result<Value, String> {
         for intento in 1..=REINTENTOS {
-            crate::red::pausa().await;
-            let respuesta = self
+            let espera = crate::red::pausa().await;
+            let t_respuesta = std::time::Instant::now();
+            let respuesta = match self
                 .http
                 .post(&self.direccion)
                 .bearer_auth(self.token)
@@ -646,21 +707,31 @@ impl Consulta<'_> {
                 .json(cuerpo)
                 .send()
                 .await
-                .map_err(|error| format!("error de red en la consulta: {error}"))?;
+            {
+                Ok(respuesta) => respuesta,
+                Err(error) => {
+                    crate::traza::peticion(cuerpo, intento, 0, None, espera, t_respuesta.elapsed());
+                    return Err(format!("error de red en la consulta: {error}"));
+                }
+            };
 
             let estado = respuesta.status();
             if estado == StatusCode::TOO_MANY_REQUESTS && intento < REINTENTOS {
+                crate::traza::peticion(cuerpo, intento, estado.as_u16(), None, espera, t_respuesta.elapsed());
                 crate::red::esperar_por_429(intento).await;
                 continue;
             }
             if !estado.is_success() {
                 let texto = respuesta.text().await.unwrap_or_default();
+                crate::traza::peticion(cuerpo, intento, estado.as_u16(), None, espera, t_respuesta.elapsed());
                 return Err(format!("consulta {estado}: {}", recortar(&texto)));
             }
-            return respuesta
+            let carga = respuesta
                 .json::<Value>()
                 .await
                 .map_err(|error| format!("respuesta de la consulta con formato inválido: {error}"));
+            crate::traza::peticion(cuerpo, intento, estado.as_u16(), carga.as_ref().ok(), espera, t_respuesta.elapsed());
+            return carga;
         }
         Err("la consulta siguió recibiendo 429 tras los reintentos".to_string())
     }

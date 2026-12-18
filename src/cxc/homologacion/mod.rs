@@ -23,6 +23,7 @@ use crate::backend::normalizar;
 use crate::inventario_autos::homologacion::{Regla, incumple};
 pub use crate::objetivo_autos::homologacion::{DmsObjetivo, Examen, Pregunta, ServidorObjetivo, Veredicto};
 use crate::objetivo_autos::homologacion::{dms_de_servidor, mostrar, promedio};
+pub use crate::objetivo_servicios::homologacion::Presentes;
 
 const SIN_SERVIDOR: &str = "(sin servidor)";
 const VACIO: &str = "(vacío)";
@@ -60,11 +61,13 @@ pub async fn filas(
     clave_del_cubo: i64,
     indicador: &str,
     dimension_de_servidor: &str,
+    presentes: Presentes,
     con_area: bool,
     desde: NaiveDate,
     hasta: NaiveDate,
 ) -> Result<(Vec<Fila>, bool), String> {
-    let mut dimensiones = vec![dimension_de_servidor, DIMENSIONES[0], DIMENSIONES[1]];
+    let mut dimensiones = vec![dimension_de_servidor];
+    dimensiones.extend(presentes.a_leer());
     if con_area {
         dimensiones.push(DIMENSION_DE_AREA);
     }
@@ -83,11 +86,16 @@ pub async fn filas(
     let filas = lectura
         .filas
         .into_iter()
-        .map(|fila| Fila {
-            servidor: fila.valores.first().cloned().flatten().unwrap_or_else(|| SIN_SERVIDOR.to_string()),
-            companias: fila.valores.get(1).cloned().flatten(),
-            sucursal: fila.valores.get(2).cloned().flatten(),
-            area_de_negocio: if con_area { fila.valores.get(3).cloned().flatten() } else { None },
+        .map(|fila| {
+            let (companias, sucursal) = presentes.repartir(&fila.valores);
+            // El Área de Negocio va después de las dimensiones presentes.
+            let posicion_del_area = 1 + presentes.a_leer().len();
+            Fila {
+                servidor: fila.valores.first().cloned().flatten().unwrap_or_else(|| SIN_SERVIDOR.to_string()),
+                companias,
+                sucursal,
+                area_de_negocio: if con_area { fila.valores.get(posicion_del_area).cloned().flatten() } else { None },
+            }
         })
         .collect();
     Ok((filas, completa))
@@ -108,18 +116,21 @@ fn clave_de(valor: Option<&str>) -> String {
 }
 
 /// Califica el examen sobre estas filas. `None` si no hay ninguna.
-pub fn examen(filas: &[&Fila], con_area: bool) -> Option<Examen> {
-    if filas.is_empty() {
+pub fn examen(filas: &[&Fila], presentes: Presentes, con_area: bool) -> Option<Examen> {
+    if filas.is_empty() || !(presentes.alguna() || con_area) {
         return None;
     }
 
     // 2.1: Compañía y Sucursal, cada una vale la mitad y se pierde si alguna fila falla.
     let mitad = PUNTOS_2_1 / 2.0;
     let mut preguntas_2_1 = Vec::new();
-    for (nombre, valor_de) in [
-        ("Compañía", companias as fn(&Fila) -> Option<&str>),
-        ("Sucursal", sucursal as fn(&Fila) -> Option<&str>),
+    for (nombre, valor_de, presente) in [
+        ("Compañía", companias as fn(&Fila) -> Option<&str>, presentes.companias),
+        ("Sucursal", sucursal as fn(&Fila) -> Option<&str>, presentes.sucursal),
     ] {
+        if !presente {
+            continue;
+        }
         let malas: Vec<String> = filas
             .iter()
             .filter(|fila| incumple(Regla::Llena, valor_de(fila)))
@@ -142,7 +153,17 @@ pub fn examen(filas: &[&Fila], con_area: bool) -> Option<Examen> {
     }
     let ganado_2_1: f64 = preguntas_2_1.iter().map(|p| p.ganado).sum();
 
-    let mut partes = vec![format!("2.1 Compañía y Sucursal: gana {ganado_2_1:.1} de {PUNTOS_2_1:.0}.")];
+    let disponible_2_1 = mitad * preguntas_2_1.len() as f64;
+    let mut partes = Vec::new();
+    if !preguntas_2_1.is_empty() {
+        let nombres: Vec<&str> = preguntas_2_1.iter().map(|p| p.nombre).collect();
+        let de = if (disponible_2_1 - PUNTOS_2_1).abs() < 1e-9 { format!("{PUNTOS_2_1:.0}") } else { format!("{disponible_2_1:.1}") };
+        partes.push(format!("2.1 {}: gana {ganado_2_1:.1} de {de}.", nombres.join(" y ")));
+    }
+    let ausentes = presentes.faltantes();
+    if !ausentes.is_empty() {
+        partes.push(format!("El cubo no trae {}: no se califica y el examen se reescala a 10.", ausentes.join(", ")));
+    }
     let mut preguntas = preguntas_2_1;
     let total = if con_area {
         // 2.2: Área de Negocio, valores válidos sobre valores distintos.
@@ -171,10 +192,10 @@ pub fn examen(filas: &[&Fila], con_area: bool) -> Option<Examen> {
             distintos.len()
         ));
         preguntas.push(Pregunta { nombre: "Área de Negocio", valor: PUNTOS_2_2, ganado: ganado_2_2, detalle });
-        ganado_2_1 + ganado_2_2
+        (ganado_2_1 + ganado_2_2) * (PUNTOS_2_1 + PUNTOS_2_2) / (disponible_2_1 + PUNTOS_2_2)
     } else {
         partes.push("2.2 Área de Negocio: el cubo no la trae; no se califica y el examen se reescala a 10.".to_string());
-        ganado_2_1 * (PUNTOS_2_1 + PUNTOS_2_2) / PUNTOS_2_1
+        ganado_2_1 * (PUNTOS_2_1 + PUNTOS_2_2) / disponible_2_1
     };
     let calificacion = ((total + 0.5).floor()).clamp(0.0, 10.0);
 
@@ -188,7 +209,7 @@ pub fn examen(filas: &[&Fila], con_area: bool) -> Option<Examen> {
 }
 
 /// Califica la homologación de CxC por DMS y cubo. `dms_de` lleva servidor → DMS.
-pub fn homologacion(filas: &[Fila], dms_de: &BTreeMap<String, String>, con_area: bool) -> Veredicto {
+pub fn homologacion(filas: &[Fila], dms_de: &BTreeMap<String, String>, presentes: Presentes, con_area: bool) -> Veredicto {
     let mut por_dms: BTreeMap<String, Vec<&Fila>> = BTreeMap::new();
     for fila in filas {
         por_dms.entry(dms_de_servidor(dms_de, &fila.servidor)).or_default().push(fila);
@@ -205,10 +226,10 @@ pub fn homologacion(filas: &[Fila], dms_de: &BTreeMap<String, String>, con_area:
                 .into_iter()
                 .map(|(servidor, del_servidor)| ServidorObjetivo {
                     servidor: servidor.to_string(),
-                    examen: examen(&del_servidor, con_area),
+                    examen: examen(&del_servidor, presentes, con_area),
                 })
                 .collect();
-            DmsObjetivo { dms: nombre, examen: examen(&del_dms, con_area), servidores }
+            DmsObjetivo { dms: nombre, examen: examen(&del_dms, presentes, con_area), servidores }
         })
         .collect();
 
@@ -252,21 +273,21 @@ mod pruebas {
             fila("A", Some("Plasencia SA"), Some("Matriz"), Some("HyP")),
             fila("A", Some("Plasencia SA"), Some("Matriz"), Some("Autos Seminuevos")),
         ];
-        let veredicto = homologacion(&filas, &dms(), true);
+        let veredicto = homologacion(&filas, &dms(), Presentes::TODAS, true);
         assert_eq!(veredicto.calificacion, Some(10.0));
     }
 
     #[test]
     fn el_area_se_compara_sin_acentos_ni_mayusculas() {
         let filas = vec![fila("A", Some("X"), Some("Y"), Some("AUTOS SEMINUEVOS")), fila("A", Some("X"), Some("Y"), Some("refacciones"))];
-        assert_eq!(homologacion(&filas, &dms(), true).calificacion, Some(10.0));
+        assert_eq!(homologacion(&filas, &dms(), Presentes::TODAS, true).calificacion, Some(10.0));
     }
 
     #[test]
     fn un_area_no_valida_gana_la_parte_proporcional() {
         // Servicio y Usados: 1 de 2 válidos => 2.5; con 2.1 completa (5) => 7.5 => 8.
         let filas = vec![fila("A", Some("X"), Some("Y"), Some("Servicio")), fila("A", Some("X"), Some("Y"), Some("Usados"))];
-        let examen = homologacion(&filas, &dms(), true).dms[0].examen.clone().expect("examen");
+        let examen = homologacion(&filas, &dms(), Presentes::TODAS, true).dms[0].examen.clone().expect("examen");
         assert_eq!(examen.preguntas[2].ganado, 2.5);
         assert_eq!(examen.calificacion, 8.0);
         assert!(examen.motivo.contains("Área de Negocio: 1 de 2 valores no son válidos (Usados)"), "{}", examen.motivo);
@@ -280,7 +301,7 @@ mod pruebas {
             fila("A", Some("X"), Some("Y"), Some("NA")),
             fila("A", Some("X"), Some("Y"), None),
         ];
-        let examen = homologacion(&filas, &dms(), true).dms[0].examen.clone().expect("examen");
+        let examen = homologacion(&filas, &dms(), Presentes::TODAS, true).dms[0].examen.clone().expect("examen");
         assert!((examen.preguntas[2].ganado - 5.0 / 3.0).abs() < 1e-9);
     }
 
@@ -288,7 +309,7 @@ mod pruebas {
     fn una_compania_vacia_pierde_su_mitad() {
         // Compañía vacía (0) + Sucursal (2.5) + área (5) = 7.5 => 8.
         let filas = vec![fila("A", None, Some("Matriz"), Some("Servicio"))];
-        let examen = homologacion(&filas, &dms(), true).dms[0].examen.clone().expect("examen");
+        let examen = homologacion(&filas, &dms(), Presentes::TODAS, true).dms[0].examen.clone().expect("examen");
         assert_eq!(examen.calificacion, 8.0);
         assert!(examen.motivo.contains("Compañía: 1 de 1 filas no cumplen"), "{}", examen.motivo);
     }
@@ -296,10 +317,10 @@ mod pruebas {
     #[test]
     fn sin_area_en_el_cubo_el_examen_se_reescala_a_diez() {
         let bien = vec![fila("A", Some("X"), Some("Y"), None)];
-        assert_eq!(homologacion(&bien, &dms(), false).calificacion, Some(10.0));
+        assert_eq!(homologacion(&bien, &dms(), Presentes::TODAS, false).calificacion, Some(10.0));
         // Solo Sucursal bien: 2.5 de 5 => 5 de 10.
         let mal = vec![fila("A", None, Some("Y"), None)];
-        let examen = homologacion(&mal, &dms(), false).dms[0].examen.clone().expect("examen");
+        let examen = homologacion(&mal, &dms(), Presentes::TODAS, false).dms[0].examen.clone().expect("examen");
         assert_eq!(examen.calificacion, 5.0);
         assert!(examen.motivo.contains("el cubo no la trae"), "{}", examen.motivo);
     }
@@ -311,12 +332,27 @@ mod pruebas {
             fila("B", None, Some("Y"), Some("Servicio")),
         ];
         // BPRO: 10. TXT: 8. Cubo: 9.
-        assert_eq!(homologacion(&filas, &dms(), true).calificacion, Some(9.0));
+        assert_eq!(homologacion(&filas, &dms(), Presentes::TODAS, true).calificacion, Some(9.0));
     }
 
     #[test]
     fn sin_filas_no_hay_nota() {
-        let veredicto = homologacion(&[], &dms(), true);
+        let veredicto = homologacion(&[], &dms(), Presentes::TODAS, true);
         assert_eq!(veredicto.calificacion, None);
+    }
+
+    #[test]
+    fn sin_sucursal_ni_area_la_compania_vale_diez() {
+        let presentes = Presentes { companias: true, sucursal: false };
+        let filas = vec![fila("A", Some("X"), None, None)];
+        assert_eq!(homologacion(&filas, &dms(), presentes, false).calificacion, Some(10.0));
+    }
+
+    #[test]
+    fn sin_sucursal_pero_con_area_se_reescala_con_lo_que_hay() {
+        // Compañía bien (2.5) + Área bien (5) de 7.5 disponibles => 10.
+        let presentes = Presentes { companias: true, sucursal: false };
+        let filas = vec![fila("A", Some("X"), None, Some("Servicio"))];
+        assert_eq!(homologacion(&filas, &dms(), presentes, true).calificacion, Some(10.0));
     }
 }

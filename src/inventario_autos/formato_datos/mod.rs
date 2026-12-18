@@ -6,4 +6,4 @@
 
 pub mod datos;
 
-pub use crate::venta_autos::formato_datos::{Campo, Observacion, Veredicto, es_campo_de_fecha, formato_de_datos};
+pub use crate::venta_autos::formato_datos::{Campo, Observacion, es_campo_de_fecha, formato_de_datos};

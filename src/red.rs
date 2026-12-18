@@ -11,7 +11,7 @@
 //! `PETICIONES_POR_MINUTO` ajusta el límite (por omisión 120). `PAUSA_ENTRE_PETICIONES_MS` sigue mandando si está
 //! puesta: fija el intervalo en milisegundos y se salta el cálculo anterior.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,63 @@ static PETICIONES: AtomicUsize = AtomicUsize::new(0);
 /// Cuántas peticiones de lectura se han hecho; sirve para medir cuánto cuesta un cliente.
 pub fn peticiones() -> usize {
     PETICIONES.load(Ordering::Relaxed)
+}
+
+/// Milisegundos que las peticiones esperaron su turno en el limitador (suma de todas las lecturas en vuelo).
+static ESPERA_DE_TURNO_MS: AtomicU64 = AtomicU64::new(0);
+/// Milisegundos detenidos por un 429 (la pausa del reintento y la detención general que impone a las demás lecturas).
+static ESPERA_POR_429_MS: AtomicU64 = AtomicU64::new(0);
+/// Cuántos 429 se han recibido.
+static RECIBIDOS_429: AtomicUsize = AtomicUsize::new(0);
+/// Milisegundos que Artus tardó en responder (desde el envío hasta tener el cuerpo leído), sumados.
+static RESPUESTA_DE_ARTUS_MS: AtomicU64 = AtomicU64::new(0);
+/// Lo mismo para el backend DCA (cuentas, DMS de los servidores, monitor de cargas).
+static RESPUESTA_DEL_BACKEND_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Foto de los contadores de red; la resta de dos fotos dice qué costó un tramo de la corrida.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Contadores {
+    pub peticiones: usize,
+    pub espera_de_turno_ms: u64,
+    pub espera_por_429_ms: u64,
+    pub recibidos_429: usize,
+    pub respuesta_de_artus_ms: u64,
+    pub respuesta_del_backend_ms: u64,
+}
+
+impl Contadores {
+    /// Lo que pasó entre `antes` y `self`.
+    pub fn desde(&self, antes: &Contadores) -> Contadores {
+        Contadores {
+            peticiones: self.peticiones.saturating_sub(antes.peticiones),
+            espera_de_turno_ms: self.espera_de_turno_ms.saturating_sub(antes.espera_de_turno_ms),
+            espera_por_429_ms: self.espera_por_429_ms.saturating_sub(antes.espera_por_429_ms),
+            recibidos_429: self.recibidos_429.saturating_sub(antes.recibidos_429),
+            respuesta_de_artus_ms: self.respuesta_de_artus_ms.saturating_sub(antes.respuesta_de_artus_ms),
+            respuesta_del_backend_ms: self.respuesta_del_backend_ms.saturating_sub(antes.respuesta_del_backend_ms),
+        }
+    }
+}
+
+pub fn contadores() -> Contadores {
+    Contadores {
+        peticiones: PETICIONES.load(Ordering::Relaxed),
+        espera_de_turno_ms: ESPERA_DE_TURNO_MS.load(Ordering::Relaxed),
+        espera_por_429_ms: ESPERA_POR_429_MS.load(Ordering::Relaxed),
+        recibidos_429: RECIBIDOS_429.load(Ordering::Relaxed),
+        respuesta_de_artus_ms: RESPUESTA_DE_ARTUS_MS.load(Ordering::Relaxed),
+        respuesta_del_backend_ms: RESPUESTA_DEL_BACKEND_MS.load(Ordering::Relaxed),
+    }
+}
+
+/// Suma lo que el backend DCA tardó en responder una petición.
+pub fn sumar_respuesta_del_backend(duracion: Duration) {
+    RESPUESTA_DEL_BACKEND_MS.fetch_add(duracion.as_millis() as u64, Ordering::Relaxed);
+}
+
+/// Suma lo que Artus tardó en responder una petición.
+pub fn sumar_respuesta_de_artus(duracion: Duration) {
+    RESPUESTA_DE_ARTUS_MS.fetch_add(duracion.as_millis() as u64, Ordering::Relaxed);
 }
 
 /// Turno reservado por la última solicitud; nadie más puede salir antes de `turno + intervalo`.
@@ -58,6 +115,8 @@ static DETENIDAS_HASTA: Mutex<Option<Instant>> = Mutex::new(None);
 /// Tras un 429: espera `3 × intento` segundos sin bloquear el hilo y detiene también a las demás lecturas en
 /// paralelo, que si no seguirían golpeando a Artus y recibiendo más 429.
 pub async fn esperar_por_429(intento: u32) {
+    RECIBIDOS_429.fetch_add(1, Ordering::Relaxed);
+    let empezo = Instant::now();
     let hasta = Instant::now() + Duration::from_secs(u64::from(3 * intento));
     if let Ok(mut detenidas) = DETENIDAS_HASTA.lock() {
         if detenidas.is_none_or(|actual| actual < hasta) {
@@ -65,6 +124,7 @@ pub async fn esperar_por_429(intento: u32) {
         }
     }
     tokio::time::sleep_until(tokio::time::Instant::from_std(hasta)).await;
+    ESPERA_POR_429_MS.fetch_add(empezo.elapsed().as_millis() as u64, Ordering::Relaxed);
 }
 
 /// Si otra lectura recibió un 429, espera a que termine la detención.
@@ -72,14 +132,17 @@ async fn esperar_si_hay_detencion() {
     let hasta = DETENIDAS_HASTA.lock().ok().and_then(|detenidas| *detenidas);
     if let Some(hasta) = hasta {
         if hasta > Instant::now() {
+            let empezo = Instant::now();
             tokio::time::sleep_until(tokio::time::Instant::from_std(hasta)).await;
+            ESPERA_POR_429_MS.fetch_add(empezo.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
     }
 }
 
 /// Reserva el siguiente turno y espera a que toque. Es el único punto de entrada: toda solicitud de lectura pasa
-/// por aquí, así que el límite se cumple aunque las lecturas corran juntas.
-pub async fn pausa() {
+/// por aquí, así que el límite se cumple aunque las lecturas corran juntas. Devuelve cuánto esperó en total.
+pub async fn pausa() -> Duration {
+    let empezo = Instant::now();
     esperar_si_hay_detencion().await;
     let intervalo = intervalo();
     let turno = {
@@ -97,9 +160,12 @@ pub async fn pausa() {
     };
     let ahora = Instant::now();
     if turno > ahora {
-        tokio::time::sleep(turno - ahora).await;
+        let espera = turno - ahora;
+        tokio::time::sleep(espera).await;
+        ESPERA_DE_TURNO_MS.fetch_add(espera.as_millis() as u64, Ordering::Relaxed);
     }
     PETICIONES.fetch_add(1, Ordering::Relaxed);
+    empezo.elapsed()
 }
 
 #[cfg(test)]

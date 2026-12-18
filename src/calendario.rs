@@ -38,6 +38,16 @@ pub fn ultimos_dias_habiles(hasta: NaiveDate, cuantos: usize) -> Vec<NaiveDate> 
     dias
 }
 
+/// Desde cuándo se lee en los criterios de «información actualizada»: el día 1 del mes en curso. Los primeros días del mes
+/// se incluye además lo necesario para ver el día hábil anterior y su ventana de 7 días hábiles, que pueden caer en el
+/// mes pasado; del resto del mes en adelante es exactamente el día 1.
+pub fn inicio_de_la_revision(hoy: NaiveDate) -> NaiveDate {
+    let primero = hoy.with_day(1).unwrap_or(hoy);
+    let esperada = dia_habil_anterior(hoy);
+    let inicio_de_la_ventana = ultimos_dias_habiles(esperada, 7).into_iter().min().unwrap_or(esperada);
+    primero.min(inicio_de_la_ventana).min(esperada)
+}
+
 /// Lee un `dia` (`2026/12/07`). `None` si no tiene ese formato.
 pub fn leer_dia(texto: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(texto.trim(), FORMATO_DIA).ok()

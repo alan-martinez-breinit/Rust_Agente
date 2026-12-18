@@ -80,6 +80,22 @@ struct RespuestaDelToken {
 impl Credenciales {
     /// OAuth2 `client_credentials`. Devuelve el token (Bearer, 1 hora).
     pub async fn iniciar_sesion(&self, http: &Client) -> Result<String, String> {
+        let t = std::time::Instant::now();
+        let host = Url::parse(&self.direccion_api).ok().and_then(|u| u.host_str().map(str::to_string));
+        if let Some(host) = &host {
+            crate::traza::fijar_host(host);
+        }
+        let resultado = self.iniciar_sesion_sin_traza(http).await;
+        let detalle = match (&resultado, host) {
+            (Ok(_), Some(host)) => format!("credenciales de {} (.env) → token OAuth2 en {host}", self.identificador),
+            (Ok(_), None) => format!("credenciales de {} (.env) → token OAuth2", self.identificador),
+            (Err(error), _) => format!("error: {error}"),
+        };
+        crate::traza::registrar_paso("Login (.env → token OAuth2)", t.elapsed(), Some(detalle));
+        resultado
+    }
+
+    async fn iniciar_sesion_sin_traza(&self, http: &Client) -> Result<String, String> {
         let url = Url::parse(&self.direccion_api)
             .map_err(|error| format!("dirección inválida '{}': {error}", self.direccion_api))?;
         let host = url

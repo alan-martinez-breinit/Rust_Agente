@@ -226,6 +226,17 @@ const PERIODO_DIA: u8 = 1;
 
 /// Catálogo de cubos (`codegen.php?lang=ts`), como texto.
 pub async fn catalogo(http: &Client, direccion_api: &str, token: &str) -> Result<String, String> {
+    let t = std::time::Instant::now();
+    let resultado = catalogo_sin_traza(http, direccion_api, token).await;
+    let detalle = match &resultado {
+        Ok(texto) => Some(format!("{} cubos en el repositorio", extraer_cubos(texto).len())),
+        Err(error) => Some(format!("error: {error}")),
+    };
+    crate::traza::registrar_paso("Catálogo de cubos (codegen.php)", t.elapsed(), detalle);
+    resultado
+}
+
+async fn catalogo_sin_traza(http: &Client, direccion_api: &str, token: &str) -> Result<String, String> {
     let direccion = format!(
         "{}/codegen.php?lang=ts",
         direccion_api.trim_end_matches('/')
@@ -312,6 +323,27 @@ pub async fn esquema_venta_autos(
 
 /// `GET schema.php?cube=<slug>`. `None` si el repositorio no tiene el cubo.
 pub async fn esquema_del_cubo(
+    http: &Client,
+    direccion_api: &str,
+    token: &str,
+    slug_del_cubo: &str,
+) -> Result<Option<EsquemaDelCubo>, String> {
+    let t = std::time::Instant::now();
+    let resultado = esquema_sin_traza(http, direccion_api, token, slug_del_cubo).await;
+    let detalle = match &resultado {
+        Ok(Some(esquema)) => format!(
+            "{slug_del_cubo}: {} dimensiones, {} indicadores",
+            esquema.dimensiones.len(),
+            esquema.indicadores.len()
+        ),
+        Ok(None) => format!("{slug_del_cubo}: el repositorio no lo tiene"),
+        Err(error) => format!("{slug_del_cubo}: error: {error}"),
+    };
+    crate::traza::registrar_paso("Acceso al cubo (schema.php)", t.elapsed(), Some(detalle));
+    resultado
+}
+
+async fn esquema_sin_traza(
     http: &Client,
     direccion_api: &str,
     token: &str,
@@ -487,7 +519,8 @@ async fn actividad_por_servidor_y_fecha(
             "currentPage": pagina,
         });
 
-        crate::red::pausa().await;
+        let espera = crate::red::pausa().await;
+        let t_respuesta = std::time::Instant::now();
         let respuesta = http
             .post(&direccion)
             .bearer_auth(token)
@@ -500,12 +533,14 @@ async fn actividad_por_servidor_y_fecha(
         let estado = respuesta.status();
         if !estado.is_success() {
             let texto = respuesta.text().await.unwrap_or_default();
+            crate::traza::peticion(&cuerpo, 1, estado.as_u16(), None, espera, t_respuesta.elapsed());
             return Err(format!("consulta {estado}: {}", recortar(&texto)));
         }
         let carga: Value = respuesta
             .json()
             .await
             .map_err(|error| format!("respuesta de la consulta con formato inválido: {error}"))?;
+        crate::traza::peticion(&cuerpo, 1, estado.as_u16(), Some(&carga), espera, t_respuesta.elapsed());
 
         let columnas: Vec<&str> = carga
             .pointer("/payload/columns")

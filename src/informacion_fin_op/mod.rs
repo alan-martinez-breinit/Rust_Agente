@@ -8,7 +8,9 @@
 //! - No la tiene: **5**, y la nota dice cuál es su última FechaFinOP.
 //!
 //! Las fechas posteriores a hoy (cierres de mes, cargas a futuro) no cuentan. El DMS promedia a sus servidores y el cubo a
-//! sus DMS. Un servidor sin filas en el último año queda sin nota (lo completa `salida::completar_servidores_sin_registros`).
+//! sus DMS. Un servidor sin filas en el mes en curso queda sin nota (lo completa `salida::completar_servidores_sin_registros`).
+//!
+//! Se lee solo el **mes en curso** (del día 1 a hoy): la FechaFinOP máxima de cada servidor es la de este mes.
 //!
 //! Los servidores salen del propio cubo y el DMS de cada uno del backend de DCA (solo para agrupar); las fechas salen de
 //! Artus con las credenciales del `.env`. Los cubos que no traen `fec-finop` no se califican.
@@ -25,11 +27,9 @@ use crate::lectura;
 pub const CALIFICACION_OK: f64 = 10.0;
 /// Calificación de un servidor sin ella.
 pub const CALIFICACION_MAL: f64 = 5.0;
-/// Días hacia atrás que se leen (la misma ventana de Inventario Autos).
-const DIAS_HACIA_ATRAS: u64 = 366;
 const SIN_DMS: &str = "(sin DMS)";
 
-pub const REGLA_TEXTO: &str = "Se usa FechaFinOP (fec-finop) del cubo. Debe estar forzosamente actualizada al día actual, sin tolerancia del día hábil anterior (el domingo no corre carga: ese día se espera la del sábado). Por servidor: 10 si tiene una FechaFinOP de esa fecha; si no, 5, y la nota dice cuál es su última FechaFinOP. Las fechas posteriores a hoy no cuentan. El DMS y el cubo promedian. Un servidor sin filas en el último año no se califica.";
+pub const REGLA_TEXTO: &str = "Se usa FechaFinOP (fec-finop) del cubo. Debe estar forzosamente actualizada al día actual, sin tolerancia del día hábil anterior (el domingo no corre carga: ese día se espera la del sábado). Por servidor: 10 si tiene una FechaFinOP de esa fecha; si no, 5, y la nota dice cuál es su última FechaFinOP. Las fechas posteriores a hoy no cuentan. El DMS y el cubo promedian. Se lee solo el mes en curso (del día 1 a hoy); un servidor sin filas en el mes en curso no se califica.";
 
 /// Una fila de la lectura: servidor y su FechaFinOP tal como la da Artus.
 #[derive(Debug, Clone)]
@@ -85,7 +85,7 @@ fn dms_de_normalizado(dms_de: &BTreeMap<String, String>, servidor: &str) -> Opti
     dms_de.iter().find(|(nombre, _)| crate::backend::normalizar(nombre) == buscado).map(|(_, dms)| dms.clone())
 }
 
-/// Lee de Artus el servidor y la FechaFinOP de cada fila del último año. Devuelve también si la lectura quedó completa.
+/// Lee de Artus el servidor y la FechaFinOP de cada fila del mes en curso (del día 1 a hoy). Devuelve también si la lectura quedó completa.
 #[allow(clippy::too_many_arguments)]
 pub async fn leer(
     http: &Client,
@@ -96,16 +96,16 @@ pub async fn leer(
     dimension_de_servidor: &str,
     hoy: NaiveDate,
 ) -> Result<(Vec<FilaDeFinOp>, bool), String> {
-    let lectura = lectura::leer_filtrada_con_indicador(
+    // Si el cubo ya se extrajo del mes a la base temporal (mismo periodo), sale de ahí sin volver a Artus.
+    let lectura = lectura::leer_completa_con_indicador(
         http,
         direccion_api,
         token,
         clave_del_cubo,
         indicador,
         &[dimension_de_servidor, crate::artus::DIMENSION_DE_FIN_DE_OP],
-        &[],
-        hoy - Days::new(DIAS_HACIA_ATRAS),
-        hoy + Days::new(1),
+        crate::calendario::inicio_de_la_revision(hoy),
+        hoy,
     )
     .await?;
     let filas = lectura
@@ -154,7 +154,7 @@ pub fn informacion_actualizada(
         return Veredicto {
             calificacion: None,
             dms,
-            motivo: "Sin servidores con filas en el último año: no hay FechaFinOP que evaluar.".to_string(),
+            motivo: "Sin servidores con filas en el mes en curso: no hay FechaFinOP que evaluar.".to_string(),
             fecha_requerida: requerida,
         };
     }

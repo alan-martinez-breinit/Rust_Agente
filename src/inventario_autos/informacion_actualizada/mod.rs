@@ -18,7 +18,7 @@
 //! - **5**: cualquier otra fecha.
 //!
 //! En las dos rutas el DMS promedia a sus servidores y el cubo promedia a sus DMS. Un servidor sin movimientos en el
-//! último año no se califica (no cuenta en los promedios) y su nota lo dice. La nota de cada servidor dice por qué salió
+//! mes en curso no se califica (no cuenta en los promedios) y su nota lo dice. La nota de cada servidor dice por qué salió
 //! su calificación, y la sucursal solo sirve para esas notas: la calificación es del servidor.
 //!
 //! Esta parte es pura: no hace red ni lee archivos, solo califica datos ya obtenidos.
@@ -132,7 +132,7 @@ pub struct ServidorObservado {
     pub sucursales: Vec<SucursalObservada>,
 }
 
-/// Un servidor del DMS sin movimientos en el último año: no se califica.
+/// Un servidor del DMS sin movimientos en el mes en curso: no se califica.
 #[derive(Debug, Clone)]
 pub struct SinInformacion {
     pub servidor: String,
@@ -231,7 +231,7 @@ pub struct VeredictoDeServidor {
     pub ultimo_dia: Option<NaiveDate>,
     /// `true` si llega al día hábil anterior (o después).
     pub al_dia: bool,
-    /// `None` si no tuvo movimientos en el último año (no se califica).
+    /// `None` si no tuvo movimientos en el mes en curso (no se califica).
     pub calificacion: Option<f64>,
     pub escalon: Option<Escalon>,
     /// Existencia del servidor en la fecha que cuenta.
@@ -303,7 +303,7 @@ fn dms_de_normalizado(dms_de: &BTreeMap<String, String>, servidor: &str) -> Opti
     dms_de.iter().find(|(nombre, _)| crate::backend::normalizar(nombre) == buscado).map(|(_, dms)| dms.clone())
 }
 
-/// Los servidores del DMS que no aparecen en lo observado: no tuvieron movimientos en el último año.
+/// Los servidores del DMS que no aparecen en lo observado: no tuvieron movimientos en el mes en curso.
 pub fn servidores_sin_informacion(
     observados: &[ServidorObservado],
     dms_de: &BTreeMap<String, String>,
@@ -400,7 +400,7 @@ fn armar_veredicto(
         return Veredicto {
             calificacion: 0.0,
             dms,
-            motivo: "Sin servidores con movimientos de FechaFinOP ni de Fecha Entrada Inventario en el último año."
+            motivo: "Sin servidores con movimientos de FechaFinOP ni de Fecha Entrada Inventario en el mes en curso."
                 .to_string(),
         };
     }
@@ -410,7 +410,7 @@ fn armar_veredicto(
 }
 
 fn nota_sin_movimientos(ruta: Ruta) -> String {
-    format!("Sin movimientos de {} con existencia en el último año: no se califica.", ruta.campo())
+    format!("Sin movimientos de {} con existencia en el mes en curso: no se califica.", ruta.campo())
 }
 
 /// Las sucursales de un servidor para el veredicto, sin la sucursal de relleno cuando el cubo no trae la dimensión.
@@ -717,7 +717,7 @@ fn motivo_del_cubo(dms: &[VeredictoDeDms]) -> String {
         .collect();
     let mut motivo = format!("De {con_nota} servidores calificados: {}. El DMS y el cubo promedian.", partes.join("; "));
     if sin_nota > 0 {
-        motivo.push_str(&format!(" {sin_nota} servidor(es) sin movimientos en el último año no se califican."));
+        motivo.push_str(&format!(" {sin_nota} servidor(es) sin movimientos en el mes en curso no se califican."));
     }
     motivo
 }
@@ -912,7 +912,7 @@ mod pruebas {
     #[test]
     fn fin_op_el_dms_y_el_cubo_promedian_y_el_sin_informacion_no_cuenta() {
         // DMS X: A (hoy, 10) y B (atrasado, 5) => 7.5. DMS Y: C (día anterior, sin programación, 5). Cubo: (7.5 + 5) / 2.
-        // D no tiene movimientos en el último año y no cuenta.
+        // D no tiene movimientos en el mes en curso y no cuenta.
         let filas = vec![fila("A", "S", "2026-12-15", 1.0), fila("B", "S", "2026-12-01", 1.0), fila("C", "S", "2026-12-14", 1.0)];
         let dms = BTreeMap::from([
             ("A".to_string(), "X".to_string()),
