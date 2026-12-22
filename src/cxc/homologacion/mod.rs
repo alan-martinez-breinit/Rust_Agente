@@ -20,6 +20,7 @@ use chrono::NaiveDate;
 use reqwest::Client;
 
 use crate::backend::normalizar;
+use crate::salida::Nota;
 use crate::inventario_autos::homologacion::{Regla, incumple};
 pub use crate::objetivo_autos::homologacion::{DmsObjetivo, Examen, Pregunta, ServidorObjetivo, Veredicto};
 use crate::objetivo_autos::homologacion::{dms_de_servidor, mostrar, promedio};
@@ -39,7 +40,7 @@ pub const DIMENSIONES: [&str; 2] = ["companias", "sucursal"];
 pub const DIMENSION_DE_AREA: &str = "area-de-negocio";
 
 /// La regla del criterio, en una frase (va en el criterio del JSON).
-pub const REGLA_TEXTO: &str = "Examen de 10 puntos por DMS. 2.1: Compañía y Sucursal llenas con sus subatributos (2.5 cada una; vacío, NULL o NA la pierde). 2.2: Área de Negocio solo Autos Nuevos, Autos Seminuevos, Servicio, HyP y Refacciones (5 × valores válidos / valores distintos; vacío y NA cuentan como valores). Si el cubo no trae Área de Negocio, el examen se hace solo con 2.1 y se reescala a 10. La suma se redondea al entero más cercano; el cubo promedia sus DMS.";
+pub const REGLA_TEXTO: &str = "Examen de 10 puntos por DMS. 2.1: Compañía y Sucursal llenas con sus subatributos (2.5 cada una; vacío, NULL o NA la pierde). 2.2: Área de Negocio solo Autos Nuevos, Autos Seminuevos, Servicio, HyP y Refacciones (5 × valores válidos / valores distintos; vacío y NA cuentan como valores). Si el cubo no trae Área de Negocio, el examen se hace solo con 2.1 y se reescala a 10. Si todo cumple vale 10; con un solo punto mal o faltante vale 5 automáticamente (no hay puntos intermedios); el cubo promedia sus DMS.";
 
 /// Una fila de la lectura: el servidor y los valores de cada dimensión (`None` si vino nulo).
 #[derive(Debug, Clone)]
@@ -158,7 +159,7 @@ pub fn examen(filas: &[&Fila], presentes: Presentes, con_area: bool) -> Option<E
     if !preguntas_2_1.is_empty() {
         let nombres: Vec<&str> = preguntas_2_1.iter().map(|p| p.nombre).collect();
         let de = if (disponible_2_1 - PUNTOS_2_1).abs() < 1e-9 { format!("{PUNTOS_2_1:.0}") } else { format!("{disponible_2_1:.1}") };
-        partes.push(format!("2.1 {}: gana {ganado_2_1:.1} de {de}.", nombres.join(" y ")));
+        partes.push(format!("2.1 {}: gana {:.1} de {de}.", nombres.join(" y "), Nota(ganado_2_1)));
     }
     let ausentes = presentes.faltantes();
     if !ausentes.is_empty() {
@@ -188,8 +189,9 @@ pub fn examen(filas: &[&Fila], presentes: Presentes, con_area: bool) -> Option<E
             ));
         }
         partes.push(format!(
-            "2.2 Área de Negocio: {validos} de {} valores válidos; gana {ganado_2_2:.2} de {PUNTOS_2_2:.0}.",
-            distintos.len()
+            "2.2 Área de Negocio: {validos} de {} valores válidos; gana {:.2} de {PUNTOS_2_2:.0}.",
+            distintos.len(),
+            Nota(ganado_2_2)
         ));
         preguntas.push(Pregunta { nombre: "Área de Negocio", valor: PUNTOS_2_2, ganado: ganado_2_2, detalle });
         (ganado_2_1 + ganado_2_2) * (PUNTOS_2_1 + PUNTOS_2_2) / (disponible_2_1 + PUNTOS_2_2)
@@ -197,13 +199,18 @@ pub fn examen(filas: &[&Fila], presentes: Presentes, con_area: bool) -> Option<E
         partes.push("2.2 Área de Negocio: el cubo no la trae; no se califica y el examen se reescala a 10.".to_string());
         ganado_2_1 * (PUNTOS_2_1 + PUNTOS_2_2) / disponible_2_1
     };
-    let calificacion = ((total + 0.5).floor()).clamp(0.0, 10.0);
+    // Un solo punto mal o faltante deja el examen en 5; con todos los puntos es 10.
+    let perfecto = preguntas.iter().all(|p| (p.valor - p.ganado).abs() < 1e-9);
+    let calificacion = if perfecto { 10.0 } else { 5.0 };
 
     let detalle: Vec<String> = preguntas.iter().flat_map(|p| p.detalle.clone()).collect();
     if !detalle.is_empty() {
         partes.push(format!("Falla en: {}.", detalle.join("; ")));
     }
-    partes.push(format!("Total {total:.2}, calificación {calificacion:.0}."));
+    if !perfecto {
+        partes.push("Con un punto mal o faltante la calificación es 5.".to_string());
+    }
+    partes.push(format!("Total {:.2}, calificación {:.0}.", Nota(total), Nota(calificacion)));
 
     Some(Examen { calificacion, filas: filas.len(), preguntas, motivo: partes.join(" ") })
 }
@@ -285,11 +292,11 @@ mod pruebas {
 
     #[test]
     fn un_area_no_valida_gana_la_parte_proporcional() {
-        // Servicio y Usados: 1 de 2 válidos => 2.5; con 2.1 completa (5) => 7.5 => 8.
+        // Servicio y Usados: 1 de 2 válidos => 2.5 de detalle; con un punto mal la calificación es 5.
         let filas = vec![fila("A", Some("X"), Some("Y"), Some("Servicio")), fila("A", Some("X"), Some("Y"), Some("Usados"))];
         let examen = homologacion(&filas, &dms(), Presentes::TODAS, true).dms[0].examen.clone().expect("examen");
         assert_eq!(examen.preguntas[2].ganado, 2.5);
-        assert_eq!(examen.calificacion, 8.0);
+        assert_eq!(examen.calificacion, 5.0);
         assert!(examen.motivo.contains("Área de Negocio: 1 de 2 valores no son válidos (Usados)"), "{}", examen.motivo);
     }
 
@@ -307,10 +314,10 @@ mod pruebas {
 
     #[test]
     fn una_compania_vacia_pierde_su_mitad() {
-        // Compañía vacía (0) + Sucursal (2.5) + área (5) = 7.5 => 8.
+        // Compañía vacía: un punto mal => 5 automático (el detalle suma 7.5).
         let filas = vec![fila("A", None, Some("Matriz"), Some("Servicio"))];
         let examen = homologacion(&filas, &dms(), Presentes::TODAS, true).dms[0].examen.clone().expect("examen");
-        assert_eq!(examen.calificacion, 8.0);
+        assert_eq!(examen.calificacion, 5.0);
         assert!(examen.motivo.contains("Compañía: 1 de 1 filas no cumplen"), "{}", examen.motivo);
     }
 
@@ -331,8 +338,8 @@ mod pruebas {
             fila("A", Some("X"), Some("Y"), Some("Servicio")),
             fila("B", None, Some("Y"), Some("Servicio")),
         ];
-        // BPRO: 10. TXT: 8. Cubo: 9.
-        assert_eq!(homologacion(&filas, &dms(), Presentes::TODAS, true).calificacion, Some(9.0));
+        // BPRO: 10. TXT: 5 (un punto mal). Cubo: 7.5.
+        assert_eq!(homologacion(&filas, &dms(), Presentes::TODAS, true).calificacion, Some(7.5));
     }
 
     #[test]

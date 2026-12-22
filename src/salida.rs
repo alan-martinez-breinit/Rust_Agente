@@ -17,6 +17,20 @@ use crate::venta_autos::informacion_negativa_positiva::{
     CompaniaEvaluada, Veredicto as VeredictoNegativaPositiva,
 };
 
+/// Una calificación para mostrar en texto: un 5 exacto se escribe «5», sin decimales; lo demás respeta la precisión que pida
+/// el formato (`{:.2}` por omisión).
+#[derive(Clone, Copy)]
+pub struct Nota(pub f64);
+
+impl std::fmt::Display for Nota {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if (self.0 - 5.0).abs() < 1e-9 {
+            return f.write_str("5");
+        }
+        write!(f, "{:.*}", f.precision().unwrap_or(2), self.0)
+    }
+}
+
 /// Carpeta de salida, relativa al directorio de trabajo.
 const CARPETA_DE_SALIDA: [&str; 2] = ["evaluaciones", "venta autos"];
 fn ser_calificacion_opt<S>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Error>
@@ -285,6 +299,15 @@ pub fn completar_servidores_sin_registros(
 
 #[cfg(test)]
 mod pruebas {
+    #[test]
+    fn un_cinco_exacto_se_muestra_sin_decimales() {
+        assert_eq!(format!("{:.2}", Nota(5.0)), "5");
+        assert_eq!(format!("{:.0}", Nota(5.0)), "5");
+        assert_eq!(format!("{:.2}", Nota(10.0)), "10.00");
+        assert_eq!(format!("{:.2}", Nota(7.5)), "7.50");
+        assert_eq!(format!("{}", Nota(2.5)), "2.50");
+    }
+
     use super::*;
 
     fn servidor(nombre: &str, calificacion: f64) -> ServidorDelArchivo {

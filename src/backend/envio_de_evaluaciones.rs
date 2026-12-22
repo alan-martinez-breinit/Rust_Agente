@@ -300,6 +300,7 @@ mod pruebas {
             cookie: "dca_sesion=token-de-prueba".into(),
             cuentas: vec![],
             erps: vec![],
+            cubos_con_dms: Default::default(),
             cargas_de_noche: std::sync::Mutex::new(None),
         }
     }

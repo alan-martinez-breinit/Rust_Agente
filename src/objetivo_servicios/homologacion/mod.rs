@@ -20,6 +20,7 @@ use chrono::NaiveDate;
 use reqwest::Client;
 
 use crate::artus::INDICADOR_DE_OBJETIVO_SERVICIO;
+use crate::salida::Nota;
 use crate::inventario_autos::homologacion::{Regla, incumple};
 use crate::objetivo_autos::homologacion::{DmsObjetivo, Examen, Pregunta, ServidorObjetivo, Veredicto, dms_de_servidor, mostrar, promedio};
 
@@ -88,7 +89,7 @@ impl Presentes {
 }
 
 /// La regla del criterio, en una frase (va en el criterio del JSON).
-pub const REGLA_TEXTO: &str = "Examen de 1 pregunta y 10 puntos por DMS. 2.1: Compañía y Sucursal llenas con sus subatributos (5 cada una; vacío, NULL o NA la pierde). Si el cubo no trae una de las dos, esa no se califica y la otra vale los 10 puntos. La suma se redondea al entero más cercano; el cubo promedia sus DMS.";
+pub const REGLA_TEXTO: &str = "Examen de 1 pregunta y 10 puntos por DMS. 2.1: Compañía y Sucursal llenas con sus subatributos (5 cada una; vacío, NULL o NA la pierde). Si el cubo no trae una de las dos, esa no se califica y la otra vale los 10 puntos. Si todo cumple vale 10; con un solo punto mal o faltante vale 5 automáticamente (no hay puntos intermedios); el cubo promedia sus DMS.";
 
 /// Una fila de la lectura: el servidor y los valores de cada dimensión (`None` si vino nulo).
 #[derive(Debug, Clone)]
@@ -210,10 +211,12 @@ pub fn examen(filas: &[&Fila], presentes: Presentes) -> Option<Examen> {
         preguntas.push(Pregunta { nombre, valor: mitad, ganado, detalle });
     }
     let total: f64 = preguntas.iter().map(|p| p.ganado).sum();
-    let calificacion = ((total + 0.5).floor()).clamp(0.0, 10.0);
+    // Un solo punto mal o faltante deja el examen en 5; con todos los puntos es 10.
+    let perfecto = preguntas.iter().all(|p| (p.valor - p.ganado).abs() < 1e-9);
+    let calificacion = if perfecto { 10.0 } else { 5.0 };
 
     let nombres: Vec<&str> = preguntas.iter().map(|p| p.nombre).collect();
-    let mut partes = vec![format!("2.1 {}: gana {total:.1} de {PUNTOS_2_1:.0}.", nombres.join(" y "))];
+    let mut partes = vec![format!("2.1 {}: gana {:.1} de {PUNTOS_2_1:.0}.", nombres.join(" y "), Nota(total))];
     let ausentes = presentes.faltantes();
     if !ausentes.is_empty() {
         partes.push(format!("El cubo no trae {}: no se califica y el examen vale los 10 puntos con lo que sí trae.", ausentes.join(", ")));
@@ -222,7 +225,10 @@ pub fn examen(filas: &[&Fila], presentes: Presentes) -> Option<Examen> {
     if !detalle.is_empty() {
         partes.push(format!("Falla en: {}.", detalle.join("; ")));
     }
-    partes.push(format!("Total {total:.2}, calificación {calificacion:.0}."));
+    if !perfecto {
+        partes.push("Con un punto mal o faltante la calificación es 5.".to_string());
+    }
+    partes.push(format!("Total {:.2}, calificación {:.0}.", Nota(total), Nota(calificacion)));
 
     Some(Examen { calificacion, filas: filas.len(), preguntas, motivo: partes.join(" ") })
 }
@@ -300,10 +306,10 @@ mod pruebas {
     }
 
     #[test]
-    fn un_na_o_un_vacio_en_las_dos_vale_cero() {
+    fn un_na_o_un_vacio_en_las_dos_vale_cinco() {
         let filas = vec![fila("A", Some("NA"), Some("  "))];
         let examen = homologacion(&filas, &dms()).dms[0].examen.clone().expect("examen");
-        assert_eq!(examen.calificacion, 0.0);
+        assert_eq!(examen.calificacion, 5.0);
     }
 
     #[test]
@@ -344,10 +350,10 @@ mod pruebas {
     }
 
     #[test]
-    fn sin_sucursal_una_compania_vacia_vale_cero() {
+    fn sin_sucursal_una_compania_vacia_vale_cinco() {
         let presentes = Presentes { companias: true, sucursal: false };
         let filas = vec![fila("A", None, None)];
-        assert_eq!(homologacion_de("Objetivos Servicio", &filas, &dms(), presentes).calificacion, Some(0.0));
+        assert_eq!(homologacion_de("Objetivos Servicio", &filas, &dms(), presentes).calificacion, Some(5.0));
     }
 
     #[test]

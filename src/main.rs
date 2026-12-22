@@ -38,7 +38,7 @@ use auth::Credenciales;
 use backend::SesionDelBackend;
 use backend::cargas_de_noche::{ProgramacionDeCarga, programacion_de_los_servidores};
 use backend::resolucion_de_cuenta::resolver_cuenta_del_backend;
-use salida::CriterioDelArchivo;
+use salida::{CriterioDelArchivo, Nota};
 use venta_autos::homologacion;
 use venta_autos::informacion_actualizada::{
     ServidorObservado, SinInformacion, informacion_actualizada_con_sin_informacion,
@@ -69,8 +69,12 @@ const VIGENCIA_DE_DMS: std::time::Duration = std::time::Duration::from_secs(7 * 
 async fn main() {
     dotenv().ok();
 
+    // Sin tiempo límite una conexión que se cae deja el proceso esperando para siempre (el 21/12 una corrida perdió horas
+    // así). Con esto la petición falla y `pedir` la reintenta.
     let http = Client::builder()
         .user_agent(AGENTE_DE_USUARIO)
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(120))
         .build()
         .expect("no se pudo construir el cliente HTTP");
 
@@ -139,6 +143,8 @@ async fn main() {
         resumen.push((nombre_del_cubo_para_pantalla(cubo).to_string(), duracion, peticiones));
     }
 
+    // Los demás procesos en paralelo toman su parte del cupo de Artus desde ya.
+    red::liberar_turno();
     println!("==================== RESUMEN DE TIEMPOS ====================");
     for (nombre, duracion, peticiones) in &resumen {
         println!("  {nombre:<32} {:<22} {peticiones} peticiones", salida::formato_de_tiempo(*duracion));
@@ -603,7 +609,7 @@ async fn evaluar_cliente(
             }
         }
     }
-    println!("  Calificación del criterio: {:.2} / 10 (todo o nada: 10 si todos llegan al día; 0 si uno no llega)", veredicto.calificacion);
+    println!("  Calificación del criterio: {:.2} / 10 (todo o nada: 10 si todos llegan al día; 0 si uno no llega)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let criterio_informacion = con_tiempo(salida::criterio_de_informacion(&veredicto), t.elapsed().as_millis());
 
@@ -618,9 +624,9 @@ async fn evaluar_cliente(
                     avisar_si_incompleta("duplicados", dup_tmp.completa);
                     let ver_dup = venta_autos::informacion_duplicada::duplicados(&dup_tmp.filas, &dms_de);
                     println!("  Venta Autos -> Información duplicada ({} filas, desde {}):", dup_tmp.filas.len(), desde_mes);
-                    for dms in &ver_dup.dms { println!("    DMS {} -> {:.2}", dms.dms, dms.calificacion);
-                        for servidor in &dms.servidores { println!("      - {}: {:.2} -> {}", servidor.servidor, servidor.calificacion, servidor.nota); } }
-                    println!("  Calificación de duplicados: {:.2} / 10 (promedio de DMS)", ver_dup.calificacion);
+                    for dms in &ver_dup.dms { println!("    DMS {} -> {:.2}", dms.dms, Nota(dms.calificacion));
+                        for servidor in &dms.servidores { println!("      - {}: {:.2} -> {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota); } }
+                    println!("  Calificación de duplicados: {:.2} / 10 (promedio de DMS)", Nota(ver_dup.calificacion));
                     println!("  {}", ver_dup.motivo);
                     let mut c = salida::criterio_de_duplicados(&ver_dup);
                     if !dup_tmp.completa { salida::marcar_lectura_incompleta(&mut c, "duplicados"); }
@@ -712,15 +718,15 @@ async fn evaluar_cliente(
                     let ver = venta_autos::formato_datos::formato_de_datos(&tmp.observaciones, &dms_de);
                     println!("  Venta Autos -> Formato de datos ({} campos, {} observaciones, {} peticiones, desde {}):", campos_fecha.len(), tmp.observaciones.len(), tmp.peticiones, desde_mes);
                     for dms in &ver.dms {
-                        println!("    DMS {} -> {:.2}", dms.dms, dms.calificacion);
+                        println!("    DMS {} -> {:.2}", dms.dms, Nota(dms.calificacion));
                         for servidor in &dms.servidores {
-                            println!("      - {}: {:.2} -> {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                            println!("      - {}: {:.2} -> {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
                         }
                     }
                     if !tmp.incompletos.is_empty() {
                         println!("  Campos incompletos (tope de 5000 filas): {}", tmp.incompletos.join(", "));
                     }
-                    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", ver.calificacion);
+                    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", Nota(ver.calificacion));
                     println!("  {}", ver.motivo);
                     let mut c = salida::criterio_de_formato(&ver);
                     if !tmp.incompletos.is_empty() { salida::marcar_lectura_incompleta(&mut c, "formato de datos"); }
@@ -744,13 +750,13 @@ async fn evaluar_cliente(
                     avisar_si_incompleta("negativa o positiva", neg_tmp.completa);
                     let ver_neg = venta_autos::informacion_negativa_positiva::negativa_o_positiva(&neg_tmp.filas, &dms_de);
                     println!("  Venta Autos -> Información negativa o positiva ({} filas, desde {}):", neg_tmp.filas.len(), desde_mes);
-                    for dms in &ver_neg.dms { println!("    DMS {} -> {:.2}", dms.dms, dms.calificacion);
+                    for dms in &ver_neg.dms { println!("    DMS {} -> {:.2}", dms.dms, Nota(dms.calificacion));
                         for servidor in &dms.servidores {
                             let fallan: Vec<&str> = servidor.companias.iter().filter(|c| !c.cumple).map(|c| c.compania.as_str()).collect();
                             let detalle = if fallan.is_empty() { "cumple".to_string() } else { format!("fuera de 10%: {}", fallan.join(", ")) };
-                            println!("      - {}: {:.2} -> {detalle}", servidor.servidor, servidor.calificacion);
+                            println!("      - {}: {:.2} -> {detalle}", servidor.servidor, Nota(servidor.calificacion));
                         } }
-                    println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", ver_neg.calificacion);
+                    println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", Nota(ver_neg.calificacion));
                     println!("  {}", ver_neg.motivo);
                     let mut c = salida::criterio_de_negativa_o_positiva(&ver_neg);
                     if !neg_tmp.completa { salida::marcar_lectura_incompleta(&mut c, "negativa o positiva"); }
@@ -955,7 +961,7 @@ async fn evaluar_servicio_y_refacciones(
             }
         }
     }
-    println!("    Calificación: {:.2} / 10 · {}", veredicto.calificacion, veredicto.motivo);
+    println!("    Calificación: {:.2} / 10 · {}", Nota(veredicto.calificacion), veredicto.motivo);
 
     let criterio = con_tiempo(salida::criterio_de_informacion_de_servicio(&veredicto), inicio.elapsed().as_millis());
 
@@ -979,10 +985,10 @@ async fn evaluar_servicio_y_refacciones(
                     let ver = venta_servicio_refacciones::homologacion::homologacion_con_dimensiones(
                         &filas, &presentes, &omitidas, &dms_de,
                     );
-                    println!("    Homologación ({} filas, desde {desde_mes}): {:.2} / 10 · {}", filas.len(), ver.calificacion, ver.motivo);
+                    println!("    Homologación ({} filas, desde {desde_mes}): {:.2} / 10 · {}", filas.len(), Nota(ver.calificacion), ver.motivo);
                     for dms in &ver.dms {
                         for servidor in &dms.servidores {
-                            println!("        - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                            println!("        - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
                         }
                     }
                     let mut c = salida::criterio_de_homologacion(&ver);
@@ -1015,10 +1021,10 @@ async fn evaluar_servicio_y_refacciones(
                     avisar_si_incompleta("nulos", completa);
                     let ver = venta_servicio_refacciones::nulls_na_vacios::nulls_por_dimension(&lecturas, &dms_de);
                     let filas: usize = lecturas.iter().map(|l| l.filas.len()).sum();
-                    println!("    Nulls, NA o vacíos ({} filas por dimensión, desde {desde_mes}): {:.2} / 10 · {}", filas, ver.calificacion, ver.motivo);
+                    println!("    Nulls, NA o vacíos ({} filas por dimensión, desde {desde_mes}): {:.2} / 10 · {}", filas, Nota(ver.calificacion), ver.motivo);
                     for dms in &ver.dms {
                         for servidor in &dms.servidores {
-                            println!("        - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                            println!("        - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
                         }
                     }
                     let mut c = salida::criterio_de_nulls_de_servicio(&ver);
@@ -1050,10 +1056,10 @@ async fn evaluar_servicio_y_refacciones(
         {
             Ok((observaciones, incompletos, peticiones)) => {
                 let ver = venta_servicio_refacciones::formato_datos::formato_de_datos(&observaciones, &dms_de);
-                println!("    Formato de datos ({} campos de fecha, {} observaciones, {} peticiones, desde {desde_mes}): {:.2} / 10 · {}", campos_de_fecha.len(), observaciones.len(), peticiones, ver.calificacion, ver.motivo);
+                println!("    Formato de datos ({} campos de fecha, {} observaciones, {} peticiones, desde {desde_mes}): {:.2} / 10 · {}", campos_de_fecha.len(), observaciones.len(), peticiones, Nota(ver.calificacion), ver.motivo);
                 for dms in &ver.dms {
                     for servidor in &dms.servidores {
-                        println!("        - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                        println!("        - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
                     }
                 }
                 let mut c = salida::criterio_de_formato_de_servicio(&ver);
@@ -1135,10 +1141,10 @@ async fn evaluar_servicio_y_refacciones(
                 Ok((filas, completa)) => {
                     avisar_si_incompleta("duplicados", completa);
                     let ver = venta_servicio_refacciones::informacion_duplicada::duplicados(&filas, &dms_de);
-                    println!("    Información duplicada ({} filas, desde {desde_mes}): {:.2} / 10 · {}", filas.len(), ver.calificacion, ver.motivo);
+                    println!("    Información duplicada ({} filas, desde {desde_mes}): {:.2} / 10 · {}", filas.len(), Nota(ver.calificacion), ver.motivo);
                     for dms in &ver.dms {
                         for servidor in &dms.servidores {
-                            println!("        - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+                            println!("        - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
                         }
                     }
                     let mut c = salida::criterio_de_duplicados_de_servicio(&ver);
@@ -1326,7 +1332,7 @@ async fn evaluar_inventario_autos(
             }
         }
     }
-    println!("    Calificación: {:.2} / 10 · {}", veredicto.calificacion, veredicto.motivo);
+    println!("    Calificación: {:.2} / 10 · {}", Nota(veredicto.calificacion), veredicto.motivo);
 
     let criterio =
         con_tiempo(salida::criterio_de_informacion_de_inventario(&veredicto), inicio.elapsed().as_millis());
@@ -1544,7 +1550,7 @@ async fn evaluar_inventario_refacciones(
                 );
                 println!(
                     "  Información actualizada (Inventario Refacciones, fecha esperada {fecha_efectiva}): {:.2} / 10 · {}",
-                    veredicto.calificacion, veredicto.motivo
+                    Nota(veredicto.calificacion), veredicto.motivo
                 );
                 for dms in &veredicto.dms {
                     println!("      DMS {} -> {}", dms.dms, nota_o_sin_nota(dms.calificacion));
@@ -1822,11 +1828,11 @@ async fn evaluar_objetivo_autos(
     let calculo_de_nulos = traza::paso("Criterio Nulls o *NA · cálculo");
     let veredicto_nulos = objetivo_autos::nulos::nulos(&campos, &dms_de);
     calculo_de_nulos.fin();
-    println!("  Nulls o *NA (Objetivos Autos): {:.2} / 10 · {}", veredicto_nulos.calificacion, veredicto_nulos.motivo);
+    println!("  Nulls o *NA (Objetivos Autos): {:.2} / 10 · {}", Nota(veredicto_nulos.calificacion), veredicto_nulos.motivo);
     for dms in &veredicto_nulos.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
@@ -1845,12 +1851,12 @@ async fn evaluar_objetivo_autos(
     calculo_de_formato.fin();
     println!(
         "  Formateo de datos (Objetivos Autos): {:.2} / 10 · {}",
-        veredicto_formato.calificacion, veredicto_formato.motivo
+        Nota(veredicto_formato.calificacion), veredicto_formato.motivo
     );
     for dms in &veredicto_formato.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
@@ -2197,11 +2203,11 @@ async fn evaluar_objetivo_servicio(
     let calculo_de_nulos = traza::paso("Criterio Nulls o *NA · cálculo");
     let veredicto_nulos = objetivo_servicios::nulos::nulos(&campos, &dms_de);
     calculo_de_nulos.fin();
-    println!("  Nulls o *NA (Objetivos Servicio): {:.2} / 10 · {}", veredicto_nulos.calificacion, veredicto_nulos.motivo);
+    println!("  Nulls o *NA (Objetivos Servicio): {:.2} / 10 · {}", Nota(veredicto_nulos.calificacion), veredicto_nulos.motivo);
     for dms in &veredicto_nulos.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
@@ -2220,12 +2226,12 @@ async fn evaluar_objetivo_servicio(
     calculo_de_formato.fin();
     println!(
         "  Formateo de datos (Objetivos Servicio): {:.2} / 10 · {}",
-        veredicto_formato.calificacion, veredicto_formato.motivo
+        Nota(veredicto_formato.calificacion), veredicto_formato.motivo
     );
     for dms in &veredicto_formato.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
@@ -2436,11 +2442,11 @@ async fn evaluar_lealtad_predictivo(
     }
 
     let veredicto_nulos = lealtad_predictivo::nulos::nulos(&campos, &dms_de);
-    println!("  Nulls o *NA (Lealtad Predictivo): {:.2} / 10 · {}", veredicto_nulos.calificacion, veredicto_nulos.motivo);
+    println!("  Nulls o *NA (Lealtad Predictivo): {:.2} / 10 · {}", Nota(veredicto_nulos.calificacion), veredicto_nulos.motivo);
     for dms in &veredicto_nulos.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
@@ -2727,13 +2733,13 @@ async fn evaluar_cxc(
     println!(
         "  Nulls o *NA (CxC, {} dimensiones): {:.2} / 10 · {}",
         revisados.len(),
-        veredicto_nulos.calificacion,
+        Nota(veredicto_nulos.calificacion),
         veredicto_nulos.motivo
     );
     for dms in &veredicto_nulos.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
@@ -2748,11 +2754,11 @@ async fn evaluar_cxc(
         .map(|(slug, nombre)| (nombre.clone(), cxc::formateo_default::rol_de(slug, nombre)))
         .collect();
     let veredicto_formato = cxc::formateo_default::formateo(&campos, &roles, &dms_de);
-    println!("  Formato de datos (CxC): {:.2} / 10 · {}", veredicto_formato.calificacion, veredicto_formato.motivo);
+    println!("  Formato de datos (CxC): {:.2} / 10 · {}", Nota(veredicto_formato.calificacion), veredicto_formato.motivo);
     for dms in &veredicto_formato.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
@@ -2983,7 +2989,7 @@ async fn evaluar_venta_vs_inventario(
     );
 
     let veredicto_nulos = venta_vs_inventario::nulos::nulos(&campos, &dms_de);
-    println!("  Nulls o *NA (Venta vs inventario): {:.2} / 10 · {}", veredicto_nulos.calificacion, veredicto_nulos.motivo);
+    println!("  Nulls o *NA (Venta vs inventario): {:.2} / 10 · {}", Nota(veredicto_nulos.calificacion), veredicto_nulos.motivo);
     let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
     criterio_nulos.regla = venta_vs_inventario::nulos::REGLA_TEXTO.to_string();
     if !dimensiones_completas {
@@ -2998,7 +3004,7 @@ async fn evaluar_venta_vs_inventario(
     let veredicto_formato = venta_vs_inventario::formateo_default::formateo(&campos, &roles, &dms_de);
     println!(
         "  Formato de datos (Venta vs inventario): {:.2} / 10 · {}",
-        veredicto_formato.calificacion, veredicto_formato.motivo
+        Nota(veredicto_formato.calificacion), veredicto_formato.motivo
     );
     let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
     criterio_formato.criterio = "Formato de datos".to_string();
@@ -3236,13 +3242,13 @@ async fn evaluar_finanzas(
     println!(
         "  Nulls o *NA (Finanzas, {} dimensiones): {:.2} / 10 · {}",
         revisados.len(),
-        veredicto_nulos.calificacion,
+        Nota(veredicto_nulos.calificacion),
         veredicto_nulos.motivo
     );
     for dms in &veredicto_nulos.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
@@ -3257,11 +3263,11 @@ async fn evaluar_finanzas(
         .map(|(slug, nombre)| (nombre.clone(), finanzas::formateo_default::rol_de(slug, nombre)))
         .collect();
     let veredicto_formato = finanzas::formateo_default::formateo(&campos, &roles, &dms_de);
-    println!("  Formato de datos (Finanzas): {:.2} / 10 · {}", veredicto_formato.calificacion, veredicto_formato.motivo);
+    println!("  Formato de datos (Finanzas): {:.2} / 10 · {}", Nota(veredicto_formato.calificacion), veredicto_formato.motivo);
     for dms in &veredicto_formato.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
@@ -3429,12 +3435,12 @@ async fn criterio_de_homologacion_de_refacciones(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_homologacion(&veredicto);
     criterio.regla = REGLA_TEXTO.to_string();
@@ -3517,12 +3523,12 @@ async fn criterio_de_nulos_de_refacciones(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de nulos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de nulos: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_nulls(&veredicto);
     criterio.regla = REGLA_TEXTO.to_string();
@@ -3581,15 +3587,15 @@ async fn criterio_de_formato_de_refacciones(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     if !incompletos.is_empty() {
         println!("  Campos incompletos (tope de 5000 filas): {}", incompletos.join(", "));
     }
-    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_formato(&veredicto);
     criterio.regla = REGLA_TEXTO.to_string();
@@ -3643,15 +3649,15 @@ async fn criterio_de_formato_de_inventario(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     if !incompletos.is_empty() {
         println!("  Campos incompletos (tope de 5000 filas): {}", incompletos.join(", "));
     }
-    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_formato(&veredicto);
     if !incompletos.is_empty() {
@@ -3702,12 +3708,12 @@ async fn criterio_de_homologacion_de_inventario(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_homologacion(&veredicto);
     criterio.regla = REGLA_TEXTO.to_string();
@@ -3758,12 +3764,12 @@ async fn criterio_de_duplicados_de_inventario(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de información duplicada: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de información duplicada: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_duplicados(&veredicto);
     criterio.regla = REGLA_TEXTO.to_string();
@@ -3905,12 +3911,12 @@ async fn criterio_de_nulos_de_inventario(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de nulos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de nulos: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_nulls(&veredicto);
     criterio.regla = REGLA_TEXTO.to_string();
@@ -3952,12 +3958,12 @@ async fn criterio_de_negativa_de_servicio(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_negativa_o_positiva(&veredicto);
     criterio.regla = REGLA_TEXTO.to_string();
@@ -4301,7 +4307,7 @@ fn sin_informacion_en_la_ventana(
 /// La nota con dos decimales, o «sin nota» si no la hay.
 fn nota_o_sin_nota(nota: Option<f64>) -> String {
     match nota {
-        Some(valor) => format!("{valor:.2}"),
+        Some(valor) => format!("{}", Nota(valor)),
         None => "sin nota".to_string(),
     }
 }
@@ -4352,15 +4358,15 @@ async fn evaluar_formato(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
     if !incompletos.is_empty() {
         println!("  Campos incompletos (tope de 5000 filas): {}", incompletos.join(", "));
     }
-    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de formato de datos: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_formato(&veredicto);
     if !incompletos.is_empty() {
@@ -4425,12 +4431,12 @@ fn imprimir_nulls(
     let veredicto = venta_autos::nulls_na_vacios::nulls_na_vacios(filas, dms_de);
     println!("  Venta Autos › Nulls, NA o vacíos ({} filas, desde {}):", filas.len(), desde);
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de nulls, NA o vacíos: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de nulls, NA o vacíos: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     salida::criterio_de_nulls(&veredicto)
 }
@@ -4465,7 +4471,7 @@ async fn evaluar_negativa_o_positiva(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
             let fallan: Vec<&str> = servidor
                 .companias
@@ -4474,10 +4480,10 @@ async fn evaluar_negativa_o_positiva(
                 .map(|c| c.compania.as_str())
                 .collect();
             let detalle = if fallan.is_empty() { "cumple".to_string() } else { format!("fuera de 10%: {}", fallan.join(", ")) };
-            println!("      - {}: {:.2} · {detalle}", servidor.servidor, servidor.calificacion);
+            println!("      - {}: {:.2} · {detalle}", servidor.servidor, Nota(servidor.calificacion));
         }
     }
-    println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de negativa o positiva: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_negativa_o_positiva(&veredicto);
     if !completa {
@@ -4516,12 +4522,12 @@ async fn evaluar_duplicados(
         desde
     );
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de duplicados: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de duplicados: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     let mut criterio = salida::criterio_de_duplicados(&veredicto);
     if !completa {
@@ -4539,12 +4545,12 @@ fn imprimir_homologacion(
     let veredicto = homologacion::homologacion(filas, dms_de);
     println!("  Venta Autos › Homologación ({} filas, desde {}):", veredicto.filas_evaluadas, desde);
     for dms in &veredicto.dms {
-        println!("    DMS {} · {:.2}", dms.dms, dms.calificacion);
+        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
         for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, servidor.calificacion, servidor.nota);
+            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
         }
     }
-    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", veredicto.calificacion);
+    println!("  Calificación de homologación: {:.2} / 10 (promedio de DMS)", Nota(veredicto.calificacion));
     println!("  {}", veredicto.motivo);
     salida::criterio_de_homologacion(&veredicto)
 }
@@ -4568,18 +4574,32 @@ async fn dms_de_cada_servidor(
 
     // El DMS de cada servidor casi no cambia: se reutiliza hasta 7 días y se evita
     // leer el monitor y el detalle de cada ejecución (unas 26 peticiones por cliente).
-    // Versión 3: el mapa incluye los servidores de Inventario Autos y de Venta Servicio. Los cachés anteriores se ignoran.
-    let nombre_de_cache = format!("dms3_{cuenta}");
+    // Versión 5: el mapa guarda el DMS y el equipo de cada servidor y busca también en los cubos de Objetivos y Lealtad, donde
+    // están las compañías como «Grupo ACASA» (ERP «DCA TXT»). Los cachés anteriores se ignoran.
+    let nombre_de_cache = format!("dms5_{cuenta}");
     if let Some(guardado) = cache::leer(&nombre_de_cache, VIGENCIA_DE_DMS) {
-        if let Ok(mapa) = serde_json::from_str::<BTreeMap<String, String>>(&guardado) {
+        if let Ok(mapa) = serde_json::from_str::<BTreeMap<String, backend::ServidorDelBackend>>(&guardado) {
             println!("  DMS: tomados del caché (vigencia de 7 días).");
             paso.detalle(format!("del caché en disco, {} servidores", mapa.len()));
-            return mapa;
+            return dms_del_mapa(&mapa);
         }
     }
 
     paso.detalle("consultado al backend (no había caché vigente)");
-    match sesion.dms_de_los_servidores(http, &cuenta).await {
+    // Ruta rápida: sin consultar el monitor (opciones y «Cargas de noche», que se leen una vez por corrida). Solo si «Cargas
+    // de noche» falla se usa el monitor, que es lento.
+    let resultado = match sesion.dms_rapido(http, &cuenta).await {
+        Ok((mapa, pendientes)) => {
+            // Lo que no se resolvió (`*NA`, «Sin DMS», servidores de otros cubos) tampoco lo daba el monitor: sin DMS.
+            if !pendientes.is_empty() {
+                paso.detalle(format!("{} servidores sin DMS en el backend", pendientes.len()));
+            }
+            Ok(mapa)
+        }
+        // Sin «Cargas de noche» se usa el monitor completo.
+        Err(_) => sesion.dms_de_los_servidores(http, &cuenta, &[]).await,
+    };
+    match resultado {
         Ok(mapa) => {
             // Un mapa vacío no se guarda: puede ser un fallo pasajero.
             if !mapa.is_empty() {
@@ -4587,11 +4607,15 @@ async fn dms_de_cada_servidor(
                     cache::guardar(&nombre_de_cache, &texto);
                 }
             }
-            mapa
+            dms_del_mapa(&mapa)
         }
         Err(error) => {
             println!("  Aviso: no se pudieron leer los DMS de los servidores: {error}");
             BTreeMap::new()
         }
     }
+}
+
+fn dms_del_mapa(mapa: &BTreeMap<String, backend::ServidorDelBackend>) -> BTreeMap<String, String> {
+    mapa.iter().map(|(servidor, datos)| (servidor.clone(), datos.dms.clone())).collect()
 }

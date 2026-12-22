@@ -20,6 +20,7 @@ use reqwest::Client;
 
 use crate::artus::INDICADOR_DE_OBJETIVO_UDS;
 use crate::backend::normalizar;
+use crate::salida::Nota;
 use crate::inventario_autos::homologacion::{Regla, incumple};
 
 const SIN_SERVIDOR: &str = "(sin servidor)";
@@ -76,7 +77,7 @@ impl Presentes {
 }
 
 /// La regla del criterio, en una frase (va en el criterio del JSON).
-pub const REGLA_TEXTO: &str = "Examen de 10 puntos por DMS, sin las filas de Tipo de venta Intercambio. 2.1: Compañía y Sucursal llenas con sus subatributos (2.5 cada una; vacío, NULL o NA la pierde). 2.2: Tipo de venta solo Flotilla o Menudeo (5 × valores válidos / valores distintos; vacío y NA cuentan como valores). La suma se redondea al entero más cercano; Si el cubo no trae alguna de esas dimensiones, esa parte no se califica y el examen se reescala a 10. El cubo promedia sus DMS.";
+pub const REGLA_TEXTO: &str = "Examen de 10 puntos por DMS, sin las filas de Tipo de venta Intercambio. 2.1: Compañía y Sucursal llenas con sus subatributos (2.5 cada una; vacío, NULL o NA la pierde). 2.2: Tipo de venta solo Flotilla o Menudeo (5 × valores válidos / valores distintos; vacío y NA cuentan como valores). Si todo cumple vale 10; con un solo punto mal o faltante vale 5 automáticamente (no hay puntos intermedios). Si el cubo no trae alguna de esas dimensiones, esa parte no se califica. El cubo promedia sus DMS.";
 
 /// Una fila de la lectura: el servidor y los valores de cada dimensión (`None` si vino nulo).
 #[derive(Debug, Clone)]
@@ -297,9 +298,10 @@ pub fn examen(filas: &[&Fila], presentes: Presentes) -> Option<Examen> {
         Some((
             Pregunta { nombre: "Tipo de venta", valor: PUNTOS_2_2, ganado: ganado_2_2, detalle: detalle_2_2 },
             format!(
-                "2.2 Tipo de venta: {} de {} valores válidos; gana {ganado_2_2:.2} de {PUNTOS_2_2:.0}.",
+                "2.2 Tipo de venta: {} de {} valores válidos; gana {:.2} de {PUNTOS_2_2:.0}.",
                 validos.len(),
-                distintos.len()
+                distintos.len(),
+                Nota(ganado_2_2)
             ),
         ))
     } else {
@@ -310,13 +312,15 @@ pub fn examen(filas: &[&Fila], presentes: Presentes) -> Option<Examen> {
     let disponible = disponible_2_1 + if pregunta_2_2.is_some() { PUNTOS_2_2 } else { 0.0 };
     let ganado = ganado_2_1 + pregunta_2_2.as_ref().map(|(p, _)| p.ganado).unwrap_or(0.0);
     let total = ganado * (PUNTOS_2_1 + PUNTOS_2_2) / disponible;
-    let calificacion = ((total + 0.5).floor()).clamp(0.0, 10.0);
+    // Un solo punto mal o faltante deja el examen en 5; con todos los puntos es 10.
+    let perfecto = preguntas_2_1.iter().chain(pregunta_2_2.iter().map(|(p, _)| p)).all(|p| (p.valor - p.ganado).abs() < 1e-9);
+    let calificacion = if perfecto { 10.0 } else { 5.0 };
 
     let nombres_2_1: Vec<&str> = preguntas_2_1.iter().map(|p| p.nombre).collect();
     let de_2_1 = if (disponible_2_1 - PUNTOS_2_1).abs() < 1e-9 { format!("{PUNTOS_2_1:.0}") } else { format!("{disponible_2_1:.1}") };
     let mut partes = Vec::new();
     if !nombres_2_1.is_empty() {
-        partes.push(format!("2.1 {}: gana {ganado_2_1:.1} de {de_2_1}.", nombres_2_1.join(" y ")));
+        partes.push(format!("2.1 {}: gana {:.1} de {de_2_1}.", nombres_2_1.join(" y "), Nota(ganado_2_1)));
     }
     if let Some((_, texto)) = &pregunta_2_2 {
         partes.push(texto.clone());
@@ -337,7 +341,10 @@ pub fn examen(filas: &[&Fila], presentes: Presentes) -> Option<Examen> {
     if !detalle.is_empty() {
         partes.push(format!("Falla en: {}.", detalle.join("; ")));
     }
-    partes.push(format!("Total {total:.2}, calificación {calificacion:.0}."));
+    if !perfecto {
+        partes.push("Con un punto mal o faltante la calificación es 5.".to_string());
+    }
+    partes.push(format!("Total {:.2}, calificación {:.0}.", Nota(total), Nota(calificacion)));
 
     let mut preguntas = preguntas_2_1;
     preguntas.extend(pregunta_2_2.map(|(p, _)| p));
@@ -437,21 +444,21 @@ mod pruebas {
     }
 
     #[test]
-    fn una_compania_vacia_pierde_su_mitad_y_redondea_hacia_arriba() {
-        // Compañía vacía (0), Sucursal bien (2.5), tipo bien (5) => 7.5 => 8.
+    fn una_compania_vacia_pierde_su_mitad_y_el_examen_vale_cinco() {
+        // Compañía vacía: un punto mal => 5 automático (el detalle suma 7.5).
         let filas = vec![fila("A", None, Some("Matriz"), Some("Flotilla"))];
         let examen = homologacion(&filas, &dms()).dms[0].examen.clone().expect("examen");
-        assert_eq!(examen.calificacion, 8.0);
+        assert_eq!(examen.calificacion, 5.0);
         assert!(examen.motivo.contains("Compañía: 1 de 1 filas no cumplen"), "{}", examen.motivo);
     }
 
     #[test]
     fn tipo_con_un_valor_no_valido_gana_la_parte_proporcional() {
-        // Flotilla y Usados: 1 de 2 valores válidos => 2.5. Con compañía y sucursal bien: 2.5 + 2.5 + 2.5 = 7.5 => 8.
+        // Flotilla y Usados: 1 de 2 valores válidos => 2.5. Con un punto mal la calificación es 5.
         let filas = vec![fila("A", Some("X"), Some("Y"), Some("Flotilla")), fila("A", Some("X"), Some("Y"), Some("Usados"))];
         let examen = homologacion(&filas, &dms()).dms[0].examen.clone().expect("examen");
         assert_eq!(examen.preguntas[1].ganado, 2.5);
-        assert_eq!(examen.calificacion, 8.0);
+        assert_eq!(examen.calificacion, 5.0);
         assert!(examen.motivo.contains("Tipo de venta: 1 de 2 valores no son válidos (USADOS)"), "{}", examen.motivo);
     }
 
@@ -490,9 +497,9 @@ mod pruebas {
             fila("A", Some("X"), Some("Y"), Some("Flotilla")),
             fila("B", None, Some("Y"), Some("Flotilla")),
         ];
-        // BPRO: 10. TXT: 8 (compañía vacía). Cubo: 9.
+        // BPRO: 10. TXT: 5 (compañía vacía). Cubo: 7.5.
         let veredicto = homologacion(&filas, &dms);
-        assert_eq!(veredicto.calificacion, Some(9.0));
+        assert_eq!(veredicto.calificacion, Some(7.5));
     }
 
     #[test]

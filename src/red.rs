@@ -1,5 +1,5 @@
 //! Ritmo de las peticiones: un limitador **global** que reparte los turnos de salida para no pasar del máximo que
-//! acepta Artus (120 peticiones por minuto).
+//! acepta Artus (240 peticiones por minuto en total; ver `PETICIONES_POR_MINUTO`).
 //!
 //! Antes había una pausa fija de 150 ms antes de cada solicitud. Eso no limitaba nada real: con cuatro lecturas en
 //! paralelo se podía pedir 400 veces por minuto y Artus respondía 429 en cadena. Cuando eso pasaba, los reintentos
@@ -8,15 +8,22 @@
 //! Ahora cada solicitud **reserva su turno**: si el turno anterior fue hace menos de `intervalo`, espera hasta que
 //! toque. El espaciado se decide al reservar, así que dos lecturas en paralelo no pueden salir a la vez.
 //!
-//! `PETICIONES_POR_MINUTO` ajusta el límite (por omisión 120). `PAUSA_ENTRE_PETICIONES_MS` sigue mandando si está
+//! `PETICIONES_POR_MINUTO` ajusta el límite (por omisión 240). `PAUSA_ENTRE_PETICIONES_MS` sigue mandando si está
 //! puesta: fija el intervalo en milisegundos y se salta el cálculo anterior.
+//!
+//! **Varios procesos a la vez** (`correr_paralelo.ps1`): si no se fija ninguno de los dos, el límite de 240 por minuto
+//! se reparte entre los procesos que están vivos. Cada uno deja una marca en la carpeta temporal del sistema
+//! (`rust_agente_limitador`) que renueva cada 5 s; el intervalo es `250 ms × procesos activos`. Así, cuando los cubos
+//! chicos terminan, los pesados reciben su parte y la corrida no se queda a 12 por minuto con el resto del cupo sin usar.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Peticiones por minuto que acepta Artus.
-const PETICIONES_POR_MINUTO: u64 = 120;
+/// Peticiones por minuto de todo el agente (se reparte entre los procesos activos). Se subió de 120 a 240: en la corrida
+/// de 10 procesos del 21/12 se sostuvieron ~300 por minuto entre clientes distintos con 5 respuestas 429 en toda la
+/// corrida, y un mismo cliente llegó a ~200 por minuto sin ninguna. Con `PETICIONES_POR_MINUTO` se ajusta.
+const PETICIONES_POR_MINUTO: u64 = 240;
 
 /// Peticiones de lectura hechas hasta ahora (cada una pasa por el limitador).
 static PETICIONES: AtomicUsize = AtomicUsize::new(0);
@@ -86,15 +93,91 @@ pub fn sumar_respuesta_de_artus(duracion: Duration) {
 /// Turno reservado por la última solicitud; nadie más puede salir antes de `turno + intervalo`.
 static ULTIMO_TURNO: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Intervalo entre solicitudes, leído una sola vez.
+/// Intervalo entre solicitudes. Con `PAUSA_ENTRE_PETICIONES_MS` o `PETICIONES_POR_MINUTO` puestos es fijo; si no, es el
+/// intervalo de todo el cupo multiplicado por los procesos que están corriendo (ver `procesos_activos`).
 fn intervalo() -> Duration {
-    static VALOR: OnceLock<u64> = OnceLock::new();
-    Duration::from_millis(*VALOR.get_or_init(|| {
-        interpretar(
-            std::env::var("PAUSA_ENTRE_PETICIONES_MS").ok().as_deref(),
-            std::env::var("PETICIONES_POR_MINUTO").ok().as_deref(),
-        )
-    }))
+    static FIJO: OnceLock<Option<u64>> = OnceLock::new();
+    let fijo = FIJO.get_or_init(|| {
+        let pausa = std::env::var("PAUSA_ENTRE_PETICIONES_MS").ok();
+        let por_minuto = std::env::var("PETICIONES_POR_MINUTO").ok();
+        if pausa.is_none() && por_minuto.is_none() {
+            None
+        } else {
+            Some(interpretar(pausa.as_deref(), por_minuto.as_deref()))
+        }
+    });
+    match fijo {
+        Some(milisegundos) => Duration::from_millis(*milisegundos),
+        None => Duration::from_millis(interpretar(None, None) * procesos_activos()),
+    }
+}
+
+/// Carpeta donde cada proceso deja su marca de vida.
+fn carpeta_de_marcas() -> std::path::PathBuf {
+    std::env::temp_dir().join("rust_agente_limitador")
+}
+
+/// Cada cuánto se renueva la marca de este proceso.
+const RENUEVA_LA_MARCA: Duration = Duration::from_secs(5);
+/// Una marca más vieja que esto es de un proceso que ya terminó (o se cayó).
+const VIGENCIA_DE_LA_MARCA: Duration = Duration::from_secs(20);
+
+/// Cuántos procesos del agente están pidiendo a Artus ahora mismo (este incluido, mínimo 1). Se recalcula cada 2 s.
+fn procesos_activos() -> u64 {
+    static CALCULADO: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    static LATIDO: OnceLock<()> = OnceLock::new();
+    LATIDO.get_or_init(|| {
+        let marca = carpeta_de_marcas().join(format!("{}.vivo", std::process::id()));
+        let _ = std::fs::create_dir_all(carpeta_de_marcas());
+        let _ = std::fs::write(&marca, ahora_en_milisegundos().to_string());
+        // Hilo aparte: la marca se renueva aunque el proceso esté esperando una respuesta larga.
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(RENUEVA_LA_MARCA);
+                let _ = std::fs::write(&marca, ahora_en_milisegundos().to_string());
+            }
+        });
+    });
+    let mut guardia = match CALCULADO.lock() {
+        Ok(guardia) => guardia,
+        Err(envenenado) => envenenado.into_inner(),
+    };
+    if let Some((cuando, valor)) = *guardia {
+        if cuando.elapsed() < Duration::from_secs(2) {
+            return valor;
+        }
+    }
+    let valor = contar_marcas_vigentes(&carpeta_de_marcas(), VIGENCIA_DE_LA_MARCA).max(1);
+    *guardia = Some((Instant::now(), valor));
+    valor
+}
+
+/// Milisegundos desde la época Unix.
+fn ahora_en_milisegundos() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+/// Cuenta las marcas `.vivo` de la carpeta renovadas dentro de `vigencia`. La hora va DENTRO del archivo: en Windows
+/// reescribir un archivo con el mismo contenido no siempre mueve su fecha de modificación, y los procesos se contaban
+/// como caídos a los 20 s.
+fn contar_marcas_vigentes(carpeta: &std::path::Path, vigencia: Duration) -> u64 {
+    let Ok(entradas) = std::fs::read_dir(carpeta) else { return 0 };
+    let ahora = ahora_en_milisegundos();
+    entradas
+        .flatten()
+        .filter(|entrada| entrada.path().extension().is_some_and(|extension| extension == "vivo"))
+        .filter(|entrada| {
+            std::fs::read_to_string(entrada.path())
+                .ok()
+                .and_then(|texto| texto.trim().parse::<u128>().ok())
+                .is_some_and(|momento| ahora.saturating_sub(momento) <= vigencia.as_millis())
+        })
+        .count() as u64
+}
+
+/// Quita la marca de este proceso al terminar, para que los demás tomen su parte sin esperar a que caduque.
+pub fn liberar_turno() {
+    let _ = std::fs::remove_file(carpeta_de_marcas().join(format!("{}.vivo", std::process::id())));
 }
 
 /// Un `PAUSA_ENTRE_PETICIONES_MS` legible manda; si no, el intervalo sale del máximo por minuto.
@@ -173,9 +256,27 @@ mod pruebas {
     use super::*;
 
     #[test]
-    fn por_omision_son_ciento_veinte_por_minuto() {
-        // 60 000 / 120 = 500 ms entre solicitudes.
-        assert_eq!(interpretar(None, None), 500);
+    fn solo_cuentan_las_marcas_vigentes() {
+        let carpeta = std::env::temp_dir().join(format!("prueba_limitador_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&carpeta);
+        std::fs::create_dir_all(&carpeta).unwrap();
+        let ahora = ahora_en_milisegundos();
+        std::fs::write(carpeta.join("1.vivo"), ahora.to_string()).unwrap();
+        std::fs::write(carpeta.join("2.vivo"), (ahora - 5_000).to_string()).unwrap();
+        // Una marca de hace un minuto es de un proceso que ya no está.
+        std::fs::write(carpeta.join("3.vivo"), (ahora - 60_000).to_string()).unwrap();
+        std::fs::write(carpeta.join("4.vivo"), "no es una hora").unwrap();
+        std::fs::write(carpeta.join("otro.txt"), ahora.to_string()).unwrap();
+        assert_eq!(contar_marcas_vigentes(&carpeta, Duration::from_secs(20)), 2);
+        assert_eq!(contar_marcas_vigentes(&carpeta, Duration::from_secs(2)), 1);
+        assert_eq!(contar_marcas_vigentes(&carpeta.join("no_existe"), Duration::from_secs(20)), 0);
+        let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    #[test]
+    fn por_omision_son_doscientos_cuarenta_por_minuto() {
+        // 60 000 / 240 = 250 ms entre solicitudes.
+        assert_eq!(interpretar(None, None), 250);
     }
 
     #[test]
@@ -192,7 +293,7 @@ mod pruebas {
 
     #[test]
     fn un_valor_ilegible_usa_el_limite_por_omision() {
-        assert_eq!(interpretar(Some("rapido"), Some("cero")), 500);
-        assert_eq!(interpretar(None, Some("0")), 500);
+        assert_eq!(interpretar(Some("rapido"), Some("cero")), 250);
+        assert_eq!(interpretar(None, Some("0")), 250);
     }
 }

@@ -4,16 +4,21 @@
 //! lectura cortada deja fuera datos sin que se note, así que aquí se reparte:
 //! 1. se pide el periodo completo;
 //! 2. si Artus lo corta, se pide servidor por servidor (filtro por descripción);
-//! 3. si un servidor sigue cortado, se pide día por día.
+//! 3. si un servidor sigue cortado, se parte su periodo por la mitad y solo se sigue partiendo lo que sigue cortado
+//!    (antes era día por día: un año de Finanzas eran 365 peticiones, casi todas de días sin filas).
 //!
 //! Lo que aun así no cabe se marca como incompleto (`completa: false`) y no se
 //! presenta como si estuviera completo.
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use chrono::NaiveDate;
+use chrono::{Days, NaiveDate};
+use futures_util::future::join;
 use futures_util::{StreamExt, stream};
 use reqwest::{Client, StatusCode};
 use reqwest::header::ACCEPT;
@@ -29,6 +34,8 @@ const MAXIMO_DE_PAGINAS: u32 = 5;
 /// Clave del periodo «día».
 const PERIODO_DIA: u8 = 1;
 const REINTENTOS: u32 = 5;
+/// Intentos ante un error de red (corte o tiempo agotado) antes de dar la consulta por fallida.
+const REINTENTOS_DE_RED: u32 = 3;
 /// Peticiones que se aceptan para repartir una lectura que Artus cortó (por servidor y, si hace falta, por día).
 /// Cuando el reparto pide más, se abandona: es preferible que cada criterio lea lo suyo —angosto y exacto— a
 /// encadenar decenas de peticiones día por día con el límite de 120 por minuto.
@@ -201,41 +208,51 @@ async fn leer_servidor_repartido(
         return Ok((completo.filas, true));
     }
 
-    let partes: Vec<Result<Pagina, String>> = stream::iter(
-        dias_entre(desde, hasta).into_iter().map(|dia| consulta.leer(dimensiones, &filtro, dia, dia)),
-    )
-    .buffered(SIMULTANEAS)
-    .collect()
-    .await;
-
-    let mut filas = Vec::new();
-    let mut exacta = true;
-    for parte in partes {
-        match parte {
-            Ok(del_dia) => {
-                if !del_dia.exacta {
-                    exacta = false;
-                }
-                filas.extend(del_dia.filas);
-            }
-            Err(_) => exacta = false,
-        }
-    }
-    Ok((filas, exacta))
+    let usadas = AtomicUsize::new(0);
+    leer_partido(consulta, dimensiones, &filtro, desde, hasta, &usadas, usize::MAX).await
 }
 
-/// Cada fecha del periodo, de `desde` a `hasta` (ambas incluidas).
-fn dias_entre(desde: NaiveDate, hasta: NaiveDate) -> Vec<NaiveDate> {
-    let mut dias = Vec::new();
-    let mut dia = desde;
-    while dia <= hasta {
-        dias.push(dia);
-        match dia.succ_opt() {
-            Some(siguiente) => dia = siguiente,
-            None => break,
+/// Reparte por la mitad el periodo de una lectura que Artus ya cortó: pide cada mitad y solo sigue partiendo la que
+/// vuelve a salir cortada. Un periodo sin filas o con menos de 5000 sale en una petición; solo un día que por sí solo
+/// pasa de 5000 filas queda incompleto. Devuelve las filas en orden cronológico y si quedaron completas.
+/// `usadas` cuenta las peticiones; al pasar de `maximo` se abandona con error.
+fn leer_partido<'a>(
+    consulta: &'a Consulta<'a>,
+    dimensiones: &'a [&'a str],
+    filtros: &'a [Value],
+    desde: NaiveDate,
+    hasta: NaiveDate,
+    usadas: &'a AtomicUsize,
+    maximo: usize,
+) -> Pin<Box<dyn Future<Output = Result<(Vec<Fila>, bool), String>> + 'a>> {
+    Box::pin(async move {
+        if desde >= hasta {
+            return Ok((Vec::new(), false));
         }
-    }
-    dias
+        let medio = desde + Days::new(((hasta - desde).num_days() / 2) as u64);
+        let siguiente = medio.succ_opt().ok_or("fecha fuera de rango")?;
+        let mitad = |inicio: NaiveDate, fin: NaiveDate| async move {
+            if usadas.fetch_add(1, Ordering::Relaxed) >= maximo {
+                return Err(format!(
+                    "la lectura de {} dimensiones no cabe en {maximo} peticiones: Artus la corta en 5000 filas",
+                    dimensiones.len()
+                ));
+            }
+            match consulta.leer(dimensiones, filtros, inicio, fin).await {
+                Ok(pagina) if pagina.exacta => Ok((pagina.filas, true)),
+                // Cortada con un solo día: no hay más por partir; se conservan sus filas y queda incompleto.
+                Ok(pagina) if inicio >= fin => Ok((pagina.filas, false)),
+                Ok(_) => leer_partido(consulta, dimensiones, filtros, inicio, fin, usadas, maximo).await,
+                Err(error) if error.starts_with("la lectura de ") => Err(error),
+                Err(_) => Ok((Vec::new(), false)),
+            }
+        };
+        let (izquierda, derecha) = join(mitad(desde, medio), mitad(siguiente, hasta)).await;
+        let (mut filas, exacta_izquierda) = izquierda?;
+        let (de_la_derecha, exacta_derecha) = derecha?;
+        filas.extend(de_la_derecha);
+        Ok((filas, exacta_izquierda && exacta_derecha))
+    })
 }
 
 /// Guarda la extracción en una tabla del archivo SQLite de `ruta` (el almacén temporal) y la deja activa: desde aquí
@@ -491,15 +508,15 @@ pub async fn leer_completa_multi_con_servidores(
                 .collect()
         }
     };
+    let usadas = AtomicUsize::new(peticiones);
     let mut filas = Vec::new();
     for nombre in nombres {
-        if peticiones >= MAXIMO_AL_REPARTIR {
+        if usadas.fetch_add(1, Ordering::Relaxed) >= MAXIMO_AL_REPARTIR {
             return Err(format!(
                 "la lectura de {} dimensiones no cabe en {MAXIMO_AL_REPARTIR} peticiones: Artus la corta en 5000 filas",
                 dimensiones.len()
             ));
         }
-        peticiones += 1;
         let mut filtro: Vec<Value> = filtros_base.to_vec();
         filtro.push(filtro_de_servidor(dimensiones[0], &nombre));
         match consulta.leer(dimensiones, &filtro, desde, hasta).await {
@@ -508,27 +525,15 @@ pub async fn leer_completa_multi_con_servidores(
                     filas.extend(del_servidor.filas);
                     continue;
                 }
-                // 3. Ese servidor sigue cortado: día por día.
-                let mut dia = desde;
-                while dia <= hasta {
-                    if peticiones >= MAXIMO_AL_REPARTIR {
-                        return Err(format!(
-                            "la lectura de {} dimensiones no cabe en {MAXIMO_AL_REPARTIR} peticiones (el servidor «{nombre}» la pasa de 5000 filas)",
-                            dimensiones.len()
-                        ));
-                    }
-                    peticiones += 1;
-                    match consulta.leer(dimensiones, &filtro, dia, dia).await {
-                        Ok(del_dia) => {
-                            if !del_dia.exacta {
-                                completa = false;
-                            }
-                            filas.extend(del_dia.filas);
-                        }
-                        Err(_) => completa = false,
-                    }
-                    dia = dia.succ_opt().ok_or("fecha fuera de rango")?;
+                // 3. Ese servidor sigue cortado: se parte su periodo por la mitad hasta que cada pedazo quepa.
+                let (partes, exacta) =
+                    leer_partido(&consulta, dimensiones, &filtro, desde, hasta, &usadas, MAXIMO_AL_REPARTIR).await.map_err(
+                        |error| format!("{error} (el servidor «{nombre}» la pasa de 5000 filas)"),
+                    )?;
+                if !exacta {
+                    completa = false;
                 }
+                filas.extend(partes);
             }
             // Un nombre que el filtro rechaza o una falla puntual: se marca incompleto.
             Err(_) => completa = false,
@@ -711,6 +716,11 @@ impl Consulta<'_> {
                 Ok(respuesta) => respuesta,
                 Err(error) => {
                     crate::traza::peticion(cuerpo, intento, 0, None, espera, t_respuesta.elapsed());
+                    // Corte de red o tiempo agotado: se reintenta unas veces antes de rendirse.
+                    if intento < REINTENTOS_DE_RED {
+                        tokio::time::sleep(std::time::Duration::from_secs(u64::from(2 * intento))).await;
+                        continue;
+                    }
                     return Err(format!("error de red en la consulta: {error}"));
                 }
             };

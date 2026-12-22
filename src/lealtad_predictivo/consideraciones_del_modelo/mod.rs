@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::backend::normalizar;
+use crate::salida::Nota;
 use crate::inventario_autos::nulos::{CampoAdicional, FilaDeCampo};
 use crate::objetivo_autos::homologacion::{dms_de_servidor, promedio};
 
@@ -23,7 +24,7 @@ use crate::objetivo_autos::homologacion::{dms_de_servidor, promedio};
 pub const TIPOS: [&str; 4] = ["KMS", "Tiempo", "MTTO", "Primer Servicio"];
 
 /// La regla del criterio, en una frase (va en el criterio del JSON).
-pub const REGLA_TEXTO: &str = "Deben aparecer los 4 tipos de razón de próximo servicio: KMS, Tiempo, MTTO y Primer Servicio (coincidencia literal, sin distinguir mayúsculas ni acentos). Califica 10 × (tipos que aparecen / 4), redondeada al entero más cercano.";
+pub const REGLA_TEXTO: &str = "Deben aparecer los 4 tipos de razón de próximo servicio: KMS, Tiempo, MTTO y Primer Servicio (coincidencia literal, sin distinguir mayúsculas ni acentos). Si aparecen los 4 vale 10; si falta cualquiera (o el cubo no la trae) vale 5 automáticamente.";
 
 const SIN_SERVIDOR: &str = "(sin servidor)";
 const VACIO: &str = "(vacío)";
@@ -88,8 +89,8 @@ pub fn examen(filas: &[&FilaDeCampo]) -> Option<Examen> {
         .filter(|valor| !TIPOS.iter().any(|tipo| clave(tipo) == clave(valor)))
         .collect();
 
-    let ganado = 10.0 * aparecen.len() as f64 / TIPOS.len() as f64;
-    let calificacion = ((ganado + 0.5).floor()).clamp(0.0, 10.0);
+    // Con los 4 tipos es 10; si falta alguno, 5 automáticamente.
+    let calificacion = if aparecen.len() == TIPOS.len() { 10.0 } else { 5.0 };
 
     let mut partes = vec![format!("Aparece {} de {} tipos", aparecen.len(), TIPOS.len())];
     if !aparecen.is_empty() {
@@ -101,12 +102,7 @@ pub fn examen(filas: &[&FilaDeCampo]) -> Option<Examen> {
     if !ajenos.is_empty() {
         partes.push(format!("el cubo también trae {}, que no son de los 4 tipos", ajenos.join(", ")));
     }
-    let nota = format!(
-        "{} → 10 × {}/{} = {ganado:.1}, calificación {calificacion:.0}",
-        partes.join("; "),
-        aparecen.len(),
-        TIPOS.len()
-    );
+    let nota = format!("{} → calificación {:.0}", partes.join("; "), Nota(calificacion));
     Some(Examen { calificacion, aparecen, nota })
 }
 
@@ -173,20 +169,20 @@ mod pruebas {
     }
 
     #[test]
-    fn tres_de_cuatro_valen_ocho_y_dice_cual_falta() {
+    fn tres_de_cuatro_valen_cinco_y_dice_cual_falta() {
         let filas = vec![fila("A", Some("Tiempo")), fila("A", Some("Mtto")), fila("A", Some("Primer Servicio")), fila("A", Some("*NA"))];
         let examen = razones(&campo(filas), &dms()).dms[0].examen.clone().expect("examen");
-        assert_eq!(examen.calificacion, 8.0);
+        assert_eq!(examen.calificacion, 5.0);
         assert!(examen.nota.contains("faltan KMS"), "{}", examen.nota);
         assert!(examen.nota.contains("*NA"), "{}", examen.nota);
     }
 
     #[test]
-    fn un_solo_tipo_vale_tres_y_ninguno_vale_cero() {
+    fn con_uno_o_ningun_tipo_vale_cinco() {
         let uno = razones(&campo(vec![fila("A", Some("Tiempo"))]), &dms());
-        assert_eq!(uno.calificacion, Some(3.0));
+        assert_eq!(uno.calificacion, Some(5.0));
         let ninguno = razones(&campo(vec![fila("A", Some("Mtto 6 meses")), fila("A", None)]), &dms());
-        assert_eq!(ninguno.calificacion, Some(0.0));
+        assert_eq!(ninguno.calificacion, Some(5.0));
     }
 
     #[test]
@@ -199,13 +195,13 @@ mod pruebas {
 
     #[test]
     fn el_dms_junta_a_sus_servidores_y_el_servidor_es_informativo() {
-        // A trae Tiempo y B trae Mtto: el DMS tiene 2 tipos (5); cada servidor tiene 1 (3).
+        // A trae Tiempo y B trae Mtto: el DMS tiene 2 tipos (5); cada servidor tiene 1 (5 automático).
         let filas = vec![fila("A", Some("Tiempo")), fila("B", Some("Mtto"))];
         let veredicto = razones(&campo(filas), &dms());
         assert_eq!(veredicto.dms.len(), 1);
         assert_eq!(veredicto.dms[0].examen.as_ref().map(|e| e.calificacion), Some(5.0));
         let por_servidor: Vec<Option<f64>> = veredicto.dms[0].servidores.iter().map(|s| s.examen.as_ref().map(|e| e.calificacion)).collect();
-        assert_eq!(por_servidor, vec![Some(3.0), Some(3.0)]);
+        assert_eq!(por_servidor, vec![Some(5.0), Some(5.0)]);
     }
 
     #[test]
