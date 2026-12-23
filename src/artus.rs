@@ -241,10 +241,7 @@ async fn catalogo_sin_traza(http: &Client, direccion_api: &str, token: &str) -> 
         "{}/codegen.php?lang=ts",
         direccion_api.trim_end_matches('/')
     );
-    let respuesta = http
-        .get(&direccion)
-        .bearer_auth(token)
-        .send()
+    let respuesta = crate::red::enviar_con_reintentos(|| http.get(&direccion).bearer_auth(token))
         .await
         .map_err(|error| format!("error de red en el catálogo: {error}"))?;
 
@@ -353,13 +350,11 @@ async fn esquema_sin_traza(
         "{}/schema.php?cube={slug_del_cubo}",
         direccion_api.trim_end_matches('/')
     );
-    let respuesta = http
-        .get(&direccion)
-        .bearer_auth(token)
-        .header(ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|error| format!("error de red en el esquema: {error}"))?;
+    let respuesta = crate::red::enviar_con_reintentos(|| {
+        http.get(&direccion).bearer_auth(token).header(ACCEPT, "application/json")
+    })
+    .await
+    .map_err(|error| format!("error de red en el esquema: {error}"))?;
 
     let estado = respuesta.status();
     if estado == StatusCode::BAD_REQUEST || estado == StatusCode::NOT_FOUND {
@@ -519,28 +514,38 @@ async fn actividad_por_servidor_y_fecha(
             "currentPage": pagina,
         });
 
-        let espera = crate::red::pausa().await;
-        let t_respuesta = std::time::Instant::now();
-        let respuesta = http
-            .post(&direccion)
-            .bearer_auth(token)
-            .header(ACCEPT, "application/json")
-            .json(&cuerpo)
-            .send()
-            .await
-            .map_err(|error| format!("error de red en la consulta: {error}"))?;
+        let mut intento = 1;
+        let (respuesta, espera, t_respuesta) = loop {
+            let espera = crate::red::pausa().await;
+            let t_respuesta = std::time::Instant::now();
+            let respuesta = http
+                .post(&direccion)
+                .bearer_auth(token)
+                .header(ACCEPT, "application/json")
+                .json(&cuerpo)
+                .send()
+                .await
+                .map_err(|error| format!("error de red en la consulta: {error}"))?;
+            if respuesta.status() == StatusCode::TOO_MANY_REQUESTS && intento < crate::red::REINTENTOS_POR_429 {
+                crate::traza::peticion(&cuerpo, intento, 429, None, espera, t_respuesta.elapsed());
+                crate::red::esperar_por_429(intento).await;
+                intento += 1;
+                continue;
+            }
+            break (respuesta, espera, t_respuesta);
+        };
 
         let estado = respuesta.status();
         if !estado.is_success() {
             let texto = respuesta.text().await.unwrap_or_default();
-            crate::traza::peticion(&cuerpo, 1, estado.as_u16(), None, espera, t_respuesta.elapsed());
+            crate::traza::peticion(&cuerpo, intento, estado.as_u16(), None, espera, t_respuesta.elapsed());
             return Err(format!("consulta {estado}: {}", recortar(&texto)));
         }
         let carga: Value = respuesta
             .json()
             .await
             .map_err(|error| format!("respuesta de la consulta con formato inválido: {error}"))?;
-        crate::traza::peticion(&cuerpo, 1, estado.as_u16(), Some(&carga), espera, t_respuesta.elapsed());
+        crate::traza::peticion(&cuerpo, intento, estado.as_u16(), Some(&carga), espera, t_respuesta.elapsed());
 
         let columnas: Vec<&str> = carga
             .pointer("/payload/columns")

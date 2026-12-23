@@ -633,3 +633,30 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
   - **Frontend:** `CriterionScoreDetail` y `DmsCriterionServers` muestran el motivo («Por qué salió») cuando el criterio no tiene nota ni detalle por servidor; la celda «—» lleva el motivo como título.
   - **Ojo:** el frontend cuenta como 0 un criterio sin nota que no diga exactamente «No aplica» (`points ?? 0`): el cubo vacío sale con calificación baja, pero ahora con su motivo.
 - **Pruebas:** en Rust se agregaron las de `venta_vs_inventario` y la de `cubo_para_enviar`; **no se compiló ni se ejecutó nada del agente Rust**. En ProyectoIADCA se corrió `pytest tests/load_evaluations tests/cube_evaluation_detail` (127 pasan), `tsc` (limpio) y `vitest` de la vista de evaluación (pasan).
+
+## 54. Objetivos Autos y Objetivos Servicio: información actualizada según el diagrama por DMS
+
+- **Fecha:** 2026-12-23. Sustituye a la regla «FechaFinOP de hoy» (§50) **solo** en Objetivos Autos y Objetivos Servicio. Lealtad Predictivo, Finanzas y Venta vs Inventario siguen con la regla estricta; CxC sigue con el campo `Fecha`.
+- **Ruta por servidor:** SIA, QUITER e INTEGRAL, y los cubos sin `fec-finop`, usan la fecha máxima de Fecha Entrada Inventario (ruta B). Los demás usan FechaFinOP (ruta A). Los cubos de Objetivos no traen `fecha-entrada-inventario`: se lee del cubo Inventario Autos del mismo cliente.
+- **Ruta A:** hoy = OK (10); día hábil anterior = OK si el servidor corre antes de medianoche, si no MAL (5); más antigua = MAL.
+- **Ruta B:** día hábil anterior (o después) 10; últimos 7 días hábiles 9; mes actual 8; mes anterior 7; otro caso 5. Nunca MAL.
+- **Sin la fecha de su ruta:** «SIN DATO», sin nota.
+- **Día hábil anterior:** el del calendario (lunes a sábado). No se recorre según el movimiento. Inventario Autos (§38) usa desde esta fecha el mismo calendario: antes, con un solo servidor, su última fecha terminaba contando como «día hábil anterior» (Huerpel: 10 en vez de 9). El calendario salta domingos, los festivos oficiales (art. 74 LFT) y los que se acostumbran en México (Jueves y Viernes Santo, 5 de mayo, 2 de noviembre, 12, 24 y 31 de diciembre; `calendario::es_festivo`); otros días no laborables van en `DIAS_FESTIVOS` (`2026-12-24,2027-03-25`) del `.env`. La regla estricta de Lealtad Predictivo, Finanzas y Venta vs Inventario no cambia: sigue pidiendo la FechaFinOP de hoy (el domingo, la del sábado), aunque sea festivo.
+- **Salida:** la consola imprime una tabla con servidor, DMS, campo usado, fecha evaluada, resultado y regla aplicada.
+- **Implementación:** `main::criterio_del_diagrama` y `salida::criterio_de_informacion_por_diagrama`; la calificación es la de `inventario_autos::informacion_actualizada`.
+
+## 55. Por qué salió cada calificación: lo escribe el agente, el backend solo lo muestra
+
+- **Fecha:** 2026-12-23.
+- Cada servidor de cada criterio sale con `nota` (el porqué en palabras), `explicacion` (una línea por cosa que no cumplió, con sus cifras) y `resumen` (lo mismo en una línea, para la tabla del DMS). Un servidor sin registros también dice por qué no se califica.
+- `explicacion` y `resumen` se llenan en un solo lugar, `salida::cubo` (módulo `explicacion`), para los diez cubos.
+- «Información actualizada» de Venta Autos y Venta Servicio y Refacciones ahora trae nota en los servidores calificados. El motivo de Venta Autos decía «vale 0»; la calificación que se pone es 5.
+- El JSON nunca guarda menos de 5. Cuando la cuenta da menos (p. ej. «Calificación 0» en Finanzas), la nota y el motivo dicen que queda en 5. Los textos de Venta Servicio y Refacciones ya dicen 5.
+- ProyectoIADCA muestra esos campos tal cual. Solo redacta texto propio para las evaluaciones guardadas antes de este cambio; se ve en el monitor al desplegar ese backend.
+
+## 56. Límite de peticiones de Artus: reintentos y ritmo reducido
+
+- **Fecha:** 2026-12-23. En Huerpel, Artus respondió «Límite: 120 req/min» y «Venta Autos» falló: la consulta de actividad por servidor no reintentaba ante un 429 y las demás esperaban en total 30 s, menos que la ventana de un minuto.
+- Toda consulta a Artus reintenta hasta 8 veces, esperando 5 s más cada vez (tope 30 s).
+- Tras un 429 el proceso va a la mitad de su ritmo durante 2 minutos (de 240 a 120 por minuto).
+- Implementación: `red::esperar_por_429`, `red::enviar_con_reintentos` y `artus.rs`.

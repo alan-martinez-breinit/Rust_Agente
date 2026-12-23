@@ -189,7 +189,7 @@ impl Escalon {
         Escalon::DosMesesOMas,
     ];
 
-    fn descripcion_corta(self) -> &'static str {
+    pub fn descripcion_corta(self) -> &'static str {
         match self {
             Escalon::FinOpHoy => "con FechaFinOP de hoy",
             Escalon::FinOpAnteriorAntesDeMedianoche => {
@@ -316,7 +316,7 @@ pub fn servidores_sin_informacion(
         .collect()
 }
 
-/// Califica «información actualizada» por servidor. Cada servidor usa la ruta que le dé `ruta_de` según su DMS.
+/// Califica «información actualizada» por servidor. Cada servidor usa la ruta que le dé `ruta_de(servidor, dms)`.
 /// `programacion` dice, por servidor, si corre antes de medianoche; solo la ruta A la usa.
 pub fn informacion_actualizada(
     observados: &[ServidorObservado],
@@ -324,7 +324,7 @@ pub fn informacion_actualizada(
     fecha_esperada: NaiveDate,
     hoy: NaiveDate,
     programacion: &BTreeMap<String, ProgramacionDeCarga>,
-    ruta_de: impl Fn(&str) -> Ruta,
+    ruta_de: impl Fn(&str, &str) -> Ruta,
 ) -> Veredicto {
     let ventana = ultimos_dias_habiles(fecha_esperada, DIAS_HABILES_DE_LA_VENTANA);
     armar_veredicto(observados, sin_informacion, &ruta_de, |observado, ruta| match ruta {
@@ -344,7 +344,7 @@ pub fn informacion_actualizada_fin_op(
     hoy: NaiveDate,
     programacion: &BTreeMap<String, ProgramacionDeCarga>,
 ) -> Veredicto {
-    informacion_actualizada(observados, sin_informacion, fecha_esperada, hoy, programacion, |_| Ruta::FechaFinOp)
+    informacion_actualizada(observados, sin_informacion, fecha_esperada, hoy, programacion, |_, _| Ruta::FechaFinOp)
 }
 
 /// Todos los servidores por la ruta B (pruebas).
@@ -355,7 +355,7 @@ pub fn informacion_actualizada_entrada_inv(
     fecha_esperada: NaiveDate,
     hoy: NaiveDate,
 ) -> Veredicto {
-    informacion_actualizada(observados, sin_informacion, fecha_esperada, hoy, &BTreeMap::new(), |_| {
+    informacion_actualizada(observados, sin_informacion, fecha_esperada, hoy, &BTreeMap::new(), |_, _| {
         Ruta::FechaEntradaInv
     })
 }
@@ -364,16 +364,16 @@ pub fn informacion_actualizada_entrada_inv(
 fn armar_veredicto(
     observados: &[ServidorObservado],
     sin_informacion: &[SinInformacion],
-    ruta_de: &dyn Fn(&str) -> Ruta,
+    ruta_de: &dyn Fn(&str, &str) -> Ruta,
     calificar: impl Fn(&ServidorObservado, Ruta) -> VeredictoDeServidor,
 ) -> Veredicto {
     let mut por_dms: BTreeMap<String, Vec<VeredictoDeServidor>> = BTreeMap::new();
     for observado in observados {
-        let ruta = ruta_de(observado.dms.as_str());
+        let ruta = ruta_de(observado.servidor.as_str(), observado.dms.as_str());
         por_dms.entry(observado.dms.clone()).or_default().push(calificar(observado, ruta));
     }
     for faltante in sin_informacion {
-        let ruta = ruta_de(faltante.dms.as_str());
+        let ruta = ruta_de(faltante.servidor.as_str(), faltante.dms.as_str());
         por_dms.entry(faltante.dms.clone()).or_default().push(VeredictoDeServidor {
             servidor: faltante.servidor.clone(),
             ruta,
@@ -674,7 +674,7 @@ fn nota_entrada_inv(
         Escalon::DosMesesOMas => format!("Su última Fecha Entrada Inventario es {fecha}, hace {meses} meses."),
         _ => String::new(),
     };
-    format!("{razon}{}", texto_de_sucursales(sucursales))
+    format!("{razon} Vale {:.0}.{}", escalon.calificacion(), texto_de_sucursales(sucursales))
 }
 
 /// Qué sucursales llegan al día hábil anterior y cuáles no (con su última fecha).
@@ -1000,7 +1000,7 @@ mod pruebas {
     #[test]
     fn entrada_las_notas_dicen_la_razon() {
         let (_, nota) = nota_de_entrada(&["2026-12-10"]);
-        assert!(nota.contains("está dentro de los últimos 7 días hábiles (2026/12/07 a 2026/12/14)"), "{nota}");
+        assert!(nota.contains("está dentro de los últimos 7 días hábiles (2026/12/05 a 2026/12/14)"), "{nota}");
         let (_, nota) = nota_de_entrada(&["2026-09-30"]);
         assert!(nota.contains("es 2026/09/30, hace 3 meses"), "{nota}");
     }
@@ -1086,7 +1086,7 @@ mod pruebas {
         ];
         let dms = BTreeMap::from([("A".to_string(), "BPRO".to_string()), ("B".to_string(), "QUITER".to_string())]);
         let observados = observar(&filas, &dms);
-        let veredicto = informacion_actualizada(&observados, &[], esperada(), hoy(), &BTreeMap::new(), |dms| {
+        let veredicto = informacion_actualizada(&observados, &[], esperada(), hoy(), &BTreeMap::new(), |_, dms| {
             ruta_del_servidor(dms, true, None)
         });
         let servidores: Vec<&VeredictoDeServidor> = veredicto.dms.iter().flat_map(|d| d.servidores.iter()).collect();

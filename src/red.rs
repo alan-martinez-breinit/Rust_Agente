@@ -8,6 +8,9 @@
 //! Ahora cada solicitud **reserva su turno**: si el turno anterior fue hace menos de `intervalo`, espera hasta que
 //! toque. El espaciado se decide al reservar, así que dos lecturas en paralelo no pueden salir a la vez.
 //!
+//! Hay servidores de Artus que aceptan menos (Huerpel: 120 por minuto). Por eso, tras un 429, el proceso baja a la mitad
+//! de su ritmo durante un rato y la petición se repite esperando cada vez más, hasta pasar la ventana de un minuto.
+//!
 //! `PETICIONES_POR_MINUTO` ajusta el límite (por omisión 240). `PAUSA_ENTRE_PETICIONES_MS` sigue mandando si está
 //! puesta: fija el intervalo en milisegundos y se salta el cálculo anterior.
 //!
@@ -24,6 +27,41 @@ use std::time::{Duration, Instant};
 /// de 10 procesos del 21/12 se sostuvieron ~300 por minuto entre clientes distintos con 5 respuestas 429 en toda la
 /// corrida, y un mismo cliente llegó a ~200 por minuto sin ninguna. Con `PETICIONES_POR_MINUTO` se ajusta.
 const PETICIONES_POR_MINUTO: u64 = 240;
+
+/// Cuántas veces se intenta una petición que Artus rechaza con 429. Con las esperas de [`espera_tras_429`] son más de
+/// dos minutos: alcanza para que se libere la ventana por minuto aunque otras lecturas la estén llenando.
+pub const REINTENTOS_POR_429: u32 = 8;
+
+/// Cuánto dura el ritmo reducido después del último 429.
+const DURACION_DEL_FRENO: Duration = Duration::from_secs(120);
+
+/// Hasta cuándo se va a la mitad del ritmo.
+static FRENADO_HASTA: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Lo que se espera tras el 429 número `intento` de una petición: 5 s más cada vez, sin pasar de 30.
+fn espera_tras_429(intento: u32) -> Duration {
+    Duration::from_secs(u64::from(intento.saturating_mul(5).min(30)))
+}
+
+/// El intervalo entre peticiones, al doble mientras dure el freno (de 240 por minuto a 120).
+fn con_freno(intervalo: Duration, frenado: bool) -> Duration {
+    if frenado { intervalo * 2 } else { intervalo }
+}
+
+/// Manda una petición y, si Artus responde 429, espera y la repite. `construir` la arma de nuevo en cada intento.
+pub async fn enviar_con_reintentos(
+    construir: impl Fn() -> reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let mut intento = 1;
+    loop {
+        let respuesta = construir().send().await?;
+        if respuesta.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || intento >= REINTENTOS_POR_429 {
+            return Ok(respuesta);
+        }
+        esperar_por_429(intento).await;
+        intento += 1;
+    }
+}
 
 /// Peticiones de lectura hechas hasta ahora (cada una pasa por el limitador).
 static PETICIONES: AtomicUsize = AtomicUsize::new(0);
@@ -195,12 +233,15 @@ fn interpretar(pausa: Option<&str>, por_minuto: Option<&str>) -> u64 {
 /// Hasta cuándo se detienen TODAS las peticiones tras un 429 de Artus.
 static DETENIDAS_HASTA: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Tras un 429: espera `3 × intento` segundos sin bloquear el hilo y detiene también a las demás lecturas en
-/// paralelo, que si no seguirían golpeando a Artus y recibiendo más 429.
+/// Tras un 429: espera lo que toca según el intento (sin bloquear el hilo), detiene también a las demás lecturas en
+/// paralelo, que si no seguirían golpeando a Artus, y deja el ritmo a la mitad por un rato.
 pub async fn esperar_por_429(intento: u32) {
     RECIBIDOS_429.fetch_add(1, Ordering::Relaxed);
     let empezo = Instant::now();
-    let hasta = Instant::now() + Duration::from_secs(u64::from(3 * intento));
+    let hasta = Instant::now() + espera_tras_429(intento);
+    if let Ok(mut frenado) = FRENADO_HASTA.lock() {
+        *frenado = Some(hasta + DURACION_DEL_FRENO);
+    }
     if let Ok(mut detenidas) = DETENIDAS_HASTA.lock() {
         if detenidas.is_none_or(|actual| actual < hasta) {
             *detenidas = Some(hasta);
@@ -227,7 +268,8 @@ async fn esperar_si_hay_detencion() {
 pub async fn pausa() -> Duration {
     let empezo = Instant::now();
     esperar_si_hay_detencion().await;
-    let intervalo = intervalo();
+    let frenado = FRENADO_HASTA.lock().ok().and_then(|hasta| *hasta).is_some_and(|hasta| hasta > Instant::now());
+    let intervalo = con_freno(intervalo(), frenado);
     let turno = {
         let mut ultimo = match ULTIMO_TURNO.lock() {
             Ok(guardia) => guardia,
@@ -271,6 +313,21 @@ mod pruebas {
         assert_eq!(contar_marcas_vigentes(&carpeta, Duration::from_secs(2)), 1);
         assert_eq!(contar_marcas_vigentes(&carpeta.join("no_existe"), Duration::from_secs(20)), 0);
         let _ = std::fs::remove_dir_all(&carpeta);
+    }
+
+    #[test]
+    fn los_reintentos_por_429_cubren_mas_de_una_ventana_de_un_minuto() {
+        let total: Duration = (1..REINTENTOS_POR_429).map(espera_tras_429).sum();
+        assert!(total > Duration::from_secs(120), "{total:?}");
+        assert_eq!(espera_tras_429(1), Duration::from_secs(5));
+        assert_eq!(espera_tras_429(20), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn tras_un_429_se_va_a_la_mitad_del_ritmo() {
+        let normal = Duration::from_millis(250);
+        assert_eq!(con_freno(normal, false), normal);
+        assert_eq!(con_freno(normal, true), Duration::from_millis(500));
     }
 
     #[test]

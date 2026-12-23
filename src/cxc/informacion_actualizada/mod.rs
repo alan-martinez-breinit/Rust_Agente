@@ -131,7 +131,7 @@ fn calificar_servidor(
             calificacion: CALIFICACION_OK,
             filas: *filas,
             nota: format!(
-                "Su Fecha más reciente es la del {}: llega al día hábil anterior ({}).",
+                "Su Fecha más reciente es la del {}: llega al día hábil anterior ({}), así que vale 10.",
                 formato_dia(*ultima),
                 formato_dia(fecha_esperada)
             ),
@@ -143,7 +143,7 @@ fn calificar_servidor(
             calificacion: CALIFICACION_MAL,
             filas: *filas,
             nota: format!(
-                "Su Fecha más reciente es la del {} y no llega al día hábil anterior ({}).",
+                "Su Fecha más reciente es la del {} y no llega al día hábil anterior ({}), así que vale 5.",
                 formato_dia(*ultima),
                 formato_dia(fecha_esperada)
             ),

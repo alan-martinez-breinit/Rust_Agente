@@ -181,6 +181,12 @@ pub struct ServidorDelArchivo {
     /// Por qué el servidor sacó esa calificación (la dicen los criterios que la explican por servidor).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nota: Option<String>,
+    /// Una línea por cada cosa que no cumplió, con sus cifras (ver `explicacion`). El backend solo la muestra.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicacion: Option<Vec<String>>,
+    /// Lo mismo en una línea corta, para la tabla del DMS; vacío si no hay qué resumir.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumen: Option<String>,
     /// `true` si el servidor del DMS no tuvo registros para este criterio en el mes: queda sin nota.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sin_registros: Option<bool>,
@@ -215,6 +221,8 @@ impl ServidorDelArchivo {
             registros_na: None,
             sucursales: None,
             nota: None,
+            explicacion: None,
+            resumen: None,
             sin_registros: None,
             filas_evaluadas: None,
         }
@@ -659,6 +667,7 @@ pub fn cubo(
             }
         }
     }
+    crate::explicacion::explicar(nombre, &mut criterios);
     CuboDelArchivo {
         nombre: nombre.to_string(),
         dia_evaluado: formato_dia(hoy),
@@ -738,7 +747,7 @@ pub fn criterio_de_informacion_de_servicio(
         tiempo_ms: None,
         tiempo_de_evaluacion: None,
         criterio: "Información actualizada".to_string(),
-        regla: "Todo o nada, sobre el indicador de Venta ($): el criterio vale 10 solo si todos sus servidores tienen su último día con venta en el día hábil anterior o después. Con uno que no llega, vale 0. Un servidor sin información en la ventana no se califica y su nota dice su última fecha de información.".to_string(),
+        regla: "Todo o nada, sobre el indicador de Venta ($): el criterio vale 10 solo si todos sus servidores tienen su último día con venta en el día hábil anterior o después. Con uno que no llega, vale 5 (calificación mínima). Un servidor sin información en la ventana no se califica y su nota dice su última fecha de información.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -829,6 +838,21 @@ pub fn criterio_de_informacion_de_inventario(
             })
             .collect(),
     }
+}
+
+const REGLA_DEL_DIAGRAMA: &str = "Cada servidor usa la ruta de su DMS. SIA, QUITER e INTEGRAL van por Fecha Entrada Inventario (del cubo Inventario Autos); los demás van por FechaFinOP si el cubo la trae, y por Fecha Entrada Inventario si no. Con FechaFinOP: 10 si es hoy; si es el día hábil anterior, 10 si el servidor corre antes de medianoche y 5 si corre después o no hay dato; cualquier otra fecha, 5. Con Fecha Entrada Inventario (fecha máxima por servidor): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso. El día hábil anterior es el del calendario. Un servidor sin la fecha de su ruta queda SIN DATO y no se califica. El DMS y el cubo promedian.";
+
+/// «Información actualizada» de Objetivos Autos y Objetivos Servicio: la regla del diagrama por DMS, con su texto. Sin ningún servidor calificado queda sin nota.
+pub fn criterio_de_informacion_por_diagrama(
+    veredicto: &crate::inventario_autos::informacion_actualizada::Veredicto,
+) -> CriterioDelArchivo {
+    let mut criterio = criterio_de_informacion_de_inventario(veredicto);
+    criterio.regla = REGLA_DEL_DIAGRAMA.to_string();
+    if veredicto.dms.iter().all(|dms| dms.calificacion.is_none()) {
+        criterio.calificacion = None;
+        criterio.motivo = "Sin servidores con filas en el mes en curso: no hay fechas que evaluar.".to_string();
+    }
+    criterio
 }
 
 /// Criterio «Información actualizada» de Inventario Refacciones: el peor de los tres campos de fecha de cada servidor,

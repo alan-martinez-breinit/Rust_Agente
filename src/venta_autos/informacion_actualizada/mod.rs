@@ -2,11 +2,11 @@
 //!
 //! Todo o nada por criterio, sobre el indicador de unidades vendidas netas, por servidor (Company):
 //! - Servidor: 10 si su `dia` más reciente con unidades llega al día hábil anterior (o después),
-//!   0 si no (o si no trae un día válido).
+//!   5 si no (o si no trae un día válido).
 //! - Servidor sin información en la ventana de revisión: no se califica (sin nota) y no cuenta;
 //!   su nota dice cuál fue su última fecha de información.
 //! - DMS: promedio de sus servidores con nota (informativo).
-//! - Cubo: 10 solo si TODOS los servidores con nota llegan al día hábil anterior; con uno que no llega, vale 0.
+//! - Cubo: 10 solo si TODOS los servidores con nota llegan al día hábil anterior; con uno que no llega, vale 5.
 //!
 //! Sin servidores con nota, el cubo vale 0. Esta parte es pura: no hace red ni lee
 //! archivos, solo califica datos ya obtenidos.
@@ -49,11 +49,11 @@ pub struct VeredictoDeServidor {
     pub servidor: String,
     pub ultimo_dia: Option<NaiveDate>,
     pub al_dia: bool,
-    /// 10 si está al día, 0 si no. `None` si no tuvo información en la ventana (no se califica).
+    /// 10 si está al día, 5 si no. `None` si no tuvo información en la ventana (no se califica).
     pub calificacion: Option<f64>,
     /// Unidades con fecha considerada (las de la ventana).
     pub filas_evaluadas: i64,
-    /// Solo en los servidores sin calificación: su última fecha de información.
+    /// Por qué sacó su calificación (o, sin calificación, su última fecha de información).
     pub nota: Option<String>,
 }
 
@@ -65,7 +65,7 @@ pub struct VeredictoDeDms {
     pub servidores: Vec<VeredictoDeServidor>,
 }
 
-/// Resultado del criterio para un cliente: 10 o 0, todo o nada.
+/// Resultado del criterio para un cliente: 10 o 5, todo o nada.
 #[derive(Debug, Clone)]
 pub struct Veredicto {
     pub calificacion: f64,
@@ -97,7 +97,7 @@ pub fn informacion_actualizada_con_sin_informacion(
                 al_dia,
                 calificacion: Some(if al_dia { CALIFICACION_MAXIMA } else { CALIFICACION_ATRASADO }),
                 filas_evaluadas: observado.unidades,
-                nota: None,
+                nota: Some(nota_del_servidor(ultimo_dia, fecha_esperada)),
             });
     }
     for faltante in sin_informacion {
@@ -146,7 +146,7 @@ pub fn informacion_actualizada_con_sin_informacion(
             .flat_map(|d| d.servidores.iter())
             .filter(|s| s.calificacion.is_none())
             .count();
-        // Todo o nada: si un servidor con nota no llega al día hábil anterior, el criterio entero vale 0.
+        // Todo o nada: si un servidor con nota no llega al día hábil anterior, el criterio entero vale 5.
         let calificacion = if con_nota.iter().all(|s| s.al_dia) { CALIFICACION_MAXIMA } else { CALIFICACION_MINIMA };
         let atrasados: Vec<&str> = con_nota
             .iter()
@@ -158,7 +158,7 @@ pub fn informacion_actualizada_con_sin_informacion(
             format!("Los {total} servidores llegan al día hábil anterior ({}).", formato_dia(fecha_esperada))
         } else {
             format!(
-                "{} de {total} servidores no llegan al día hábil anterior ({}): {}. Con uno que no llega, el criterio vale 0.",
+                "{} de {total} servidores no llegan al día hábil anterior ({}): {}. Con uno que no llega, el criterio vale 5.",
                 atrasados.len(),
                 formato_dia(fecha_esperada),
                 atrasados.join(", ")
@@ -171,6 +171,22 @@ pub fn informacion_actualizada_con_sin_informacion(
     };
 
     Veredicto { calificacion, dms, motivo }
+}
+
+/// Por qué un servidor calificado sacó su nota.
+fn nota_del_servidor(ultimo_dia: Option<NaiveDate>, fecha_esperada: NaiveDate) -> String {
+    let esperada = formato_dia(fecha_esperada);
+    match ultimo_dia {
+        Some(dia) if dia >= fecha_esperada => format!(
+            "Su último día con unidades vendidas es {} y llega a la fecha esperada ({esperada}), así que vale 10.",
+            formato_dia(dia)
+        ),
+        Some(dia) => format!(
+            "Su último día con unidades vendidas es {} y no llega a la fecha esperada ({esperada}), así que vale 5.",
+            formato_dia(dia)
+        ),
+        None => format!("No trae ningún día válido con unidades vendidas (debía llegar al {esperada}), así que vale 5."),
+    }
 }
 
 /// Nota de un servidor sin información en la ventana: no se califica y se anota su última fecha.

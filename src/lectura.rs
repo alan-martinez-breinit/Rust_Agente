@@ -33,7 +33,7 @@ const TAMANO_DE_PAGINA: u32 = 1000;
 const MAXIMO_DE_PAGINAS: u32 = 5;
 /// Clave del periodo «día».
 const PERIODO_DIA: u8 = 1;
-const REINTENTOS: u32 = 5;
+const REINTENTOS: u32 = crate::red::REINTENTOS_POR_429;
 /// Intentos ante un error de red (corte o tiempo agotado) antes de dar la consulta por fallida.
 const REINTENTOS_DE_RED: u32 = 3;
 /// Peticiones que se aceptan para repartir una lectura que Artus cortó (por servidor y, si hace falta, por día).

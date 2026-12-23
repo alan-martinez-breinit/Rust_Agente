@@ -36,7 +36,7 @@ const PAGINAS_DEL_CATALOGO: u32 = 5;
 /// Largo mínimo de un token para usarlo como búsqueda compartida. Los cortos («DE», «LA») coinciden con miles de
 /// nombres y no agrupan nada.
 const LARGO_MINIMO_DEL_TOKEN: usize = 5;
-const REINTENTOS: u32 = 5;
+const REINTENTOS: u32 = crate::red::REINTENTOS_POR_429;
 /// Claves por consulta de verificación. Cada consulta lleva como mucho una clave por nombre (ver `lotes_de_verificacion`).
 const CLAVES_POR_CONSULTA: usize = 200;
 /// Cuánto vale lo guardado del catálogo. Resolver un nombre cuesta una petición y el límite es de 120 por minuto:

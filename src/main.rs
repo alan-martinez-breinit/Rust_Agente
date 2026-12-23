@@ -11,6 +11,7 @@ mod cache;
 mod calendario;
 mod redaccion;
 mod cxc;
+mod explicacion;
 mod finanzas;
 mod informacion_fin_op;
 mod inventario_autos;
@@ -1280,15 +1281,9 @@ async fn evaluar_inventario_autos(
     }
     let sin_informacion = servidores_sin_informacion(&observados, &dms_de);
 
-    // Misma regla de lunes y fin de semana de los otros cubos: la fecha esperada se ajusta con los días con movimiento.
-    let fechas_con_movimiento: BTreeSet<NaiveDate> = observados
-        .iter()
-        .flat_map(|servidor| servidor.sucursales.iter())
-        .flat_map(|sucursal| sucursal.movimientos.iter().map(|movimiento| movimiento.fecha))
-        .collect();
-    let fecha_esperada =
-        calendario::ajustar_fecha_esperada_por_movimiento(fecha_esperada, hoy, &fechas_con_movimiento);
-    println!("  Fecha esperada efectiva: {fecha_esperada}");
+    // El día hábil anterior es el del calendario, igual que en Objetivos: no se recorre según el movimiento (con un solo
+    // servidor, su propia última fecha terminaba contando como «día hábil anterior»).
+    println!("  Día hábil anterior: {fecha_esperada}");
 
     // La programación de medianoche solo la usa la ruta A.
     let con_fin_op: Vec<&str> = observados
@@ -1302,8 +1297,9 @@ async fn evaluar_inventario_autos(
         programacion_de_medianoche(http, backend, &cliente.identificador, &con_fin_op).await
     };
 
-    let mut veredicto =
-        informacion_actualizada(&observados, &sin_informacion, fecha_esperada, hoy, &programacion, &ruta_de);
+    let mut veredicto = informacion_actualizada(&observados, &sin_informacion, fecha_esperada, hoy, &programacion, |_, dms| {
+        ruta_de(dms)
+    });
     redactar_notas_con_claude(&mut veredicto).await;
 
     let (n_fin_op, n_entrada) = veredicto
@@ -1709,8 +1705,9 @@ async fn evaluar_objetivo_autos(
     .await;
 
     let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
-    if let Some(criterio) = criterio_de_fin_op(
+    if let Some(criterio) = criterio_del_diagrama(
         http,
+        backend,
         cliente,
         &token,
         "Objetivos Autos",
@@ -1720,6 +1717,7 @@ async fn evaluar_objetivo_autos(
         &dimension,
         &dms_de,
         hoy,
+        fecha_esperada,
     )
     .await
     {
@@ -1964,6 +1962,211 @@ async fn activar_lectura_unica_del_mes(
     Some(almacen)
 }
 
+/// «Información actualizada» de **Objetivos Autos y Objetivos Servicio**, con la regla del diagrama por DMS. SIA, QUITER e
+/// INTEGRAL, y los cubos sin `fec-finop`, se miden con la Fecha Entrada Inventario del cubo Inventario Autos (ruta B); los
+/// demás con la FechaFinOP del propio cubo (ruta A: hoy, o el día hábil anterior si el servidor corre antes de medianoche).
+/// El día hábil anterior es el del calendario. Un servidor sin la fecha de su ruta queda «SIN DATO», sin nota.
+#[allow(clippy::too_many_arguments)]
+async fn criterio_del_diagrama(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    token: &str,
+    nombre_del_cubo: &str,
+    clave_del_cubo: i64,
+    tiene_fin_op: bool,
+    indicador: &str,
+    dimension_de_servidor: &str,
+    dms_de: &BTreeMap<String, String>,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Option<CriterioDelArchivo> {
+    use inventario_autos::informacion_actualizada::{
+        FilaDeInventario, Ruta, SinInformacion, informacion_actualizada, observar, ruta_del_servidor,
+    };
+
+    let peticiones_antes = red::peticiones();
+    let lectura_de_fin_op = traza::paso("Criterio Información actualizada · lectura de Artus");
+    // Sin `fec-finop` solo se leen los servidores del cubo: su fecha sale del inventario.
+    let filas_del_cubo: Result<Vec<FilaDeInventario>, String> = if tiene_fin_op {
+        informacion_fin_op::leer(http, &cliente.direccion_api, token, clave_del_cubo, indicador, dimension_de_servidor, hoy)
+            .await
+            .map(|(filas, completa)| {
+                avisar_si_incompleta("FechaFinOP", completa);
+                filas
+                    .into_iter()
+                    .map(|fila| FilaDeInventario { servidor: fila.servidor, sucursal: None, fecha: fila.fecha, unidades: 1.0 })
+                    .collect()
+            })
+    } else {
+        lectura::leer_completa_con_indicador(
+            http,
+            &cliente.direccion_api,
+            token,
+            clave_del_cubo,
+            indicador,
+            &[dimension_de_servidor],
+            calendario::inicio_de_la_revision(hoy),
+            hoy,
+        )
+        .await
+        .map(|lectura| {
+            lectura
+                .filas
+                .iter()
+                .filter_map(|fila| {
+                    Some(FilaDeInventario {
+                        servidor: fila.valores.first()?.clone()?,
+                        sucursal: None,
+                        // Solo para que el servidor aparezca; sin `fec-finop` nunca se califica con esta fecha.
+                        fecha: calendario::formato_iso(hoy),
+                        unidades: 1.0,
+                    })
+                })
+                .collect()
+        })
+    };
+    let filas_del_cubo = match filas_del_cubo {
+        Ok(filas) => filas,
+        Err(error) => {
+            println!("  Información actualizada ({nombre_del_cubo}): no se pudo leer: {error}");
+            return None;
+        }
+    };
+    // Todos los servidores que trae el cubo, tengan o no una fecha válida.
+    let todos: Vec<SinInformacion> = {
+        let marcas: Vec<FilaDeInventario> = filas_del_cubo
+            .iter()
+            .map(|fila| FilaDeInventario { fecha: calendario::formato_iso(hoy), ..fila.clone() })
+            .collect();
+        observar(&marcas, dms_de).into_iter().map(|s| SinInformacion { servidor: s.servidor, dms: s.dms }).collect()
+    };
+    let ruta_por_dms = |dms: &str| ruta_del_servidor(dms, tiene_fin_op, None);
+    let por_inventario: BTreeSet<String> = todos
+        .iter()
+        .filter(|s| ruta_por_dms(&s.dms) == Ruta::FechaEntradaInv)
+        .map(|s| backend::normalizar(&s.servidor))
+        .collect();
+
+    // Ruta A: las FechaFinOP hasta hoy; las posteriores (cierres de mes) no cuentan.
+    let de_fin_op: Vec<FilaDeInventario> = filas_del_cubo
+        .iter()
+        .filter(|fila| {
+            !por_inventario.contains(&backend::normalizar(&fila.servidor))
+                && calendario::leer_fecha(&fila.fecha).is_some_and(|fecha| fecha <= hoy)
+        })
+        .cloned()
+        .collect();
+    let mut observados = if tiene_fin_op { observar(&de_fin_op, dms_de) } else { Vec::new() };
+
+    // Ruta B: las fechas de inventario solo se piden si hay servidores que las usan.
+    if !por_inventario.is_empty() {
+        match entradas_de_inventario(http, cliente, token, hoy).await {
+            Ok(filas) => {
+                // El nombre se toma como lo escribe este cubo, no como lo escribe el de inventario.
+                let nombres: BTreeMap<String, &str> =
+                    todos.iter().map(|s| (backend::normalizar(&s.servidor), s.servidor.as_str())).collect();
+                let propias: Vec<FilaDeInventario> = filas
+                    .into_iter()
+                    .filter_map(|mut fila| {
+                        let clave = backend::normalizar(&fila.servidor);
+                        if !por_inventario.contains(&clave) {
+                            return None;
+                        }
+                        fila.servidor = nombres.get(&clave)?.to_string();
+                        Some(fila)
+                    })
+                    .collect();
+                observados.extend(observar(&propias, dms_de));
+            }
+            Err(error) => {
+                println!("  Información actualizada ({nombre_del_cubo}): sin Fecha Entrada Inventario: {error}");
+                return None;
+            }
+        }
+    }
+    lectura_de_fin_op.fin();
+    let con_dato: BTreeSet<String> = observados.iter().map(|s| s.servidor.clone()).collect();
+    let sin_dato: Vec<SinInformacion> = todos.into_iter().filter(|s| !con_dato.contains(&s.servidor)).collect();
+
+    let con_fin_op: Vec<&str> = observados
+        .iter()
+        .filter(|s| !por_inventario.contains(&backend::normalizar(&s.servidor)))
+        .map(|s| s.servidor.as_str())
+        .collect();
+    let programacion = if con_fin_op.is_empty() {
+        BTreeMap::new()
+    } else {
+        programacion_de_medianoche(http, backend, &cliente.identificador, &con_fin_op).await
+    };
+
+    let _calculo_de_fin_op = traza::paso("Criterio Información actualizada · cálculo");
+    let mut veredicto =
+        informacion_actualizada(&observados, &sin_dato, fecha_esperada, hoy, &programacion, |servidor, _| {
+            if por_inventario.contains(&backend::normalizar(servidor)) { Ruta::FechaEntradaInv } else { Ruta::FechaFinOp }
+        });
+    for servidor in veredicto.dms.iter_mut().flat_map(|dms| dms.servidores.iter_mut()) {
+        if servidor.calificacion.is_none() {
+            servidor.nota = Some(format!("SIN DATO: no tiene {} que evaluar; no se califica.", servidor.ruta.campo()));
+        }
+    }
+    veredicto.motivo =
+        veredicto.motivo.replace("sin movimientos en el mes en curso no se califican", "SIN DATO no se califican");
+    println!(
+        "  Información actualizada ({nombre_del_cubo}, {} peticiones): {} · {}",
+        red::peticiones() - peticiones_antes,
+        Nota(veredicto.calificacion),
+        veredicto.motivo
+    );
+    println!("    | Servidor | DMS | Campo usado | Fecha evaluada | Resultado | Regla aplicada |");
+    for dms in &veredicto.dms {
+        for servidor in &dms.servidores {
+            let resultado = match (servidor.ruta, servidor.calificacion) {
+                (_, None) => "SIN DATO".to_string(),
+                (Ruta::FechaEntradaInv, Some(nota)) => format!("OK = {nota:.0}"),
+                (Ruta::FechaFinOp, Some(nota)) if nota >= 10.0 => "OK".to_string(),
+                (Ruta::FechaFinOp, Some(_)) => "MAL".to_string(),
+            };
+            println!(
+                "    | {} | {} | {} | {} | {resultado} | {} |",
+                servidor.servidor,
+                dms.dms,
+                servidor.ruta.campo(),
+                servidor.ultimo_dia.map(calendario::formato_dia).unwrap_or_else(|| "-".to_string()),
+                servidor.escalon.map(|escalon| escalon.descripcion_corta()).unwrap_or("-"),
+            );
+        }
+    }
+    Some(salida::criterio_de_informacion_por_diagrama(&veredicto))
+}
+
+/// Las filas de Fecha Entrada Inventario del cubo «Inventario Autos» del cliente (existencia distinta de 0).
+async fn entradas_de_inventario(
+    http: &Client,
+    cliente: &Credenciales,
+    token: &str,
+    hoy: NaiveDate,
+) -> Result<Vec<inventario_autos::informacion_actualizada::FilaDeInventario>, String> {
+    let esquema = artus::esquema_del_cubo(http, &cliente.direccion_api, token, artus::SLUG_DEL_CUBO_DE_INVENTARIO)
+        .await?
+        .ok_or("el cliente no tiene el cubo \"Inventario Autos\"")?;
+    let dimension = esquema.dimension_de_servidor().ok_or("el cubo de inventario no tiene dimensión de servidor")?.to_string();
+    if !esquema.dimensiones.iter().any(|d| d == artus::DIMENSION_DE_ENTRADA_DE_INVENTARIO) {
+        return Err(format!("el cubo de inventario no trae {}", artus::DIMENSION_DE_ENTRADA_DE_INVENTARIO));
+    }
+    leer_filas_de_inventario(
+        http,
+        cliente,
+        token,
+        esquema.clave,
+        &dimension,
+        artus::DIMENSION_DE_ENTRADA_DE_INVENTARIO,
+        false,
+        hoy,
+    )
+    .await
+}
+
 /// «Información actualizada» de un cubo de Objetivos o de Lealtad Predictivo: la FechaFinOP (`fec-finop`) de cada servidor
 /// debe ser la del día actual (ver `informacion_fin_op`). Lee de Artus con las credenciales del cliente. `None` si el cubo
 /// no trae `fec-finop` o la lectura falla: se avisa y el criterio no se manda.
@@ -2094,8 +2297,9 @@ async fn evaluar_objetivo_servicio(
     .await;
 
     let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
-    if let Some(criterio) = criterio_de_fin_op(
+    if let Some(criterio) = criterio_del_diagrama(
         http,
+        backend,
         cliente,
         &token,
         "Objetivos Servicio",
@@ -2105,6 +2309,7 @@ async fn evaluar_objetivo_servicio(
         &dimension,
         &dms_de,
         hoy,
+        fecha_esperada,
     )
     .await
     {

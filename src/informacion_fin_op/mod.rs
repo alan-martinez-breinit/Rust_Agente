@@ -176,7 +176,7 @@ fn calificar_servidor(
             al_dia: true,
             calificacion: CALIFICACION_OK,
             filas: *filas,
-            nota: format!("Su FechaFinOP es {cual} ({}): la carga está al día.", formato_dia(requerida)),
+            nota: format!("Su FechaFinOP es {cual} ({}): la carga está al día, así que vale 10.", formato_dia(requerida)),
         };
     }
     match fechas.iter().next_back() {
@@ -187,7 +187,7 @@ fn calificar_servidor(
             calificacion: CALIFICACION_MAL,
             filas: *filas,
             nota: format!(
-                "No tiene FechaFinOP del {}; su última es la del {}: debía estar actualizada al día actual.",
+                "No tiene FechaFinOP del {}; su última es la del {}: debía estar actualizada al día actual, así que vale 5.",
                 formato_dia(requerida),
                 formato_dia(*ultima)
             ),
@@ -199,7 +199,7 @@ fn calificar_servidor(
             calificacion: CALIFICACION_MAL,
             filas: 0,
             nota: format!(
-                "No tiene una FechaFinOP válida hasta hoy; debía tener la del {}.",
+                "No tiene una FechaFinOP válida hasta hoy; debía tener la del {}, así que vale 5.",
                 formato_dia(requerida)
             ),
         },
