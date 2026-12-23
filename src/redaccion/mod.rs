@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use crate::salida::CriterioDelArchivo;
 
+mod claude_cli;
+pub use claude_cli::{ESFUERZO, MODELO};
+
 /// Una nota que se va a reescribir.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotaPorRedactar {
@@ -131,20 +134,16 @@ fn fechas(texto: &str) -> Vec<String> {
     salida
 }
 
-/// Modelo con el que se redactan las notas en cada corrida.
-pub const MODELO: &str = "claude-haiku-5-5";
-/// Nivel de esfuerzo con el que se redactan las notas.
-pub const ESFUERZO: &str = "medium";
 /// Notas por llamada a Claude Code.
 pub const TAMANO_DE_LOTE: usize = 25;
 /// Tiempo máximo de una llamada a Claude Code; si pasa, la llamada se cancela y se usa el texto fijo.
 const TIEMPO_MAXIMO: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// Dónde está el CLI de Claude Code por omisión: la instalación nativa de Windows.
+/// El CLI de Claude Code de este equipo; si no se encuentra, `claude` (lo que resuelva el sistema).
 pub fn ejecutable_predeterminado() -> String {
-    std::env::var("USERPROFILE")
-        .map(|casa| format!("{casa}\\.local\\bin\\claude.exe"))
-        .unwrap_or_else(|_| "claude".to_string())
+    claude_cli::buscar_claude()
+        .map(|ruta| ruta.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "claude".to_string())
 }
 
 /// Saca el texto de respuesta del sobre que devuelve `claude -p --output-format json`.

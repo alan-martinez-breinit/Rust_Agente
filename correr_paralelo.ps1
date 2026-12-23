@@ -36,10 +36,14 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-# Una sola compilación antes de lanzar: así los procesos no pelean por el bloqueo de cargo ni por el .exe.
-cargo build
-if ($LASTEXITCODE -ne 0) { throw 'cargo build falló' }
-$exe = Join-Path $PSScriptRoot 'target\debug\rust_agente.exe'
+# Instalado (lo deja Instalar_RustAgente.exe) trae el .exe al lado y no hay nada que compilar.
+if (Test-Path (Join-Path $PSScriptRoot 'Cargo.toml')) {
+    # Una sola compilación antes de lanzar: así los procesos no pelean por el bloqueo de cargo ni por el .exe.
+    cargo build
+    if ($LASTEXITCODE -ne 0) { throw 'cargo build falló' }
+    $exe = Join-Path $PSScriptRoot 'target\debug\rust_agente.exe'
+}
+else { $exe = Join-Path $PSScriptRoot 'rust_agente.exe' }
 
 $porMinuto = if ($PeticionesPorMinuto -gt 0) { $PeticionesPorMinuto } else { 0 }
 $carpeta = Join-Path $PSScriptRoot ('logs\' + (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
@@ -85,6 +89,7 @@ foreach ($cubo in $Cubos) {
             Proceso = Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -NoNewWindow -PassThru `
                 -RedirectStandardOutput (Join-Path $carpeta "$nombre.log") -RedirectStandardError (Join-Path $carpeta "$nombre.err.log")
         }
+        $null = $procesos[-1].Proceso.Handle   # sin esto PowerShell 5.1 pierde el codigo de salida
     }
 }
 Remove-Item Env:CUBOS, Env:SOLO_CLIENTES, Env:PETICIONES_POR_MINUTO -ErrorAction SilentlyContinue
@@ -94,11 +99,16 @@ $procesos.Proceso | Wait-Process
 
 Write-Host ''
 Write-Host '==================== RESUMEN DE TIEMPOS (en paralelo) ===================='
-foreach ($p in $procesos) {
+# El resumen también queda en un archivo: la corrida programada no muestra ventana.
+$resumen = @(foreach ($p in $procesos) {
     $duracion = $p.Proceso.ExitTime - $p.Proceso.StartTime
     $log = Join-Path $carpeta "$($p.Cubo).log"
     $errores = (Select-String -Path $log -Pattern 'ERROR \(' -SimpleMatch:$false).Count
     $limitados = (Select-String -Path $log, (Join-Path $carpeta "$($p.Cubo).err.log") -Pattern '429').Count
     '{0,-24} {1}   salida {2}   errores {3}   menciones de 429 {4}' -f $p.Cubo, $duracion.ToString('hh\:mm\:ss'), $p.Proceso.ExitCode, $errores, $limitados
-}
-Write-Host ('{0,-24} {1}' -f 'TOTAL (reloj de pared)', ((Get-Date) - $inicio).ToString('hh\:mm\:ss'))
+})
+$resumen += '{0,-24} {1}' -f 'TOTAL (reloj de pared)', ((Get-Date) - $inicio).ToString('hh\:mm\:ss')
+$resumen | Tee-Object -FilePath (Join-Path $carpeta 'resumen.txt')
+
+# Un proceso que terminó mal se ve en el Programador de tareas como corrida fallida.
+if ($procesos | Where-Object { $_.Proceso.ExitCode -ne 0 }) { exit 1 }

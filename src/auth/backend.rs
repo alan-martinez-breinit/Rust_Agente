@@ -3,11 +3,15 @@
 
 use std::env;
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use reqwest::header::{ACCEPT, HeaderMap, SET_COOKIE};
 use serde::Serialize;
 
 const NOMBRE_DE_LA_COOKIE: &str = "dca_sesion";
+
+const INTENTOS_DE_INICIO: u32 = 6;
+/// El límite del backend es por minuto.
+const ESPERA_ENTRE_INICIOS: std::time::Duration = std::time::Duration::from_secs(61);
 
 /// Credenciales del backend DCA.
 #[derive(Debug, Clone)]
@@ -39,16 +43,27 @@ impl BackendCredenciales {
     /// Inicia sesión y devuelve el valor de la cookie `dca_sesion`.
     pub async fn iniciar_sesion(&self, http: &Client) -> Result<String, String> {
         let url = format!("{}/api/auth/login", self.direccion);
-        let respuesta = http
-            .post(&url)
-            .header(ACCEPT, "application/json")
-            .json(&SolicitudDeInicio {
-                email: &self.correo,
-                password: &self.contrasena,
-            })
-            .send()
-            .await
-            .map_err(|error| format!("error de red en el inicio de sesión del backend: {error}"))?;
+        // En paralelo arrancan muchos procesos a la vez y el backend limita los inicios de sesión por minuto: sin
+        // reintentar, los rechazados no envían sus evaluaciones.
+        let mut intentos = 1;
+        let respuesta = loop {
+            let respuesta = http
+                .post(&url)
+                .header(ACCEPT, "application/json")
+                .json(&SolicitudDeInicio {
+                    email: &self.correo,
+                    password: &self.contrasena,
+                })
+                .send()
+                .await
+                .map_err(|error| format!("error de red en el inicio de sesión del backend: {error}"))?;
+            if respuesta.status() != StatusCode::TOO_MANY_REQUESTS || intentos == INTENTOS_DE_INICIO {
+                break respuesta;
+            }
+            intentos += 1;
+            println!("Backend DCA: demasiados inicios de sesión; reintento {intentos} de {INTENTOS_DE_INICIO} en un minuto.");
+            tokio::time::sleep(ESPERA_ENTRE_INICIOS).await;
+        };
 
         let estado = respuesta.status();
         if !estado.is_success() {

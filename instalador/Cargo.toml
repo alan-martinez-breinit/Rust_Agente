@@ -1,0 +1,9 @@
+[package]
+name = "instalar_agente"
+version = "0.1.0"
+edition = "2024"
+
+# Crate aparte del agente: lleva dentro su .exe ya compilado, así que se construye con crear_instalador.ps1.
+[workspace]
+
+[dependencies]

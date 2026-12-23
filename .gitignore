@@ -19,3 +19,6 @@ logs/
 
 # Traza de tiempos por cliente y cubo (traza.rs). No versionar.
 trazas/
+
+# Instalador generado por crear_instalador.ps1.
+dist/

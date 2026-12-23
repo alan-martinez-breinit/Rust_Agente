@@ -1,0 +1,21 @@
+AGENTE DE EVALUACION - INSTALACION PORTABLE
+
+Esta carpeta trae el instalador y el archivo .env CON LAS CONTRASENAS de todos los clientes
+y del backend. Compartela solo por un medio seguro y borrala del equipo donde ya no se use.
+
+PARA INSTALAR
+1. Copia la carpeta completa al equipo (Windows 10 u 11, con internet).
+2. Doble clic en Instalar_RustAgente.exe.
+   - Si Windows dice "Windows protegio su PC": "Mas informacion" y "Ejecutar de todas formas".
+   - Si no esta Claude Code, pregunta si lo instala.
+   - Si no hay sesion de Claude, abre el navegador para que entres con tu cuenta.
+3. Al final debe decir que corre todos los dias a las 07:00 y "Claude Code conectado".
+
+TEN EN CUENTA
+- Instalalo en UN SOLO equipo: en dos, las evaluaciones se envian dos veces.
+- El equipo debe estar encendido y con la sesion de Windows iniciada (puede estar bloqueada).
+- Las 07:00 son la hora del reloj de ese equipo.
+- Resultados y registros: %LOCALAPPDATA%\RustAgente
+
+QUITAR LA TAREA DIARIA
+    Instalar_RustAgente.exe --desinstalar
