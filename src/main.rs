@@ -1520,7 +1520,7 @@ async fn evaluar_inventario_refacciones(
         Err(error) => println!("  Formato de datos (Inventario Refacciones): {error}"),
     }
     // Información actualizada: la última fecha de Fecha Última Venta, Fecha Última Compra y Fecha Alta Refacción por
-    // servidor. El servidor vale el peor de sus tres campos (ver inventario_refacciones::informacion_actualizada).
+    // servidor. Basta con que uno de los tres esté al día (ver inventario_refacciones::informacion_actualizada).
     let campos_de_fecha: Vec<&str> =
         inventario_refacciones::informacion_actualizada::CAMPOS.iter().map(|(slug, _)| *slug).collect();
     let faltan_fechas = artus::dimensiones_que_faltan(&campos_de_fecha, &esquema.dimensiones);

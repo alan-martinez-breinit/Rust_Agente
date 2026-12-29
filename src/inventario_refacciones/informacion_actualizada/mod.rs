@@ -6,8 +6,8 @@
 //! después; 9 si cae en los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso.
 //! Un campo sin fecha válida vale 5.
 //!
-//! El servidor vale 10 solo si sus tres campos llegan al día hábil anterior; si cualquiera no llega (o no tiene fecha
-//! válida), el servidor vale 5. El DMS promedia a sus servidores
+//! El servidor vale 10 si al menos uno de sus tres campos llega al día hábil anterior (Venta O Compra O Alta); si
+//! ninguno llega (o ninguno tiene fecha válida), vale 5. El DMS promedia a sus servidores
 //! con nota y el cubo a sus DMS. Un servidor sin movimientos en el mes en curso no se califica y su nota lo dice.
 //!
 //! Esta parte es pura: no hace red ni lee archivos, solo califica datos ya obtenidos.
@@ -29,11 +29,11 @@ pub const CAMPOS: [(&str, &str); 3] = [
     ("fecha-alta-refaccion", "Fecha Alta Refacción"),
 ];
 
-/// Calificación de un campo sin fecha válida, y de un servidor que tiene un campo así.
+/// Calificación de un campo sin fecha válida, y de un servidor sin ningún campo al día.
 pub const CALIFICACION_MALA: f64 = 5.0;
 
 /// Texto de la regla para el archivo de salida.
-pub const REGLA_TEXTO: &str = "Por servidor, con existencia distinta de 0 y la fecha máxima de cada campo (Fecha Última Venta, Fecha Última Compra y Fecha Alta Refacción): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso o si el campo no tiene fecha válida. El servidor vale 10 solo si sus tres campos llegan al día hábil anterior; si cualquiera no llega (o no tiene fecha válida), vale 5. El DMS y el cubo promedian. Un servidor sin movimientos en el mes en curso no se califica.";
+pub const REGLA_TEXTO: &str = "Por servidor, con existencia distinta de 0 y la fecha máxima de cada campo (Fecha Última Venta, Fecha Última Compra y Fecha Alta Refacción): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso o si el campo no tiene fecha válida. El servidor vale 10 si al menos uno de sus tres campos llega al día hábil anterior; si ninguno llega, vale 5. El DMS y el cubo promedian. Un servidor sin movimientos en el mes en curso no se califica.";
 
 /// La última fecha de un servidor en cada campo (`None` si el campo no tiene fecha válida con existencia).
 #[derive(Debug, Clone)]
@@ -146,9 +146,9 @@ pub fn informacion_actualizada(
                 },
             })
             .collect();
-        // Cualquier campo que no llegue al día hábil anterior (o sin fecha válida) da 5 al servidor.
+        // Basta con que un campo llegue al día hábil anterior para que el servidor valga 10; si ninguno llega, 5.
         let calificacion = (!campos.is_empty()).then(|| {
-            if campos.iter().all(|c| c.calificacion >= CALIFICACION_DIEZ) { CALIFICACION_DIEZ } else { CALIFICACION_MALA }
+            if campos.iter().any(|c| c.calificacion >= CALIFICACION_DIEZ) { CALIFICACION_DIEZ } else { CALIFICACION_MALA }
         });
         por_dms.entry(servidor.dms.clone()).or_default().push(VeredictoDeServidor {
             servidor: servidor.servidor.clone(),
@@ -187,7 +187,7 @@ pub fn informacion_actualizada(
     Veredicto { calificacion, dms, motivo }
 }
 
-/// «Por campo: Fecha Última Venta: 2026/12/14 (10); … Vale 5 porque no llega al día hábil anterior: Fecha Alta Refacción.»
+/// «Por campo: Fecha Última Venta: 2026/12/14 (10); … Vale 10: llega al día hábil anterior (2026/12/14) en: Fecha Última Venta.»
 fn nota_de_servidor(campos: &[CampoDelServidor], fecha_esperada: NaiveDate) -> String {
     if campos.is_empty() {
         return String::new();
@@ -200,11 +200,18 @@ fn nota_de_servidor(campos: &[CampoDelServidor], fecha_esperada: NaiveDate) -> S
         })
         .collect();
     let mut texto = format!("Por campo: {}.", partes.join("; "));
-    let malos: Vec<&str> = campos.iter().filter(|c| c.calificacion < CALIFICACION_DIEZ).map(|c| c.campo.as_str()).collect();
-    if malos.is_empty() {
-        texto.push_str(&format!(" Vale 10: sus tres campos llegan al día hábil anterior ({}).", formato_dia(fecha_esperada)));
+    let al_dia: Vec<&str> = campos.iter().filter(|c| c.calificacion >= CALIFICACION_DIEZ).map(|c| c.campo.as_str()).collect();
+    if al_dia.is_empty() {
+        texto.push_str(&format!(
+            " Vale 5 porque ninguno de sus tres campos llega al día hábil anterior ({}).",
+            formato_dia(fecha_esperada)
+        ));
     } else {
-        texto.push_str(&format!(" Vale 5 porque no llega al día hábil anterior: {}.", malos.join(", ")));
+        texto.push_str(&format!(
+            " Vale 10: llega al día hábil anterior ({}) en: {}.",
+            formato_dia(fecha_esperada),
+            al_dia.join(", ")
+        ));
     }
     texto
 }
@@ -216,7 +223,7 @@ fn motivo_del_cubo(dms: &[VeredictoDeDms]) -> String {
     let diez = calificados.iter().filter(|c| **c >= CALIFICACION_DIEZ).count();
     let menos = calificados.len() - diez;
     let mut motivo = format!(
-        "De {} servidores calificados, {diez} sacan 10 y {menos} sacan menos (un campo de fecha está atrasado o mal). El DMS y el cubo promedian.",
+        "De {} servidores calificados, {diez} sacan 10 y {menos} sacan menos (ninguno de sus tres campos de fecha está al día). El DMS y el cubo promedian.",
         calificados.len()
     );
     let sin_nota = todos.len() - calificados.len();
@@ -281,38 +288,41 @@ mod pruebas {
     }
 
     #[test]
-    fn un_campo_sin_fecha_valido_hace_valer_cinco_al_servidor() {
+    fn basta_un_campo_al_dia_para_valer_diez() {
+        let al_dia = Some(dia(2026, 12, 14));
+        let atrasado = Some(dia(2026, 12, 10));
+        // Solo la venta, solo la compra o solo el alta: en los tres casos vale 10, aunque los otros no lleguen.
+        for fechas in [[al_dia, atrasado, atrasado], [atrasado, al_dia, None], [None, atrasado, al_dia]] {
+            assert_eq!(calificacion_de(servidor("A", fechas)), Some(10.0), "{fechas:?}");
+        }
+    }
+
+    #[test]
+    fn la_nota_dice_que_campo_esta_al_dia() {
         let veredicto = informacion_actualizada(
-            &[servidor("A", [Some(dia(2026, 12, 14)), None, Some(dia(2026, 12, 14))])],
+            &[servidor("A", [Some(dia(2026, 12, 14)), None, Some(dia(2026, 12, 10))])],
+            &[],
+            esperada(),
+            hoy(),
+        );
+        let a = &veredicto.dms[0].servidores[0];
+        assert!(a.nota.contains("Fecha Última Compra: sin fecha válida (5)"), "{}", a.nota);
+        assert!(a.nota.contains("Vale 10: llega al día hábil anterior"), "{}", a.nota);
+        assert!(a.nota.ends_with("en: Fecha Última Venta."), "{}", a.nota);
+    }
+
+    #[test]
+    fn ningun_campo_al_dia_vale_cinco() {
+        // Semana pasada (9), mes anterior (7) y sin fecha: ninguno llega, así que vale 5.
+        let veredicto = informacion_actualizada(
+            &[servidor("A", [Some(dia(2026, 12, 10)), Some(dia(2026, 11, 30)), None])],
             &[],
             esperada(),
             hoy(),
         );
         let a = &veredicto.dms[0].servidores[0];
         assert_eq!(a.calificacion, Some(5.0));
-        assert!(a.nota.contains("Fecha Última Compra: sin fecha válida (5)"), "{}", a.nota);
-        assert!(a.nota.contains("Vale 5 porque no llega al día hábil anterior: Fecha Última Compra"), "{}", a.nota);
-    }
-
-    #[test]
-    fn cualquier_campo_que_no_llegue_al_dia_habil_anterior_da_cinco() {
-        // Venta al día (10) y compra al día (10), pero el alta de la semana pasada (9) => 5, no 9.
-        let calificacion = calificacion_de(servidor(
-            "A",
-            [Some(dia(2026, 12, 14)), Some(dia(2026, 12, 14)), Some(dia(2026, 12, 10))],
-        ));
-        assert_eq!(calificacion, Some(5.0));
-        // Y el de un mes atrás tampoco da 7.
-        let calificacion = calificacion_de(servidor(
-            "A",
-            [Some(dia(2026, 12, 14)), Some(dia(2026, 11, 30)), Some(dia(2026, 12, 14))],
-        ));
-        assert_eq!(calificacion, Some(5.0));
-    }
-
-    #[test]
-    fn un_campo_de_hace_dos_meses_hace_valer_cinco() {
-        assert_eq!(calificacion_de(servidor("A", [Some(dia(2026, 12, 14)), Some(dia(2026, 12, 14)), Some(dia(2026, 9, 30))])), Some(5.0));
+        assert!(a.nota.contains("Vale 5 porque ninguno de sus tres campos llega"), "{}", a.nota);
     }
 
     #[test]

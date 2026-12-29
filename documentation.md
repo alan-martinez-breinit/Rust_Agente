@@ -668,3 +668,9 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Descripción:** `PLASCENCIA_I` quedaba igual de parecido a «Plasencia» que a «Plasencia II» y el desempate elegía el nombre más largo, así que sus evaluaciones se guardaban en Plasencia II y usaban sus DMS. Ahora los dos van en una tabla fija y un empate por parecido no elige cuenta.
 - El 2026-12-28 se actualizó el ejecutable de la copia instalada y se reenviaron los dos clientes.
 - El backend conserva los criterios y DMS que no llegan en un reenvío: en Plasencia II quedaron restos de ese día (Homologación, Formato de datos e Información duplicada en la fila TXT de Venta Servicio y Refacciones; Información actualizada en Lealtad Predictivo y Venta vs inventario).
+
+## 58. Inventario Refacciones: basta una fecha al día para valer 10
+
+- **Fecha y hora:** 2026-12-28 21:00 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** En «Información actualizada» el servidor vale **10** si Fecha Última Venta **o** Fecha Última Compra **o** Fecha Alta Refacción llega al día hábil anterior; vale **5** solo si ninguna de las tres llega. Sustituye a la regla de la sección 43 (antes exigía las tres). Cada campo sigue mostrando su escalón en la nota, y la nota dice en cuál campo está al día. Cambian el texto de la regla, el motivo del cubo y las pruebas. Las evaluaciones ya guardadas no cambian hasta volver a correr el agente.
