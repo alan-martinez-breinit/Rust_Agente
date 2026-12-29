@@ -28,7 +28,7 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
     - DMS: promedio de sus servidores.
     - Cubo: promedio de sus DMS, redondeado a dos decimales.
   - El DMS de cada servidor se obtiene del backend DCA (`src/backend/mod.rs`). Solo se usa para eso: el nombre del DMS de cada servidor. Se busca en el detalle de la ejecución (`dms_nombre`, o `erp_nombre` cruzado con el catálogo de ERP) y, si no aparece, en el nombre de la tarea, buscando dentro de él un ERP del catálogo. Si no se identifica, el DMS queda como `(sin DMS)`.
-  - La cuenta del backend se empareja con el identificador del cliente (`src/backend/resolucion_de_cuenta.rs`).
+  - La cuenta del backend se empareja con el identificador del cliente (`src/backend/resolucion_de_cuenta.rs`). `PLASCENCIA_I` es la cuenta «Plasencia» y `PLASCENCIA_II` la cuenta «Plasencia II»: van en una tabla fija, porque por parecido no se distinguen. Si dos cuentas se parecen igual a un identificador, no se elige ninguna.
 
 ## 4. Salida en JSON por cliente
 
@@ -660,3 +660,11 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - Toda consulta a Artus reintenta hasta 8 veces, esperando 5 s más cada vez (tope 30 s).
 - Tras un 429 el proceso va a la mitad de su ritmo durante 2 minutos (de 240 a 120 por minuto).
 - Implementación: `red::esperar_por_429`, `red::enviar_con_reintentos` y `artus.rs`.
+
+## 57. Plasencia y Plasencia II: cada cliente a su cuenta del backend
+
+- **Fecha y hora:** 2026-12-28 20:04 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (usuario de GitHub conectado)
+- **Descripción:** `PLASCENCIA_I` quedaba igual de parecido a «Plasencia» que a «Plasencia II» y el desempate elegía el nombre más largo, así que sus evaluaciones se guardaban en Plasencia II y usaban sus DMS. Ahora los dos van en una tabla fija y un empate por parecido no elige cuenta.
+- El 2026-12-28 se actualizó el ejecutable de la copia instalada y se reenviaron los dos clientes.
+- El backend conserva los criterios y DMS que no llegan en un reenvío: en Plasencia II quedaron restos de ese día (Homologación, Formato de datos e Información duplicada en la fila TXT de Venta Servicio y Refacciones; Información actualizada en Lealtad Predictivo y Venta vs inventario).
