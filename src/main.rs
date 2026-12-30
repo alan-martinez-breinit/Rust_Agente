@@ -354,7 +354,7 @@ async fn evaluar_cliente(
     // Criterio 1: información actualizada (ventana de revisión).
     let desde_actualizada = calendario::inicio_de_la_revision(hoy);
     let hasta_actualizada = hoy + Days::new(1);
-    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde_mes, hasta_mes) = calendario::periodo_evaluado(hoy);
 
     // Extraer en paralelo: actualizada + DMS + 6 datasets de criterios (reduce tiempo de pared)
     let por_servidor_fut = artus::dias_por_servidor(
@@ -427,7 +427,7 @@ async fn evaluar_cliente(
         // base, multiplicaban las filas hasta cortar la extracción.
         let t = std::time::Instant::now();
         let p = red::peticiones();
-        match lectura::extraer_base(http, &cliente.direccion_api, &token, esquema.clave, &ancha, &[artus::INDICADOR_DE_UNIDADES], desde_mes, hoy).await {
+        match lectura::extraer_base(http, &cliente.direccion_api, &token, esquema.clave, &ancha, &[artus::INDICADOR_DE_UNIDADES], desde_mes, hasta_mes).await {
             Ok(extraccion) => {
                 let completa = extraccion.completa;
                 let filas = extraccion.filas.len();
@@ -473,12 +473,12 @@ async fn evaluar_cliente(
     let (res_por_servidor, dms_de, res_dup, res_neg, res_hom, res_nulls, res_pref, res_form) = tokio::join!(
         async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=por_servidor_fut.await; println!("  extracción actualizada: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
         async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=dms_de_fut.await; println!("  extracción dms/backend: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
-        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=reintentar!("duplicados", venta_autos::informacion_duplicada::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy)); println!("  extracción duplicados: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
-        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=reintentar!("negativa_positiva", venta_autos::informacion_negativa_positiva::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy)); println!("  extracción negativa_positiva: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
-        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r = if faltan_h.is_empty() { reintentar!("homologación", homologacion::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &slugs_h_ref, desde_mes, hoy)) } else { Err(format!("al cubo le faltan dimensiones: {}", faltan_h.join(", "))) }; println!("  extracción homologacion: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
-        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r = if faltan_n.is_empty() { reintentar!("nulls", homologacion::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &slugs_n_ref, desde_mes, hoy)) } else { Err(format!("al cubo le faltan dimensiones: {}", faltan_n.join(", "))) }; println!("  extracción nulls: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
-        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r = if !prefijos_activos { Err("prefijos apagados".to_string()) } else { match lectura::leer_de_la_base(esquema.clave, &[&dimension, "clientes", "clave-cliente"], artus::INDICADOR_DE_UNIDADES, desde_mes, hoy).and_then(|lectura| venta_autos::prefijos_claves::datos::clientes_con_clave_de_la_base(&lectura.filas, formato_prefijos)) { Some(desde_la_base) => Ok(desde_la_base), None => reintentar!("prefijos", venta_autos::prefijos_claves::datos::clientes_con_clave(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &cliente.identificador, formato_prefijos)) } }; if prefijos_activos { println!("  extracción prefijos: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); } r },
-        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=reintentar!("formato", datos_formato::observaciones(http, &cliente.direccion_api, &token, esquema.clave, &dimension, &campos_fecha, desde_mes, hoy)); println!("  extracción formato: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
+        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=reintentar!("duplicados", venta_autos::informacion_duplicada::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hasta_mes)); println!("  extracción duplicados: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
+        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=reintentar!("negativa_positiva", venta_autos::informacion_negativa_positiva::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hasta_mes)); println!("  extracción negativa_positiva: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
+        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r = if faltan_h.is_empty() { reintentar!("homologación", homologacion::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &slugs_h_ref, desde_mes, hasta_mes)) } else { Err(format!("al cubo le faltan dimensiones: {}", faltan_h.join(", "))) }; println!("  extracción homologacion: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
+        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r = if faltan_n.is_empty() { reintentar!("nulls", homologacion::datos::filas(http, &cliente.direccion_api, &token, esquema.clave, &slugs_n_ref, desde_mes, hasta_mes)) } else { Err(format!("al cubo le faltan dimensiones: {}", faltan_n.join(", "))) }; println!("  extracción nulls: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
+        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r = if !prefijos_activos { Err("prefijos apagados".to_string()) } else { match lectura::leer_de_la_base(esquema.clave, &[&dimension, "clientes", "clave-cliente"], artus::INDICADOR_DE_UNIDADES, desde_mes, hasta_mes).and_then(|lectura| venta_autos::prefijos_claves::datos::clientes_con_clave_de_la_base(&lectura.filas, formato_prefijos)) { Some(desde_la_base) => Ok(desde_la_base), None => reintentar!("prefijos", venta_autos::prefijos_claves::datos::clientes_con_clave(http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hasta_mes, &cliente.identificador, formato_prefijos)) } }; if prefijos_activos { println!("  extracción prefijos: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); } r },
+        async { let t=std::time::Instant::now(); let p=red::peticiones(); let r=reintentar!("formato", datos_formato::observaciones(http, &cliente.direccion_api, &token, esquema.clave, &dimension, &campos_fecha, desde_mes, hasta_mes)); println!("  extracción formato: {} ms ({} req)", t.elapsed().as_millis(), red::peticiones().saturating_sub(p)); r },
     );
     let _ = p0;
 
@@ -869,7 +869,7 @@ async fn evaluar_servicio_y_refacciones(
     // duplicados siguen con su lectura por servidor. Homologación y nulos salen de la base. =====
     artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
     artus::fijar_compania_del_cliente(&cliente.identificador);
-    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde_mes, hasta_mes) = calendario::periodo_evaluado(hoy);
     let almacen_servicio = AlmacenTemporal::crear(&cliente.identificador, "VentaServicio")?;
     lectura::desactivar_base();
     {
@@ -882,7 +882,7 @@ async fn evaluar_servicio_y_refacciones(
         }
         let t = std::time::Instant::now();
         let p = red::peticiones();
-        match lectura::extraer_base(http, &cliente.direccion_api, &token, esquema.clave, &ancha, &[artus::INDICADOR_DE_VENTA], desde_mes, hoy).await {
+        match lectura::extraer_base(http, &cliente.direccion_api, &token, esquema.clave, &ancha, &[artus::INDICADOR_DE_VENTA], desde_mes, hasta_mes).await {
             Ok(extraccion) => {
                 let completa = extraccion.completa;
                 let filas = extraccion.filas.len();
@@ -977,7 +977,7 @@ async fn evaluar_servicio_y_refacciones(
             sin_evaluar("Homologación", "al cubo le faltan las dimensiones de homologación")
         } else {
             match venta_servicio_refacciones::homologacion::filas_de_dimensiones(
-                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &presentes,
+                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hasta_mes, &presentes,
             )
             .await
             {
@@ -1014,7 +1014,7 @@ async fn evaluar_servicio_y_refacciones(
             sin_evaluar("Nulls, NA o vacíos", &format!("al cubo le faltan dimensiones: {}", faltan_nulos.join(", ")))
         } else {
             match venta_servicio_refacciones::nulls_na_vacios::filas_por_dimension(
-                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &servidores,
+                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hasta_mes, &servidores,
             )
             .await
             {
@@ -1051,7 +1051,7 @@ async fn evaluar_servicio_y_refacciones(
             .filter(venta_servicio_refacciones::formato_datos::es_campo_de_fecha)
             .collect();
         let criterio_formato = match venta_servicio_refacciones::formato_datos::datos::observaciones(
-            http, &cliente.direccion_api, &token, esquema.clave, &dimension, &campos_de_fecha, desde_mes, hoy,
+            http, &cliente.direccion_api, &token, esquema.clave, &dimension, &campos_de_fecha, desde_mes, hasta_mes,
         )
         .await
         {
@@ -1086,7 +1086,7 @@ async fn evaluar_servicio_y_refacciones(
         } else {
             let formato = venta_autos::prefijos_claves::formato_de_cliente(&cliente.identificador);
             let lecturas = venta_servicio_refacciones::prefijos_claves::leer_vistas(
-                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &cliente.identificador, formato,
+                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hasta_mes, &cliente.identificador, formato,
             )
             .await;
             let mut leidas = Vec::new();
@@ -1135,7 +1135,7 @@ async fn evaluar_servicio_y_refacciones(
             sin_evaluar("Información duplicada", "al cubo le falta el indicador Cantidad Ordenes Reparacion Facturadas")
         } else {
             match venta_servicio_refacciones::informacion_duplicada::filas_de_servidores(
-                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hoy, &servidores,
+                http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hasta_mes, &servidores,
             )
             .await
             {
@@ -1583,8 +1583,8 @@ async fn evaluar_inventario_refacciones(
             &token,
             esquema.clave,
             &dimension,
-            homologacion::datos::primer_dia_del_mes(hoy),
-            hoy,
+            calendario::inicio_del_periodo(hoy),
+            calendario::fin_del_periodo(hoy),
             &cliente.identificador,
             formato,
         )
@@ -1684,7 +1684,7 @@ async fn evaluar_objetivo_autos(
 
     let peticiones_al_inicio = red::peticiones();
     let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
-    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde_mes, hasta_mes) = calendario::periodo_evaluado(hoy);
 
     // Todo lo que piden los criterios se lee una sola vez del mes; de esa lectura salen FechaFinOP, homologación,
     // Nulls y Formato (el almacén se conserva hasta el final para que la base temporal siga existiendo).
@@ -1699,7 +1699,7 @@ async fn evaluar_objetivo_autos(
         &por_leer,
         &objetivo_autos::homologacion::DIMENSIONES,
         desde_mes,
-        hoy,
+        hasta_mes,
         "Objetivos Autos",
     )
     .await;
@@ -1739,8 +1739,8 @@ async fn evaluar_objetivo_autos(
                 esquema.clave,
                 &dimension,
                 presentes,
-                homologacion::datos::primer_dia_del_mes(hoy),
-                hoy,
+                calendario::inicio_del_periodo(hoy),
+                calendario::fin_del_periodo(hoy),
             )
             .await,
         )
@@ -1785,7 +1785,7 @@ async fn evaluar_objetivo_autos(
     // objetivo_autos::formateo_default).
     let peticiones_antes = red::peticiones();
     let mut lectura_de_dimensiones = traza::paso("Criterio Nulls + Formato · lectura de Artus (una petición por dimensión)");
-    lectura_de_dimensiones.detalle(format!("{} dimensiones, periodo {desde_mes} → {hoy}", por_leer.len()));
+    lectura_de_dimensiones.detalle(format!("{} dimensiones, periodo {desde_mes} → {hasta_mes}", por_leer.len()));
     let mut dimensiones_completas = true;
     let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
     for (slug, nombre) in &por_leer {
@@ -1799,7 +1799,7 @@ async fn evaluar_objetivo_autos(
             slug,
             nombre,
             desde_mes,
-            hoy,
+            hasta_mes,
         )
         .await
         {
@@ -1914,7 +1914,7 @@ async fn activar_lectura_unica_del_mes(
     por_leer: &[(String, String)],
     de_homologacion: &[&str],
     desde: NaiveDate,
-    hoy: NaiveDate,
+    hasta: NaiveDate,
     nombre_del_cubo: &str,
 ) -> Option<AlmacenTemporal> {
     lectura::desactivar_base();
@@ -1942,13 +1942,13 @@ async fn activar_lectura_unica_del_mes(
     };
     let t = std::time::Instant::now();
     let antes = red::peticiones();
-    match lectura::extraer_base(http, &cliente.direccion_api, token, esquema.clave, &ancha, &[indicador], desde, hoy).await {
+    match lectura::extraer_base(http, &cliente.direccion_api, token, esquema.clave, &ancha, &[indicador], desde, hasta).await {
         Ok(extraccion) => {
             let completa = extraccion.completa;
             let filas = extraccion.filas.len();
             match lectura::activar_base(extraccion, almacen.ruta()) {
                 Ok(_) => println!(
-                    "  Lectura única del mes ({nombre_del_cubo}): {filas} filas × {} dimensiones, {desde} → {hoy}, en {} ms ({} req){}; los criterios salen de la BD temporal.",
+                    "  Lectura única del mes ({nombre_del_cubo}): {filas} filas × {} dimensiones, {desde} → {hasta}, en {} ms ({} req){}; los criterios salen de la BD temporal.",
                     ancha.len(),
                     t.elapsed().as_millis(),
                     red::peticiones().saturating_sub(antes),
@@ -2276,7 +2276,7 @@ async fn evaluar_objetivo_servicio(
 
     let peticiones_al_inicio = red::peticiones();
     let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
-    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde_mes, hasta_mes) = calendario::periodo_evaluado(hoy);
 
     // Todo lo que piden los criterios se lee una sola vez del mes; de esa lectura salen FechaFinOP, homologación,
     // Nulls y Formato (el almacén se conserva hasta el final para que la base temporal siga existiendo).
@@ -2291,7 +2291,7 @@ async fn evaluar_objetivo_servicio(
         &por_leer,
         &objetivo_servicios::homologacion::DIMENSIONES,
         desde_mes,
-        hoy,
+        hasta_mes,
         "Objetivos Servicio",
     )
     .await;
@@ -2325,7 +2325,7 @@ async fn evaluar_objetivo_servicio(
             &dimension,
             presentes,
             desde_mes,
-            hoy,
+            hasta_mes,
         )
         .await
     };
@@ -2367,7 +2367,7 @@ async fn evaluar_objetivo_servicio(
     // objetivo_servicios::formateo_default).
     let peticiones_antes = red::peticiones();
     let mut lectura_de_dimensiones = traza::paso("Criterio Nulls + Formato · lectura de Artus (una petición por dimensión)");
-    lectura_de_dimensiones.detalle(format!("{} dimensiones, periodo {desde_mes} → {hoy}", por_leer.len()));
+    lectura_de_dimensiones.detalle(format!("{} dimensiones, periodo {desde_mes} → {hasta_mes}", por_leer.len()));
     let mut dimensiones_completas = true;
     let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
     for (slug, nombre) in &por_leer {
@@ -2381,7 +2381,7 @@ async fn evaluar_objetivo_servicio(
             slug,
             nombre,
             desde_mes,
-            hoy,
+            hasta_mes,
         )
         .await
         {
@@ -2525,7 +2525,7 @@ async fn evaluar_lealtad_predictivo(
 
     let peticiones_al_inicio = red::peticiones();
     let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
-    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde_mes, hasta_mes) = calendario::periodo_evaluado(hoy);
 
     // Una sola lectura del mes: de ella salen FechaFinOP, homologación, Nulls y Formato (el almacén vive hasta el final).
     let por_leer = lealtad_predictivo::nulos::dimensiones_a_revisar(&esquema.nombres_de_dimensiones, &dimension);
@@ -2539,7 +2539,7 @@ async fn evaluar_lealtad_predictivo(
         &por_leer,
         &objetivo_servicios::homologacion::DIMENSIONES,
         desde_mes,
-        hoy,
+        hasta_mes,
         "Lealtad Predictivo",
     )
     .await;
@@ -2574,7 +2574,7 @@ async fn evaluar_lealtad_predictivo(
         &dimension,
         presentes,
         desde_mes,
-        hoy,
+        hasta_mes,
     )
     .await
     {
@@ -2618,7 +2618,7 @@ async fn evaluar_lealtad_predictivo(
             slug,
             nombre,
             desde_mes,
-            hoy,
+            hasta_mes,
         )
         .await
         {
@@ -2703,7 +2703,7 @@ async fn evaluar_lealtad_predictivo(
             esquema.clave,
             &dimension,
             desde_mes,
-            hoy,
+            hasta_mes,
             &cliente.identificador,
             formato,
         )
@@ -2806,7 +2806,7 @@ async fn evaluar_cxc(
 
     let peticiones_al_inicio = red::peticiones();
     let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
-    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde_mes, hasta_mes) = calendario::periodo_evaluado(hoy);
 
     let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
 
@@ -2821,7 +2821,7 @@ async fn evaluar_cxc(
             esquema.clave,
             indicador,
             &dimension,
-            desde_mes,
+            calendario::inicio_de_la_revision(hoy),
             hoy,
         )
         .await
@@ -2868,7 +2868,7 @@ async fn evaluar_cxc(
         presentes,
         con_area,
         desde_mes,
-        hoy,
+        hasta_mes,
     )
     .await
     {
@@ -2909,7 +2909,7 @@ async fn evaluar_cxc(
             slug,
             nombre,
             desde_mes,
-            hoy,
+            hasta_mes,
         )
         .await
         {
@@ -2988,7 +2988,7 @@ async fn evaluar_cxc(
             esquema.clave,
             &dimension,
             desde_mes,
-            hoy,
+            hasta_mes,
             &cliente.identificador,
             formato,
         )
@@ -3087,7 +3087,7 @@ async fn evaluar_venta_vs_inventario(
 
     let peticiones_al_inicio = red::peticiones();
     let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
-    let desde_mes = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde_mes, hasta_mes) = calendario::periodo_evaluado(hoy);
 
     // Una sola lectura del mes: de ella salen FechaFinOP, homologación, Nulls y Formato (el almacén vive hasta el final).
     let por_leer = venta_vs_inventario::formateo_default::dimensiones_a_revisar(&esquema.nombres_de_dimensiones, &dimension);
@@ -3101,7 +3101,7 @@ async fn evaluar_venta_vs_inventario(
         &por_leer,
         &objetivo_servicios::homologacion::DIMENSIONES,
         desde_mes,
-        hoy,
+        hasta_mes,
         "Venta vs inventario",
     )
     .await;
@@ -3132,7 +3132,7 @@ async fn evaluar_venta_vs_inventario(
         &dimension,
         presentes,
         desde_mes,
-        hoy,
+        hasta_mes,
     )
     .await
     {
@@ -3170,7 +3170,7 @@ async fn evaluar_venta_vs_inventario(
             slug,
             nombre,
             desde_mes,
-            hoy,
+            hasta_mes,
         )
         .await
         {
@@ -3336,7 +3336,7 @@ async fn evaluar_finanzas(
         esquema.clave,
         &dimension,
         finanzas::inicio_de_la_lectura(hoy),
-        hoy,
+        calendario::fin_del_periodo(hoy),
     )
     .await?;
     avisar_si_incompleta("saldos", saldos_completos);
@@ -3366,7 +3366,7 @@ async fn evaluar_finanzas(
         return Ok(());
     };
     let (desde_mes, hasta_mes) =
-        finanzas::ventana_del_mes(&mes, hoy).ok_or_else(|| format!("el mes «{mes}» del cubo de Finanzas no es AAAA/MM"))?;
+        finanzas::ventana_del_mes(&mes, calendario::fin_del_periodo(hoy)).ok_or_else(|| format!("el mes «{mes}» del cubo de Finanzas no es AAAA/MM"))?;
     println!("  Finanzas › mes evaluado: {mes} ({} filas de saldos).", saldos.len());
 
     // Homologación: Compañía y Sucursal llenas con sus subatributos.
@@ -3562,7 +3562,7 @@ async fn evaluar_finanzas(
     Ok(())
 }
 
-/// Las filas (servidor, fecha, existencia) de cada campo de fecha de Inventario Refacciones, del mes en curso, con
+/// Las filas (servidor, fecha, existencia) de cada campo de fecha de Inventario Refacciones, desde el inicio del periodo hasta hoy, con
 /// existencia distinta de 0. Devuelve también si todas las lecturas quedaron completas.
 async fn leer_fechas_de_refacciones(
     http: &Client,
@@ -3627,9 +3627,9 @@ async fn criterio_de_homologacion_de_refacciones(
         return Err(format!("el cubo no trae: {}", faltan.join(", ")));
     }
 
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let (filas, completa) =
-        inventario_refacciones::homologacion::filas(http, direccion_api, token, clave_del_cubo, &pedidas, desde, hoy)
+        inventario_refacciones::homologacion::filas(http, direccion_api, token, clave_del_cubo, &pedidas, desde, hasta)
             .await?;
     let veredicto = inventario_refacciones::homologacion::homologacion(&filas, dms_de);
 
@@ -3687,7 +3687,7 @@ async fn criterio_de_nulos_de_refacciones(
         return Err(format!("el cubo no trae: {}", faltan.join(", ")));
     }
 
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let peticiones_antes = red::peticiones();
     let mut completa = true;
     let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
@@ -3702,7 +3702,7 @@ async fn criterio_de_nulos_de_refacciones(
             slug,
             nombre,
             desde,
-            hoy,
+            hasta,
         )
         .await
         {
@@ -3770,7 +3770,7 @@ async fn criterio_de_formato_de_refacciones(
     if numero.is_none() {
         println!("  Formato de datos (Inventario Refacciones): el cubo no trae el número de refacción; solo se exige la fecha de alta.");
     }
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let (observaciones, incompletos, peticiones) = datos::observaciones(
         http,
         direccion_api,
@@ -3779,7 +3779,7 @@ async fn criterio_de_formato_de_refacciones(
         dimension_de_servidor,
         &campos,
         desde,
-        hoy,
+        hasta,
     )
     .await?;
 
@@ -3832,7 +3832,7 @@ async fn criterio_de_formato_de_inventario(
         .map(|(slug, nombre)| Campo { slug: slug.clone(), nombre: nombre.clone() })
         .filter(|campo| inventario_autos::formato_datos::es_campo_de_fecha(campo))
         .collect();
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let (observaciones, incompletos, peticiones) = datos::observaciones(
         http,
         direccion_api,
@@ -3841,7 +3841,7 @@ async fn criterio_de_formato_de_inventario(
         dimension_de_servidor,
         &campos,
         desde,
-        hoy,
+        hasta,
     )
     .await?;
 
@@ -3893,7 +3893,7 @@ async fn criterio_de_homologacion_de_inventario(
         return Err(format!("el cubo no trae: {}", faltan.join(", ")));
     }
 
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let (filas, completa) = inventario_autos::homologacion::filas(
         http,
         direccion_api,
@@ -3901,7 +3901,7 @@ async fn criterio_de_homologacion_de_inventario(
         clave_del_cubo,
         &pedidas,
         desde,
-        hoy,
+        hasta,
     )
     .await?;
     let veredicto = inventario_autos::homologacion::homologacion(&filas, dms_de);
@@ -3950,7 +3950,7 @@ async fn criterio_de_duplicados_de_inventario(
         return Err(format!("el cubo no trae: {}", faltan.join(", ")));
     }
 
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let (filas, completa) = inventario_autos::informacion_duplicada::filas(
         http,
         direccion_api,
@@ -3958,7 +3958,7 @@ async fn criterio_de_duplicados_de_inventario(
         clave_del_cubo,
         dimension_de_servidor,
         desde,
-        hoy,
+        hasta,
     )
     .await?;
     let veredicto = inventario_autos::informacion_duplicada::duplicados(&filas, dms_de);
@@ -4012,7 +4012,7 @@ async fn criterio_de_nulos_de_inventario(
         return Err(format!("el cubo no trae: {}", faltan.join(", ")));
     }
 
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let (filas, completa) = inventario_autos::homologacion::filas(
         http,
         direccion_api,
@@ -4020,7 +4020,7 @@ async fn criterio_de_nulos_de_inventario(
         clave_del_cubo,
         &pedidas,
         desde,
-        hoy,
+        hasta,
     )
     .await?;
     // Los demás campos que usan los criterios de Inventario: cada campo de fecha de Formato de datos (para todos los
@@ -4085,7 +4085,7 @@ async fn criterio_de_nulos_de_inventario(
             slug,
             nombre,
             desde,
-            hoy,
+            hasta,
         )
         .await
         {
@@ -4153,8 +4153,8 @@ async fn criterio_de_negativa_de_servicio(
         return Err(format!("el cubo no trae: {}", faltan.join(", ")));
     }
 
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
-    let (filas, completa) = datos::filas(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, desde, hoy).await?;
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
+    let (filas, completa) = datos::filas(http, direccion_api, token, clave_del_cubo, dimension_de_servidor, desde, hasta).await?;
     let veredicto = negativa_o_positiva(&filas, dms_de);
 
     println!(
@@ -4423,7 +4423,7 @@ async fn enviar_al_backend(http: &Client, backend: Option<&SesionDelBackend>, ar
 }
 
 /// Criterio de prefijos (6.1 de la rúbrica): los clientes del mes de cada servidor (unidades distintas de cero,
-/// del día 1 a hoy) deben traer prefijo en su clave. Por servidor, todo o nada: 10 si todos lo traen, 5 si alguno no.
+/// del periodo evaluado) deben traer prefijo en su clave. Por servidor, todo o nada: 10 si todos lo traen, 5 si alguno no.
 async fn evaluar_prefijos(
     http: &Client,
     token: &str,
@@ -4434,7 +4434,7 @@ async fn evaluar_prefijos(
     identificador: &str,
     dms_de: &BTreeMap<String, String>,
 ) -> Result<CriterioDelArchivo, String> {
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let formato = venta_autos::prefijos_claves::formato_de_cliente(identificador);
     let clientes = venta_autos::prefijos_claves::datos::clientes_con_clave(
         http,
@@ -4443,7 +4443,7 @@ async fn evaluar_prefijos(
         clave_del_cubo,
         dimension_de_servidor,
         desde,
-        hoy,
+        hasta,
         identificador,
         formato,
     )
@@ -4541,7 +4541,7 @@ async fn evaluar_formato(
         })
         .filter(|campo| venta_autos::formato_datos::es_campo_de_fecha(campo))
         .collect();
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let (observaciones, incompletos, peticiones) = datos::observaciones(
         http,
         direccion_api,
@@ -4550,7 +4550,7 @@ async fn evaluar_formato(
         dimension_de_servidor,
         &campos,
         desde,
-        hoy,
+        hasta,
     )
     .await?;
 
@@ -4592,13 +4592,13 @@ async fn evaluar_homologacion_y_nulls(
     dimension_de_servidor: &str,
     dms_de: &BTreeMap<String, String>,
 ) -> Result<(CriterioDelArchivo, CriterioDelArchivo), String> {
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
 
     let mut slugs_de_homologacion: Vec<&str> = vec![dimension_de_servidor];
     slugs_de_homologacion.extend(homologacion::DIMENSIONES.iter().map(|(slug, _)| *slug));
     slugs_de_homologacion.extend(homologacion::CONTEXTO.iter().map(|(slug, _)| *slug));
     let (filas_de_homologacion, homologacion_completa) =
-        homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_homologacion, desde, hoy).await?;
+        homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_homologacion, desde, hasta).await?;
     avisar_si_incompleta("homologación", homologacion_completa);
     let mut criterio_homologacion = imprimir_homologacion(&filas_de_homologacion, desde, dms_de);
     if !homologacion_completa {
@@ -4609,7 +4609,7 @@ async fn evaluar_homologacion_y_nulls(
     slugs_de_nulls.extend(venta_autos::nulls_na_vacios::DIMENSIONES.iter().map(|(slug, _)| *slug));
     slugs_de_nulls.extend(venta_autos::nulls_na_vacios::CONTEXTO.iter().map(|(slug, _)| *slug));
     let (filas_de_nulls, nulls_completa) =
-        homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_nulls, desde, hoy).await?;
+        homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_nulls, desde, hasta).await?;
     avisar_si_incompleta("nulos", nulls_completa);
     let mut criterio_nulls = imprimir_nulls(&filas_de_nulls, desde, dms_de);
     if !nulls_completa {
@@ -4656,7 +4656,7 @@ async fn evaluar_negativa_o_positiva(
     dimension_de_servidor: &str,
     dms_de: &BTreeMap<String, String>,
 ) -> Result<CriterioDelArchivo, String> {
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let (filas, completa) = venta_autos::informacion_negativa_positiva::datos::filas(
         http,
         direccion_api,
@@ -4664,7 +4664,7 @@ async fn evaluar_negativa_o_positiva(
         clave_del_cubo,
         dimension_de_servidor,
         desde,
-        hoy,
+        hasta,
     )
     .await?;
     avisar_si_incompleta("negativa o positiva", completa);
@@ -4707,7 +4707,7 @@ async fn evaluar_duplicados(
     dimension_de_servidor: &str,
     dms_de: &BTreeMap<String, String>,
 ) -> Result<CriterioDelArchivo, String> {
-    let desde = homologacion::datos::primer_dia_del_mes(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
     let (filas, completa) = venta_autos::informacion_duplicada::datos::filas(
         http,
         direccion_api,
@@ -4715,7 +4715,7 @@ async fn evaluar_duplicados(
         clave_del_cubo,
         dimension_de_servidor,
         desde,
-        hoy,
+        hasta,
     )
     .await?;
     avisar_si_incompleta("duplicados", completa);

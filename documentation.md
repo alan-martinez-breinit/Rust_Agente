@@ -674,3 +674,15 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - **Fecha y hora:** 2026-12-28 21:00 (hora de México, UTC−6)
 - **Quién lo hizo:** alan-martinez-breinit (con Claude)
 - **Descripción:** En «Información actualizada» el servidor vale **10** si Fecha Última Venta **o** Fecha Última Compra **o** Fecha Alta Refacción llega al día hábil anterior; vale **5** solo si ninguna de las tres llega. Sustituye a la regla de la sección 43 (antes exigía las tres). Cada campo sigue mostrando su escalón en la nota, y la nota dice en cuál campo está al día. Cambian el texto de la regla, el motivo del cubo y las pruebas. Las evaluaciones ya guardadas no cambian hasta volver a correr el agente.
+
+## 59. Periodo cerrado: del día 1 del mes de ayer hasta ayer
+
+- **Fecha y hora:** 2026-12-30 09:30 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** La información se evalúa cerrada al día anterior. Los criterios que leen datos (homologación, nulos, formato, duplicados, negativa o positiva, consideraciones, prefijos) usan del día 1 del mes de ayer hasta ayer; el día 1 de cada mes revisa el mes que terminó, completo (el 1 de enero: del 1 al 31 de diciembre). Antes se leía del día 1 del mes en curso hasta hoy, y el día 1 casi no había datos.
+- «Información actualizada» no cambia de regla y sigue leyendo hasta hoy, pero empieza en el inicio de ese periodo, y el «mes en curso» de los escalones (Inventario Autos y Refacciones) es el del periodo. FechaFinOP sigue exigiendo la fecha de hoy.
+- Finanzas elige el mes más reciente con saldos hasta ayer.
+- El resumen de Refacciones solo explica «ninguno de sus tres campos está al día» si algún servidor sacó menos de 10.
+- Las mismas dos reglas (periodo cerrado y basta una de las tres fechas, sección 58) quedaron en las skills del evaluador de Claude Code (`ProyectoIADCA/.claude/agent_breinit_dca`, fuera de este repositorio).
+- El instalador de `dist` que existía se armó antes de la sección 58 y llevaba la regla anterior: los equipos instalados con él deben reinstalar con el nuevo.
+

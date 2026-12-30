@@ -640,9 +640,11 @@ pub fn escalon_de_ultima_fecha(
     }
 }
 
-/// Meses de calendario entre la fecha y hoy (0 = el mes en curso, 1 = el mes anterior…).
+/// Meses de calendario entre la fecha y el periodo que se evalúa (0 = el mes del periodo, 1 = el anterior…). El periodo es
+/// el del día de ayer: el día 1 de cada mes, «el mes del periodo» es el que acaba de terminar.
 fn meses_atras(hoy: NaiveDate, fecha: NaiveDate) -> i32 {
-    (hoy.year() * 12 + hoy.month() as i32) - (fecha.year() * 12 + fecha.month() as i32)
+    let fin = crate::calendario::fin_del_periodo(hoy);
+    (fin.year() * 12 + fin.month() as i32) - (fecha.year() * 12 + fecha.month() as i32)
 }
 
 fn nota_entrada_inv(
@@ -969,6 +971,14 @@ mod pruebas {
         assert_eq!(nota_de_entrada(&["2026-12-02"]).0, 8.0);
         // El domingo 13 no es día hábil: no cae en la ventana, pero sí es del mes.
         assert_eq!(nota_de_entrada(&["2026-12-13"]).0, 8.0);
+    }
+
+    #[test]
+    fn el_dia_1_el_mes_que_termino_sigue_siendo_el_mes_del_periodo() {
+        let dia = |anio, mes, numero| NaiveDate::from_ymd_opt(anio, mes, numero).expect("fecha válida");
+        let (hoy, esperada) = (dia(2027, 1, 1), dia(2026, 12, 30));
+        assert!(matches!(escalon_de_ultima_fecha(dia(2026, 12, 5), esperada, hoy, &[]), Escalon::MesEnCurso));
+        assert!(matches!(escalon_de_ultima_fecha(dia(2026, 11, 30), esperada, hoy, &[]), Escalon::MesAnterior));
     }
 
     #[test]

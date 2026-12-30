@@ -10,7 +10,8 @@
 //! Las fechas posteriores a hoy (cierres de mes, cargas a futuro) no cuentan. El DMS promedia a sus servidores y el cubo a
 //! sus DMS. Un servidor sin filas en el mes en curso queda sin nota (lo completa `salida::completar_servidores_sin_registros`).
 //!
-//! Se lee solo el **mes en curso** (del día 1 a hoy): la FechaFinOP máxima de cada servidor es la de este mes.
+//! Se lee desde el **día 1 del mes de ayer hasta hoy**: el día 1 de cada mes incluye el mes que terminó, así que los
+//! servidores que aún no cargan ese día se califican con su última FechaFinOP en vez de desaparecer.
 //!
 //! Los servidores salen del propio cubo y el DMS de cada uno del backend de DCA (solo para agrupar); las fechas salen de
 //! Artus con las credenciales del `.env`. Los cubos que no traen `fec-finop` no se califican.
@@ -29,7 +30,7 @@ pub const CALIFICACION_OK: f64 = 10.0;
 pub const CALIFICACION_MAL: f64 = 5.0;
 const SIN_DMS: &str = "(sin DMS)";
 
-pub const REGLA_TEXTO: &str = "Se usa FechaFinOP (fec-finop) del cubo. Debe estar forzosamente actualizada al día actual, sin tolerancia del día hábil anterior (el domingo no corre carga: ese día se espera la del sábado). Por servidor: 10 si tiene una FechaFinOP de esa fecha; si no, 5, y la nota dice cuál es su última FechaFinOP. Las fechas posteriores a hoy no cuentan. El DMS y el cubo promedian. Se lee solo el mes en curso (del día 1 a hoy); un servidor sin filas en el mes en curso no se califica.";
+pub const REGLA_TEXTO: &str = "Se usa FechaFinOP (fec-finop) del cubo. Debe estar forzosamente actualizada al día actual, sin tolerancia del día hábil anterior (el domingo no corre carga: ese día se espera la del sábado). Por servidor: 10 si tiene una FechaFinOP de esa fecha; si no, 5, y la nota dice cuál es su última FechaFinOP. Las fechas posteriores a hoy no cuentan. El DMS y el cubo promedian. Se lee desde el día 1 del mes de ayer hasta hoy; un servidor sin filas en ese periodo no se califica.";
 
 /// Una fila de la lectura: servidor y su FechaFinOP tal como la da Artus.
 #[derive(Debug, Clone)]
@@ -85,7 +86,8 @@ fn dms_de_normalizado(dms_de: &BTreeMap<String, String>, servidor: &str) -> Opti
     dms_de.iter().find(|(nombre, _)| crate::backend::normalizar(nombre) == buscado).map(|(_, dms)| dms.clone())
 }
 
-/// Lee de Artus el servidor y la FechaFinOP de cada fila del mes en curso (del día 1 a hoy). Devuelve también si la lectura quedó completa.
+/// Lee de Artus el servidor y la FechaFinOP de cada fila desde el inicio del periodo hasta hoy. Devuelve también si la
+/// lectura quedó completa.
 #[allow(clippy::too_many_arguments)]
 pub async fn leer(
     http: &Client,

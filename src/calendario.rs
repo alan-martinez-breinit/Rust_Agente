@@ -101,11 +101,28 @@ pub fn ultimos_dias_habiles(hasta: NaiveDate, cuantos: usize) -> Vec<NaiveDate> 
     dias
 }
 
-/// Desde cuándo se lee en los criterios de «información actualizada»: el día 1 del mes en curso. Los primeros días del mes
-/// se incluye además lo necesario para ver el día hábil anterior y su ventana de 7 días hábiles, que pueden caer en el
-/// mes pasado; del resto del mes en adelante es exactamente el día 1.
+/// Último día del periodo que se evalúa: ayer. La información está cerrada al día anterior, así que lo de hoy no cuenta.
+pub fn fin_del_periodo(hoy: NaiveDate) -> NaiveDate {
+    hoy - Days::new(1)
+}
+
+/// Primer día del periodo que se evalúa: el día 1 del mes de ayer. El día 1 de cada mes es el día 1 del mes que acaba de
+/// terminar: la evaluación del 1 de enero revisa del 1 al 31 de diciembre.
+pub fn inicio_del_periodo(hoy: NaiveDate) -> NaiveDate {
+    let fin = fin_del_periodo(hoy);
+    fin.with_day(1).unwrap_or(fin)
+}
+
+/// El periodo que se evalúa (desde, hasta), los dos incluidos.
+pub fn periodo_evaluado(hoy: NaiveDate) -> (NaiveDate, NaiveDate) {
+    (inicio_del_periodo(hoy), fin_del_periodo(hoy))
+}
+
+/// Desde cuándo se lee en los criterios de «información actualizada»: el inicio del periodo que se evalúa. Los primeros
+/// días del mes se incluye además lo necesario para ver el día hábil anterior y su ventana de 7 días hábiles, que pueden
+/// caer en el mes pasado.
 pub fn inicio_de_la_revision(hoy: NaiveDate) -> NaiveDate {
-    let primero = hoy.with_day(1).unwrap_or(hoy);
+    let primero = inicio_del_periodo(hoy);
     let esperada = dia_habil_anterior(hoy);
     let inicio_de_la_ventana = ultimos_dias_habiles(esperada, 7).into_iter().min().unwrap_or(esperada);
     primero.min(inicio_de_la_ventana).min(esperada)
@@ -209,6 +226,19 @@ mod pruebas {
     fn la_fecha_final_cuenta_aunque_sea_domingo() {
         let dias = ultimos_dias_habiles(dia(2026, 12, 13), 3);
         assert_eq!(dias, vec![dia(2026, 12, 13), dia(2026, 12, 11), dia(2026, 12, 10)]);
+    }
+
+    #[test]
+    fn el_periodo_es_del_dia_1_hasta_ayer() {
+        assert_eq!(periodo_evaluado(dia(2026, 12, 30)), (dia(2026, 12, 1), dia(2026, 12, 29)));
+        assert_eq!(periodo_evaluado(dia(2026, 12, 2)), (dia(2026, 12, 1), dia(2026, 12, 1)));
+    }
+
+    #[test]
+    fn el_dia_1_se_evalua_el_mes_que_termino_completo() {
+        assert_eq!(periodo_evaluado(dia(2027, 1, 1)), (dia(2026, 12, 1), dia(2026, 12, 31)));
+        assert_eq!(periodo_evaluado(dia(2027, 3, 1)), (dia(2027, 2, 1), dia(2027, 2, 28)));
+        assert_eq!(inicio_de_la_revision(dia(2027, 1, 1)), dia(2026, 12, 1));
     }
 
     #[test]

@@ -222,8 +222,10 @@ fn motivo_del_cubo(dms: &[VeredictoDeDms]) -> String {
     let calificados: Vec<f64> = todos.iter().filter_map(|s| s.calificacion).collect();
     let diez = calificados.iter().filter(|c| **c >= CALIFICACION_DIEZ).count();
     let menos = calificados.len() - diez;
+    // La explicación de por qué se saca menos solo se escribe si algún servidor sacó menos.
+    let porque = if menos > 0 { " (ninguno de sus tres campos de fecha está al día)" } else { "" };
     let mut motivo = format!(
-        "De {} servidores calificados, {diez} sacan 10 y {menos} sacan menos (ninguno de sus tres campos de fecha está al día). El DMS y el cubo promedian.",
+        "De {} servidores calificados, {diez} sacan 10 y {menos} sacan menos{porque}. El DMS y el cubo promedian.",
         calificados.len()
     );
     let sin_nota = todos.len() - calificados.len();
