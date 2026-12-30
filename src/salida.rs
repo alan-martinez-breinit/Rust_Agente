@@ -1173,7 +1173,7 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
         tiempo_ms: None,
         tiempo_de_evaluacion: None,
         criterio: "Nulls, NA o vacíos".to_string(),
-        regla: "Cada dimensión debe tener 0 filas con nulo, vacío, «NULL» o *NA; Nuevo/usado solo «AUTOS NUEVOS» o «AUTOS USADOS». Solo se evalúan las filas con unidades distintas de 0. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
+        regla: "Todo lo que usa la evaluación (las dimensiones, el VIN, el tipo de movimiento y los campos de fecha) debe tener 0 filas con nulo, vacío, «NULL» o *NA; Nuevo/usado solo «AUTOS NUEVOS» o «AUTOS USADOS». Se evalúan las filas con unidades distintas de 0; lo que Formato de datos lee de las fechas cuenta aunque la fila no tenga unidades. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
         calificacion: Some(veredicto.calificacion),
         motivo: veredicto.motivo.clone(),
         dms: veredicto
@@ -1200,7 +1200,7 @@ pub fn criterio_de_nulls(veredicto: &crate::venta_autos::nulls_na_vacios::Veredi
 /// Criterio «Nulls, NA o vacíos» de Venta Servicio y Refacciones.
 pub fn criterio_de_nulls_de_servicio(veredicto: &crate::venta_autos::nulls_na_vacios::Veredicto) -> CriterioDelArchivo {
     CriterioDelArchivo {
-        regla: "Cada dimensión debe tener 0 filas con nulo, vacío, «NULL» o *NA. Tipo venta Serv/Most solo permite SERVICIO, REFACCIONES, MOSTRADOR y HOJALATERIA; Sub tipo venta solo NA, MANO OBRA, TOT y REFACCION. Solo se evalúan las filas con Venta ($) distinta de 0. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
+        regla: "Todo lo que usa la evaluación (las dimensiones, Marca sucursal, Clase Tipo Orden, los folios de orden y de factura, el tipo de movimiento y los campos de fecha) debe tener 0 filas con nulo, vacío, «NULL» o *NA. Tipo venta Serv/Most solo permite SERVICIO, REFACCIONES, MOSTRADOR y HOJALATERIA; Sub tipo venta solo NA, MANO OBRA, TOT y REFACCION. Se evalúan las filas con Venta ($) u órdenes distintas de 0; lo que Formato de datos lee de las fechas cuenta aunque la fila no tenga venta. El servidor vale 10 si todo cumple y 5 si algo falla.".to_string(),
         ..criterio_de_nulls(veredicto)
     }
 }

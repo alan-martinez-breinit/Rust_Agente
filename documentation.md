@@ -686,3 +686,20 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - Las mismas dos reglas (periodo cerrado y basta una de las tres fechas, sección 58) quedaron en las skills del evaluador de Claude Code (`ProyectoIADCA/.claude/agent_breinit_dca`, fuera de este repositorio).
 - El instalador de `dist` que existía se armó antes de la sección 58 y llevaba la regla anterior: los equipos instalados con él deben reinstalar con el nuevo.
 
+
+## 60. «Nulls, NA o vacíos» abarca todo lo que se usa en la evaluación
+
+- **Fecha y hora:** 2026-12-30 10:00 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Descripción:** Si cualquier criterio de un cubo usa un campo y ahí hay un nulo, un vacío, «NULL» o `*NA`, «Nulls, NA o vacíos» baja también. El caso que lo destapó: en CESLO, servidor SEAT LOMAS de Inventario Refacciones, «Formato de datos» sacaba 5 por un `*NA` en Fecha Ult Compra y Fecha Ult Venta, y «Nulls» sacaba 10 porque no leía las fechas. El «NA» sin asterisco sigue siendo de homologación.
+- Lo que se sumó en cada cubo:
+  - Inventario Refacciones: los campos de fecha.
+  - Inventario Autos: lo que Formato de datos ve en filas sin existencia (los campos ya estaban).
+  - Venta Autos: VIN, tipo de movimiento y los campos de fecha.
+  - Venta Servicio y Refacciones: Marca sucursal, Clase Tipo Orden, folio de orden, folio de factura, tipo de movimiento y los campos de fecha.
+  - CxC y Finanzas: todas las dimensiones del cubo menos el servidor y las de tiempo (su Formato de datos ya las revisaba y le dejaba el `*NA` a Nulls).
+  - Lealtad Predictivo: FechaFinOP.
+  - Objetivos Autos, Objetivos Servicio y Venta vs inventario: sin cambio, ya revisaban todas.
+- Se reutiliza lo que los demás criterios ya leyeron (`inventario_autos::nulos::sumar_campos`); la única lectura nueva es FechaFinOP en Lealtad. Lo que lee Formato de datos cuenta aunque la fila no tenga existencia ni venta; lo de duplicados, negativa o positiva y homologación, solo con unidades distintas de 0. Si una de esas lecturas llega incompleta, «Nulls» se marca incompleto.
+- Las skills `nulls-o-na` del evaluador de Claude Code (fuera de este repositorio) quedaron con la misma regla.
+- Las calificaciones de «Nulls» bajan donde había huecos sin revisar. Lo ya enviado al backend conserva la regla anterior hasta que se vuelva a enviar.

@@ -14,7 +14,7 @@ use crate::inventario_autos::nulos::{CampoAdicional, nulos_de};
 use crate::venta_autos::nulls_na_vacios::Veredicto;
 
 /// La regla del criterio, en una frase (va en el criterio del JSON).
-pub const REGLA_TEXTO: &str = "Compañía, Sucursal, Refacción, Número de refacción y Marca sucursal no deben tener NULL, *NA ni vacíos. Solo se evalúan las filas con existencia distinta de 0. El servidor vale 10 si todo cumple y 5 si algo falla.";
+pub const REGLA_TEXTO: &str = "Todo lo que usa la evaluación no debe tener NULL, *NA ni vacíos: Compañía, Sucursal, Refacción, Número de refacción, Marca sucursal y los campos de fecha (última venta, última compra, alta de la refacción). Las cuatro dimensiones y el número se revisan en las filas con existencia distinta de 0; lo que Formato de datos lee de las fechas y del número cuenta aunque la fila no tenga existencia. El servidor vale 10 si todo cumple y 5 si algo falla.";
 
 /// Las dimensiones fijas del criterio: (slug canónico en Artus, nombre para mostrar). El número de refacción se resuelve
 /// aparte con [`super::numero_de_refaccion`], porque su slug cambia según el cliente.

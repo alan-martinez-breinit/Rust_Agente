@@ -46,14 +46,15 @@ pub const DIMENSIONES: [(&str, &str); 6] = [
 ];
 
 /// La regla del criterio, en una frase (va en el criterio del JSON).
-pub const REGLA_TEXTO: &str = "Todas las dimensiones que usan los criterios de Inventario no deben tener NULL, *NA ni vacíos: Compañía, Sucursal, Tipo de vehículo, Versión, Nuevo/usado, Marca sucursal, VIN, Número Inventario, Fecha Demo, Fecha Entrada Inventario, los demás campos de fecha de Formato de datos y la fecha de Información actualizada de la ruta del servidor (FechaFinOP o Fecha Entrada Inventario). Solo se evalúan las filas con existencia distinta de 0. El servidor vale 10 si todo cumple y 5 si algo falla.";
+pub const REGLA_TEXTO: &str = "Todas las dimensiones que usan los criterios de Inventario no deben tener NULL, *NA ni vacíos: Compañía, Sucursal, Tipo de vehículo, Versión, Nuevo/usado, Marca sucursal, VIN, Número Inventario, Fecha Demo, Fecha Entrada Inventario, los demás campos de fecha de Formato de datos y la fecha de Información actualizada de la ruta del servidor (FechaFinOP o Fecha Entrada Inventario). Se evalúan las filas con existencia distinta de 0 y, además, lo que Formato de datos lee de las fechas aunque la fila no tenga existencia. El servidor vale 10 si todo cumple y 5 si algo falla.";
 
 /// Un campo que usan otros criterios de Inventario y que este también revisa: sus valores por servidor en el periodo.
 #[derive(Debug, Clone)]
 pub struct CampoAdicional {
     /// Nombre del campo tal como lo muestra el cubo («Fecha Demo», «VIN»).
     pub nombre: String,
-    /// Sus valores, solo de grupos con existencia distinta de 0.
+    /// Sus valores: los que lee este criterio son de grupos con existencia distinta de 0; los que aporta otro criterio
+    /// (ver [`sumar_campos`]) pueden venir sin ella.
     pub filas: Vec<FilaDeCampo>,
 }
 
@@ -179,7 +180,7 @@ pub fn nulos_de(
         cubo,
         dms_de,
         &|_, valor| problema(valor),
-        ("nulos, *NA o vacíos", "nulos, *NA ni vacíos"),
+        TEXTOS_DE_NULOS,
     )
 }
 
@@ -319,6 +320,120 @@ pub fn nulos_de_con_regla(
     }
 }
 
+/// Agrega a `campos` un valor que leyó otro criterio del cubo, para sumarlo después a Nulls con [`sumar_campos`].
+/// `unidades` en 0 significa que esa lectura no las trae.
+pub fn anotar(campos: &mut Vec<CampoAdicional>, nombre: &str, servidor: Option<&str>, valor: Option<&str>, unidades: f64) {
+    let fila = FilaDeCampo {
+        servidor: servidor.filter(|texto| !texto.is_empty()).map(str::to_string),
+        valor: valor.map(str::to_string),
+        unidades,
+    };
+    match campos.iter_mut().find(|campo| campo.nombre == nombre) {
+        Some(campo) => campo.filas.push(fila),
+        None => campos.push(CampoAdicional { nombre: nombre.to_string(), filas: vec![fila] }),
+    }
+}
+
+/// Suma a un veredicto de Nulls ya calculado lo que leyeron los demás criterios del cubo (`otros`). Nulls abarca todo lo que
+/// se usa en la evaluación: lo que otro criterio ve como nulo, vacío, «NULL» o `*NA` también lo baja, aunque Nulls no haya
+/// leído ese campo o esa fila (Formato de datos lee también las filas sin existencia). Un campo que Nulls ya marcaba en el
+/// servidor se queda con sus filas y unidades, para no contar dos veces. `textos` son los de [`nulos_de_con_regla`].
+pub fn sumar_campos(
+    veredicto: &mut Veredicto,
+    otros: &[CampoAdicional],
+    dms_de: &BTreeMap<String, String>,
+    textos: (&str, &str),
+) {
+    if otros.iter().all(|campo| campo.filas.is_empty()) {
+        return;
+    }
+    // servidor → (DMS, resultado), para rearmar los DMS al final.
+    let mut servidores: BTreeMap<String, (String, ServidorNulls)> = BTreeMap::new();
+    for dms in &veredicto.dms {
+        for servidor in &dms.servidores {
+            servidores.insert(servidor.servidor.clone(), (dms.dms.clone(), servidor.clone()));
+        }
+    }
+
+    for campo in otros {
+        let mut por_servidor: BTreeMap<String, Vec<&FilaDeCampo>> = BTreeMap::new();
+        for fila in &campo.filas {
+            let servidor = fila.servidor.clone().unwrap_or_else(|| SIN_SERVIDOR.to_string());
+            por_servidor.entry(servidor).or_default().push(fila);
+        }
+        for (servidor, filas) in por_servidor {
+            let problemas: Vec<Hallazgo> = filas
+                .iter()
+                .filter_map(|fila| {
+                    let valor = problema(fila.valor.as_deref())?;
+                    let unidades = (fila.unidades.abs() > 1e-9).then_some(fila.unidades);
+                    Some(Hallazgo { valor, contexto: String::new(), unidades })
+                })
+                .collect();
+            let mut item = ItemDeHomologacion::desde_problemas(&campo.nombre, &problemas, filas.len() as i64);
+            // Un servidor que solo vio otro criterio entra únicamente si tiene algo que reportar.
+            if !servidores.contains_key(&servidor) {
+                if item.cumple {
+                    continue;
+                }
+                let nuevo = ServidorNulls {
+                    servidor: servidor.clone(),
+                    calificacion: CALIFICACION_MAXIMA,
+                    items: Vec::new(),
+                    nota: String::new(),
+                    filas_evaluadas: filas.len() as i64,
+                };
+                servidores.insert(servidor.clone(), (dms_de_servidor(dms_de, &servidor), nuevo));
+            }
+            let Some((_, resultado)) = servidores.get_mut(&servidor) else { continue };
+            let buscado = normalizar(&campo.nombre);
+            match resultado.items.iter_mut().find(|existente| normalizar(&existente.dimension) == buscado) {
+                Some(existente) => {
+                    if existente.cumple && !item.cumple {
+                        item.filas_evaluadas = item.filas_evaluadas.max(existente.filas_evaluadas);
+                        *existente = item;
+                    }
+                }
+                None => resultado.items.push(item),
+            }
+        }
+    }
+    if servidores.is_empty() {
+        return;
+    }
+
+    let total = servidores.len();
+    let mut con_falla = 0;
+    let mut dimensiones = 0;
+    let mut por_dms: BTreeMap<String, Vec<ServidorNulls>> = BTreeMap::new();
+    for (_, (dms, mut servidor)) in servidores {
+        let cumple = servidor.items.iter().all(|item| item.cumple);
+        servidor.calificacion = if cumple { CALIFICACION_MAXIMA } else { CALIFICACION_CON_FALLA };
+        servidor.nota = nota_del_servidor(&servidor.servidor, servidor.calificacion, &servidor.items, textos);
+        con_falla += usize::from(!cumple);
+        dimensiones = dimensiones.max(servidor.items.len());
+        por_dms.entry(dms).or_default().push(servidor);
+    }
+    veredicto.dms = por_dms
+        .into_iter()
+        .map(|(nombre, servidores)| {
+            let calificaciones: Vec<f64> = servidores.iter().map(|s| s.calificacion).collect();
+            DmsNulls { dms: nombre, calificacion: promedio(&calificaciones), servidores }
+        })
+        .collect();
+    let calificaciones_de_dms: Vec<f64> = veredicto.dms.iter().map(|d| d.calificacion).collect();
+    veredicto.calificacion = promedio(&calificaciones_de_dms);
+    let (falla, sin_falla) = textos;
+    veredicto.motivo = if con_falla == 0 {
+        format!("Los {total} servidores no tienen {sin_falla} en las {dimensiones} dimensiones.")
+    } else {
+        format!("{con_falla} de {total} servidores tienen {falla}.")
+    };
+}
+
+/// Los textos de las notas cuando solo fallan nulos, `*NA` y vacíos.
+pub const TEXTOS_DE_NULOS: (&str, &str) = ("nulos, *NA o vacíos", "nulos, *NA ni vacíos");
+
 /// DMS de un servidor, comparando nombres sin mayúsculas, acentos ni signos.
 pub fn dms_de_servidor(dms_de: &BTreeMap<String, String>, servidor: &str) -> String {
     let buscado = normalizar(servidor);
@@ -407,6 +522,40 @@ mod pruebas {
         assert_eq!(item.filas_con_na, 1);
         assert!(servidor.nota.contains("Fecha Demo"), "la nota dice qué campo falló: {}", servidor.nota);
         assert_eq!(veredicto.calificacion, CALIFICACION_CON_FALLA);
+    }
+
+    #[test]
+    fn lo_que_detecta_otro_criterio_baja_nulls_aunque_la_fila_no_tenga_existencia() {
+        let filas = vec![fila_completa("EuroFrance")];
+        let mut veredicto = nulos(&filas, &[campo("Fecha Ult Venta", "EuroFrance", Some("2026-12-01"))], &dms());
+        assert_eq!(veredicto.calificacion, CALIFICACION_MAXIMA);
+
+        let mut otros = Vec::new();
+        anotar(&mut otros, "Fecha Ult Venta", Some("EuroFrance"), Some("*NA"), 0.0);
+        anotar(&mut otros, "Fecha Ult Compra", Some("EuroFrance"), Some("2026-12-02"), 0.0);
+        sumar_campos(&mut veredicto, &otros, &dms(), TEXTOS_DE_NULOS);
+
+        let servidor = &veredicto.dms[0].servidores[0];
+        assert_eq!(servidor.calificacion, CALIFICACION_CON_FALLA);
+        assert_eq!(veredicto.calificacion, CALIFICACION_CON_FALLA);
+        let item = servidor.items.iter().find(|item| item.dimension == "Fecha Ult Venta").expect("sigue el campo");
+        assert_eq!((item.cumple, item.filas_con_na), (false, 1));
+        assert_eq!(item.ejemplos, vec!["«*NA»".to_string()], "sin unidades: no se inventan");
+        assert_eq!(servidor.items.len(), DIMENSIONES.len() + 2, "no se duplica el campo que ya revisaba");
+        assert!(servidor.nota.contains("Fecha Ult Venta"), "{}", servidor.nota);
+    }
+
+    #[test]
+    fn un_campo_que_nulls_ya_marcaba_no_se_cuenta_dos_veces() {
+        let filas = vec![fila_completa("EuroFrance")];
+        let mut veredicto = nulos(&filas, &[campo("Fecha Demo", "EuroFrance", Some("*NA"))], &dms());
+        let mut otros = Vec::new();
+        anotar(&mut otros, "Fecha Demo", Some("EuroFrance"), Some("*NA"), 0.0);
+        anotar(&mut otros, "Fecha Demo", Some("EuroFrance"), Some("*NA"), 0.0);
+        sumar_campos(&mut veredicto, &otros, &dms(), TEXTOS_DE_NULOS);
+
+        let item = veredicto.dms[0].servidores[0].items.iter().find(|item| item.dimension == "Fecha Demo").unwrap();
+        assert_eq!(item.filas_con_na, 1);
     }
 
     #[test]

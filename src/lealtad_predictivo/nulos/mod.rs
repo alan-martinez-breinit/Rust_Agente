@@ -19,12 +19,21 @@ use crate::venta_autos::nulls_na_vacios::Veredicto;
 /// Slug de la dimensión Razón Próximo Servicio.
 pub const DIMENSION_DE_RAZON: &str = "razon-prox-servicio";
 
-/// Nombres (normalizados) de las dimensiones que se revisan: Compañía (o Razón social), Sucursal, Marca Sucursal y
-/// Razón Próximo Servicio.
-const REVISADAS: [&str; 6] = ["COMPANIA", "COMPANIAS", "RAZONSOCIAL", "SUCURSAL", "MARCASUCURSAL", "RAZONPROXSERVICIO"];
+/// Nombres (normalizados) de las dimensiones que se revisan: Compañía (o Razón social), Sucursal, Marca Sucursal, Razón
+/// Próximo Servicio y la FechaFinOP que usa Información actualizada.
+const REVISADAS: [&str; 8] = [
+    "COMPANIA",
+    "COMPANIAS",
+    "RAZONSOCIAL",
+    "SUCURSAL",
+    "MARCASUCURSAL",
+    "RAZONPROXSERVICIO",
+    "FECFINOP",
+    "FECHAFINOP",
+];
 
 /// La regla del criterio, en una frase (va en el criterio del JSON).
-pub const REGLA_TEXTO: &str = "Compañía, Sucursal, Marca Sucursal y Razón Próximo Servicio no deben tener NULL, *NA ni vacíos (la dimensión que el cubo no trae no se revisa). El servidor vale 10 si todo cumple y 5 si algo falla.";
+pub const REGLA_TEXTO: &str = "Todo lo que usa la evaluación no debe tener NULL, *NA ni vacíos: Compañía, Sucursal, Marca Sucursal, Razón Próximo Servicio y FechaFinOP (la dimensión que el cubo no trae no se revisa). El servidor vale 10 si todo cumple y 5 si algo falla.";
 
 /// Las dimensiones que se revisan, en el orden del esquema. Cada una es (slug, nombre).
 pub fn dimensiones_a_revisar(nombres: &[(String, String)], dimension_de_servidor: &str) -> Vec<(String, String)> {

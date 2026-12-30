@@ -657,14 +657,16 @@ async fn evaluar_cliente(
     };
 
     let t = std::time::Instant::now();
+    let hay_tipo_de_movimiento = artus::dimensiones_que_faltan(&["tipo-movimiento"], &esquema.dimensiones).is_empty();
+    let (leido_por_otros, otros_completos) = lo_leido_por_otros_criterios_de_venta(&almacen, hay_tipo_de_movimiento);
     let criterio_nulls = if let Ok(ds_err) = almacen.leer_json("nulls_err") {
         con_tiempo(sin_evaluar("Nulls, NA o vacíos", ds_err.extra.as_deref().unwrap_or("error en extracción")), t.elapsed().as_millis())
     } else {
         match almacen.leer_filas("nulls") {
             Ok(ds_nulls) => {
                 avisar_si_incompleta("nulos", ds_nulls.completa);
-                let mut c = imprimir_nulls(&ds_nulls.filas, desde_mes, &dms_de);
-                if !ds_nulls.completa { salida::marcar_lectura_incompleta(&mut c, "nulos"); }
+                let mut c = imprimir_nulls(&ds_nulls.filas, desde_mes, &dms_de, &leido_por_otros);
+                if !ds_nulls.completa || !otros_completos { salida::marcar_lectura_incompleta(&mut c, "nulos"); }
                 con_tiempo(c, t.elapsed().as_millis())
             }
             Err(e) => con_tiempo(sin_evaluar("Nulls, NA o vacíos", &e), t.elapsed().as_millis()),
@@ -973,6 +975,10 @@ async fn evaluar_servicio_y_refacciones(
         let t = std::time::Instant::now();
         let (presentes, omitidas) =
             venta_servicio_refacciones::homologacion::dimensiones_disponibles(&esquema.dimensiones);
+        // Lo que aquí se usa y Nulls no lee por su cuenta (Marca sucursal y Clase Tipo Orden) también cuenta en Nulls.
+        let mut leido = Vec::new();
+        // Sin dimensiones que leer no falta nada; con ellas, queda completo solo si la lectura llega entera.
+        let mut completo = presentes.is_empty();
         let criterio_homologacion = if presentes.is_empty() {
             sin_evaluar("Homologación", "al cubo le faltan las dimensiones de homologación")
         } else {
@@ -983,6 +989,19 @@ async fn evaluar_servicio_y_refacciones(
             {
                 Ok((filas, completa)) => {
                     avisar_si_incompleta("homologación", completa);
+                    completo = completa;
+                    let columna_venta = presentes.len() + 1;
+                    for (posicion, (slug, nombre)) in presentes.iter().enumerate() {
+                        if !matches!(*slug, "marca-sucursal" | "clase-tipo-orden") {
+                            continue;
+                        }
+                        for fila in &filas {
+                            let venta = venta_autos::homologacion::unidades_de_fila(fila, columna_venta).unwrap_or(0.0);
+                            let servidor = venta_autos::homologacion::celda(fila, 0);
+                            let valor = venta_autos::homologacion::celda(fila, posicion + 1);
+                            inventario_autos::nulos::anotar(&mut leido, nombre, servidor, valor, venta);
+                        }
+                    }
                     let ver = venta_servicio_refacciones::homologacion::homologacion_con_dimensiones(
                         &filas, &presentes, &omitidas, &dms_de,
                     );
@@ -1001,43 +1020,24 @@ async fn evaluar_servicio_y_refacciones(
                 Err(e) => sin_evaluar("Homologación", &e),
             }
         };
-        con_tiempo(criterio_homologacion, t.elapsed().as_millis())
+        (con_tiempo(criterio_homologacion, t.elapsed().as_millis()), leido, completo)
     };
 
-    // Nulos, NA o vacíos: seis dimensiones sobre Venta ($) del mes.
+    // Nulos, NA o vacíos: seis dimensiones sobre Venta ($) del mes. Se califica al final, con lo que leen los demás.
     let fut_nulos = async {
         let t = std::time::Instant::now();
         let mut pedidas_nulos: Vec<&str> = vec![dimension.as_str()];
         pedidas_nulos.extend(venta_servicio_refacciones::nulls_na_vacios::DIMENSIONES.iter().map(|(slug, _)| *slug));
         let faltan_nulos = artus::dimensiones_que_faltan(&pedidas_nulos, &esquema.dimensiones);
-        let criterio_nulos = if !faltan_nulos.is_empty() {
-            sin_evaluar("Nulls, NA o vacíos", &format!("al cubo le faltan dimensiones: {}", faltan_nulos.join(", ")))
+        let lectura = if !faltan_nulos.is_empty() {
+            Err(format!("al cubo le faltan dimensiones: {}", faltan_nulos.join(", ")))
         } else {
-            match venta_servicio_refacciones::nulls_na_vacios::filas_por_dimension(
+            venta_servicio_refacciones::nulls_na_vacios::filas_por_dimension(
                 http, &cliente.direccion_api, &token, esquema.clave, &dimension, desde_mes, hasta_mes, &servidores,
             )
             .await
-            {
-                Ok((lecturas, completa)) => {
-                    avisar_si_incompleta("nulos", completa);
-                    let ver = venta_servicio_refacciones::nulls_na_vacios::nulls_por_dimension(&lecturas, &dms_de);
-                    let filas: usize = lecturas.iter().map(|l| l.filas.len()).sum();
-                    println!("    Nulls, NA o vacíos ({} filas por dimensión, desde {desde_mes}): {:.2} / 10 · {}", filas, Nota(ver.calificacion), ver.motivo);
-                    for dms in &ver.dms {
-                        for servidor in &dms.servidores {
-                            println!("        - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
-                        }
-                    }
-                    let mut c = salida::criterio_de_nulls_de_servicio(&ver);
-                    if !completa {
-                        salida::marcar_lectura_incompleta(&mut c, "nulos");
-                    }
-                    c
-                }
-                Err(e) => sin_evaluar("Nulls, NA o vacíos", &e),
-            }
         };
-        con_tiempo(criterio_nulos, t.elapsed().as_millis())
+        (lectura, t.elapsed().as_millis())
     };
 
     // Formato de datos: campos con FECHA en el nombre, leídos sobre Venta ($) del mes.
@@ -1050,12 +1050,18 @@ async fn evaluar_servicio_y_refacciones(
             .map(|(slug, nombre)| venta_servicio_refacciones::formato_datos::Campo { slug: slug.clone(), nombre: nombre.clone() })
             .filter(venta_servicio_refacciones::formato_datos::es_campo_de_fecha)
             .collect();
+        let mut leido = Vec::new();
+        let mut completo = false;
         let criterio_formato = match venta_servicio_refacciones::formato_datos::datos::observaciones(
             http, &cliente.direccion_api, &token, esquema.clave, &dimension, &campos_de_fecha, desde_mes, hasta_mes,
         )
         .await
         {
             Ok((observaciones, incompletos, peticiones)) => {
+                completo = incompletos.is_empty();
+                for observacion in &observaciones {
+                    inventario_autos::nulos::anotar(&mut leido, &observacion.campo.nombre, Some(&observacion.servidor), observacion.valor.as_deref(), 0.0);
+                }
                 let ver = venta_servicio_refacciones::formato_datos::formato_de_datos(&observaciones, &dms_de);
                 println!("    Formato de datos ({} campos de fecha, {} observaciones, {} peticiones, desde {desde_mes}): {:.2} / 10 · {}", campos_de_fecha.len(), observaciones.len(), peticiones, Nota(ver.calificacion), ver.motivo);
                 for dms in &ver.dms {
@@ -1072,7 +1078,7 @@ async fn evaluar_servicio_y_refacciones(
             }
             Err(e) => sin_evaluar("Formato de datos", &e),
         };
-        con_tiempo(criterio_formato, t.elapsed().as_millis())
+        (con_tiempo(criterio_formato, t.elapsed().as_millis()), leido, completo)
     };
 
     // Prefijos: tres vistas (Clientes y dos de Refacción); toda clave debe traer prefijo antes del primer guion.
@@ -1129,6 +1135,9 @@ async fn evaluar_servicio_y_refacciones(
         let mut pedidas_dup: Vec<&str> = vec![dimension.as_str()];
         pedidas_dup.extend(venta_servicio_refacciones::informacion_duplicada::DIMENSIONES);
         let faltan_dup = artus::dimensiones_que_faltan(&pedidas_dup, &esquema.dimensiones);
+        let mut leido = Vec::new();
+        let mut completo = !faltan_dup.is_empty()
+            || !esquema.indicadores.iter().any(|i| i == venta_servicio_refacciones::informacion_duplicada::INDICADOR);
         let criterio_duplicados = if !faltan_dup.is_empty() {
             sin_evaluar("Información duplicada", &format!("al cubo le faltan dimensiones: {}", faltan_dup.join(", ")))
         } else if !esquema.indicadores.iter().any(|i| i == venta_servicio_refacciones::informacion_duplicada::INDICADOR) {
@@ -1141,6 +1150,12 @@ async fn evaluar_servicio_y_refacciones(
             {
                 Ok((filas, completa)) => {
                     avisar_si_incompleta("duplicados", completa);
+                    completo = completa;
+                    for fila in filas.iter().filter(|fila| fila.ordenes.abs() > 1e-9) {
+                        let servidor = fila.servidor.as_deref();
+                        inventario_autos::nulos::anotar(&mut leido, "Folio de orden", servidor, fila.folio_orden.as_deref(), fila.ordenes);
+                        inventario_autos::nulos::anotar(&mut leido, "Folio de factura", servidor, fila.folio_factura.as_deref(), fila.ordenes);
+                    }
                     let ver = venta_servicio_refacciones::informacion_duplicada::duplicados(&filas, &dms_de);
                     println!("    Información duplicada ({} filas, desde {desde_mes}): {:.2} / 10 · {}", filas.len(), Nota(ver.calificacion), ver.motivo);
                     for dms in &ver.dms {
@@ -1157,17 +1172,18 @@ async fn evaluar_servicio_y_refacciones(
                 Err(e) => sin_evaluar("Información duplicada", &e),
             }
         };
-        con_tiempo(criterio_duplicados, t.elapsed().as_millis())
+        (con_tiempo(criterio_duplicados, t.elapsed().as_millis()), leido, completo)
     };
 
-    let (criterio_homologacion, criterio_nulos, criterio_formato, criterio_prefijos, criterio_duplicados) =
-        tokio::join!(fut_homologacion, fut_nulos, fut_formato, fut_prefijos, fut_duplicados);
+    let (
+        (criterio_homologacion, de_homologacion, homologacion_completa),
+        (lectura_de_nulos, tiempo_de_nulos),
+        (criterio_formato, de_formato, formato_completo),
+        criterio_prefijos,
+        (criterio_duplicados, de_duplicados, duplicados_completos),
+    ) = tokio::join!(fut_homologacion, fut_nulos, fut_formato, fut_prefijos, fut_duplicados);
 
-    let mut criterios_servicio = vec![criterio, criterio_homologacion, criterio_nulos, criterio_formato, criterio_duplicados];
-    if let Some(criterio_prefijos) = criterio_prefijos {
-        criterios_servicio.insert(4, criterio_prefijos);
-    }
-    match criterio_de_negativa_de_servicio(
+    let negativa = criterio_de_negativa_de_servicio(
         http,
         &token,
         esquema.clave,
@@ -1177,11 +1193,47 @@ async fn evaluar_servicio_y_refacciones(
         &esquema.dimensiones,
         &dms_de,
     )
-    .await
-    {
-        Ok(negativa) => criterios_servicio.push(negativa),
-        Err(error) => println!("  Información negativa o positiva (Venta Servicio y Refacciones): {error}"),
+    .await;
+    let (negativa, de_negativa, negativa_completa) = match negativa {
+        Ok((criterio, leido, completa)) => (Some(criterio), leido, completa),
+        Err(error) => {
+            println!("  Información negativa o positiva (Venta Servicio y Refacciones): {error}");
+            let no_aplica = !artus::dimensiones_que_faltan(&["companias", "tipo-de-movimiento"], &esquema.dimensiones).is_empty();
+            (None, Vec::new(), no_aplica)
+        }
+    };
+
+    // Nulls abarca todo lo que se usa en la evaluación: a sus seis dimensiones se suma lo que leyeron los demás.
+    let t = std::time::Instant::now();
+    let criterio_nulos = match lectura_de_nulos {
+        Ok((lecturas, completa)) => {
+            avisar_si_incompleta("nulos", completa);
+            let mut ver = venta_servicio_refacciones::nulls_na_vacios::nulls_por_dimension(&lecturas, &dms_de);
+            let filas: usize = lecturas.iter().map(|l| l.filas.len()).sum();
+            let otros: Vec<inventario_autos::nulos::CampoAdicional> =
+                [de_homologacion, de_formato, de_duplicados, de_negativa].into_iter().flatten().collect();
+            inventario_autos::nulos::sumar_campos(&mut ver, &otros, &dms_de, TEXTOS_CON_VALORES_PERMITIDOS);
+            println!("    Nulls, NA o vacíos ({} filas por dimensión, desde {desde_mes}): {:.2} / 10 · {}", filas, Nota(ver.calificacion), ver.motivo);
+            for dms in &ver.dms {
+                for servidor in &dms.servidores {
+                    println!("        - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
+                }
+            }
+            let mut c = salida::criterio_de_nulls_de_servicio(&ver);
+            if !(completa && homologacion_completa && formato_completo && duplicados_completos && negativa_completa) {
+                salida::marcar_lectura_incompleta(&mut c, "nulos");
+            }
+            c
+        }
+        Err(e) => sin_evaluar("Nulls, NA o vacíos", &e),
+    };
+    let criterio_nulos = con_tiempo(criterio_nulos, tiempo_de_nulos + t.elapsed().as_millis());
+
+    let mut criterios_servicio = vec![criterio, criterio_homologacion, criterio_nulos, criterio_formato, criterio_duplicados];
+    if let Some(criterio_prefijos) = criterio_prefijos {
+        criterios_servicio.insert(4, criterio_prefijos);
     }
+    criterios_servicio.extend(negativa);
     redactar_criterios_con_claude(&mut criterios_servicio, "Venta Servicio y Refacciones").await;
     let cubo = salida::cubo("Venta Servicio y Refacciones", hoy, fecha_esperada, criterios_servicio);
     let archivo = salida::ArchivoDelCliente {
@@ -1334,6 +1386,7 @@ async fn evaluar_inventario_autos(
         con_tiempo(salida::criterio_de_informacion_de_inventario(&veredicto), inicio.elapsed().as_millis());
 
     let mut criterios = vec![criterio];
+    let mut leido_por_formato = Vec::new();
     match criterio_de_formato_de_inventario(
         http,
         &token,
@@ -1346,7 +1399,10 @@ async fn evaluar_inventario_autos(
     )
     .await
     {
-        Ok(formato) => criterios.push(formato),
+        Ok((formato, leido)) => {
+            criterios.push(formato);
+            leido_por_formato = leido;
+        }
         Err(error) => println!("  Formato de datos (Inventario Autos): {error}"),
     }
     match criterio_de_homologacion_de_inventario(
@@ -1392,6 +1448,7 @@ async fn evaluar_inventario_autos(
         &esquema.nombres_de_dimensiones,
         &dms_de,
         &ruta_de_servidor,
+        &leido_por_formato,
     )
     .await
     {
@@ -1489,6 +1546,25 @@ async fn evaluar_inventario_refacciones(
         Ok(criterio) => criterios.push(criterio),
         Err(error) => println!("  Homologación (Inventario Refacciones): {error}"),
     }
+    // Formato de datos se lee antes que Nulls porque lo que detecta también baja Nulls; en el archivo van como siempre.
+    let formato = criterio_de_formato_de_refacciones(
+        http,
+        &token,
+        esquema.clave,
+        &cliente.direccion_api,
+        hoy,
+        &dimension,
+        &esquema.nombres_de_dimensiones,
+        &dms_de,
+    )
+    .await;
+    let (formato, leido_por_formato, formato_completo) = match formato {
+        Ok((criterio, leido, completo)) => (Some(criterio), leido, completo),
+        Err(error) => {
+            println!("  Formato de datos (Inventario Refacciones): {error}");
+            (None, Vec::new(), false)
+        }
+    };
     match criterio_de_nulos_de_refacciones(
         http,
         &token,
@@ -1498,27 +1574,15 @@ async fn evaluar_inventario_refacciones(
         &dimension,
         &esquema.nombres_de_dimensiones,
         &dms_de,
+        &leido_por_formato,
+        formato_completo,
     )
     .await
     {
         Ok(criterio) => criterios.push(criterio),
         Err(error) => println!("  Nulos (Inventario Refacciones): {error}"),
     }
-    match criterio_de_formato_de_refacciones(
-        http,
-        &token,
-        esquema.clave,
-        &cliente.direccion_api,
-        hoy,
-        &dimension,
-        &esquema.nombres_de_dimensiones,
-        &dms_de,
-    )
-    .await
-    {
-        Ok(criterio) => criterios.push(criterio),
-        Err(error) => println!("  Formato de datos (Inventario Refacciones): {error}"),
-    }
+    criterios.extend(formato);
     // Información actualizada: la última fecha de Fecha Última Venta, Fecha Última Compra y Fecha Alta Refacción por
     // servidor. Basta con que uno de los tres esté al día (ver inventario_refacciones::informacion_actualizada).
     let campos_de_fecha: Vec<&str> =
@@ -2933,11 +2997,10 @@ async fn evaluar_cxc(
         red::peticiones() - peticiones_antes
     );
 
-    let revisados = cxc::nulos::nombres_revisados(&por_leer);
-    let veredicto_nulos = cxc::nulos::nulos(&campos, &revisados, &dms_de);
+    let veredicto_nulos = cxc::nulos::nulos(&campos, &dms_de);
     println!(
         "  Nulls o *NA (CxC, {} dimensiones): {:.2} / 10 · {}",
-        revisados.len(),
+        campos.len(),
         Nota(veredicto_nulos.calificacion),
         veredicto_nulos.motivo
     );
@@ -3442,11 +3505,10 @@ async fn evaluar_finanzas(
         red::peticiones() - peticiones_antes
     );
 
-    let revisados = finanzas::nulos::nombres_revisados(&por_leer);
-    let veredicto_nulos = finanzas::nulos::nulos(&campos, &revisados, &dms_de);
+    let veredicto_nulos = finanzas::nulos::nulos(&campos, &dms_de);
     println!(
         "  Nulls o *NA (Finanzas, {} dimensiones): {:.2} / 10 · {}",
-        revisados.len(),
+        campos.len(),
         Nota(veredicto_nulos.calificacion),
         veredicto_nulos.motivo
     );
@@ -3667,6 +3729,8 @@ async fn criterio_de_nulos_de_refacciones(
     dimension_de_servidor: &str,
     nombres: &[(String, String)],
     dms_de: &BTreeMap<String, String>,
+    leido_por_formato: &[inventario_autos::nulos::CampoAdicional],
+    formato_completo: bool,
 ) -> Result<CriterioDelArchivo, String> {
     use inventario_refacciones::nulos::{DIMENSIONES, REGLA_TEXTO};
 
@@ -3718,7 +3782,10 @@ async fn criterio_de_nulos_de_refacciones(
             }
         }
     }
-    let veredicto = inventario_refacciones::nulos::nulos(&campos, dms_de);
+    let mut veredicto = inventario_refacciones::nulos::nulos(&campos, dms_de);
+    // Las fechas (y las filas sin existencia) las lee Formato de datos: lo que detecta también baja este criterio.
+    inventario_autos::nulos::sumar_campos(&mut veredicto, leido_por_formato, dms_de, inventario_autos::nulos::TEXTOS_DE_NULOS);
+    completa &= formato_completo;
 
     println!(
         "  Inventario Refacciones › Nulos, NA o vacíos ({} dimensiones leídas de {}, {} peticiones, desde {}):",
@@ -3755,7 +3822,7 @@ async fn criterio_de_formato_de_refacciones(
     dimension_de_servidor: &str,
     nombres: &[(String, String)],
     dms_de: &BTreeMap<String, String>,
-) -> Result<CriterioDelArchivo, String> {
+) -> Result<(CriterioDelArchivo, Vec<inventario_autos::nulos::CampoAdicional>, bool), String> {
     use inventario_refacciones::formato_datos::{Campo, REGLA_TEXTO, datos, es_campo_de_fecha};
 
     let numero = inventario_refacciones::numero_de_refaccion(nombres);
@@ -3807,7 +3874,12 @@ async fn criterio_de_formato_de_refacciones(
     if !incompletos.is_empty() {
         salida::marcar_lectura_incompleta(&mut criterio, "formato de datos");
     }
-    Ok(criterio)
+    let mut leido = Vec::new();
+    for observacion in &observaciones {
+        let nombre = if numero_slug == Some(observacion.campo.slug.as_str()) { "Número de refacción" } else { &observacion.campo.nombre };
+        inventario_autos::nulos::anotar(&mut leido, nombre, Some(&observacion.servidor), observacion.valor.as_deref(), 0.0);
+    }
+    Ok((criterio, leido, incompletos.is_empty()))
 }
 
 /// Formato de datos del cubo «Inventario Autos»: la misma regla que en Venta Autos sobre los campos de fecha del cubo,
@@ -3822,7 +3894,7 @@ async fn criterio_de_formato_de_inventario(
     dimension_de_servidor: &str,
     dms_de: &BTreeMap<String, String>,
     nombres: &[(String, String)],
-) -> Result<CriterioDelArchivo, String> {
+) -> Result<(CriterioDelArchivo, Vec<inventario_autos::nulos::CampoAdicional>), String> {
     use inventario_autos::formato_datos::{Campo, datos};
 
     // Solo los campos de fecha: el criterio no revisa los demás.
@@ -3868,7 +3940,11 @@ async fn criterio_de_formato_de_inventario(
     if !incompletos.is_empty() {
         salida::marcar_lectura_incompleta(&mut criterio, "formato de datos");
     }
-    Ok(criterio)
+    let mut leido = Vec::new();
+    for observacion in &observaciones {
+        inventario_autos::nulos::anotar(&mut leido, &observacion.campo.nombre, Some(&observacion.servidor), observacion.valor.as_deref(), 0.0);
+    }
+    Ok((criterio, leido))
 }
 
 /// Homologación del cubo «Inventario Autos»: compañía, sucursal y marca de sucursal llenas; tipo de vehículo y versión sin
@@ -4001,6 +4077,7 @@ async fn criterio_de_nulos_de_inventario(
     nombres: &[(String, String)],
     dms_de: &BTreeMap<String, String>,
     ruta_de_servidor: &dyn Fn(&str) -> inventario_autos::informacion_actualizada::Ruta,
+    leido_por_formato: &[inventario_autos::nulos::CampoAdicional],
 ) -> Result<CriterioDelArchivo, String> {
     use inventario_autos::informacion_actualizada::Ruta;
     use inventario_autos::nulos::{CampoAdicional, DIMENSIONES, REGLA_TEXTO};
@@ -4105,7 +4182,9 @@ async fn criterio_de_nulos_de_inventario(
             }
         }
     }
-    let veredicto = inventario_autos::nulos::nulos(&filas, &campos, dms_de);
+    let mut veredicto = inventario_autos::nulos::nulos(&filas, &campos, dms_de);
+    // Formato de datos lee también las filas sin existencia: lo que detecta ahí baja igualmente este criterio.
+    inventario_autos::nulos::sumar_campos(&mut veredicto, leido_por_formato, dms_de, inventario_autos::nulos::TEXTOS_DE_NULOS);
 
     println!(
         "  Inventario Autos › Nulos, NA o vacíos ({} dimensiones propias y {} campos de otros criterios [{} peticiones], {} filas con existencia, desde {}):",
@@ -4143,7 +4222,7 @@ async fn criterio_de_negativa_de_servicio(
     dimension_de_servidor: &str,
     dimensiones_del_cubo: &[String],
     dms_de: &BTreeMap<String, String>,
-) -> Result<CriterioDelArchivo, String> {
+) -> Result<(CriterioDelArchivo, Vec<inventario_autos::nulos::CampoAdicional>, bool), String> {
     use venta_servicio_refacciones::informacion_negativa_positiva::{REGLA_TEXTO, datos, negativa_o_positiva};
 
     let pedidas = datos::dimensiones(dimension_de_servidor);
@@ -4175,7 +4254,11 @@ async fn criterio_de_negativa_de_servicio(
     if !completa {
         salida::marcar_lectura_incompleta(&mut criterio, "negativa o positiva");
     }
-    Ok(criterio)
+    let mut leido = Vec::new();
+    for fila in filas.iter().filter(|fila| fila.unidades.abs() > 1e-9) {
+        inventario_autos::nulos::anotar(&mut leido, "Tipo de movimiento", fila.servidor.as_deref(), fila.tipo_de_movimiento.as_deref(), fila.unidades);
+    }
+    Ok((criterio, leido, completa))
 }
 
 /// Lee una vez el cubo de inventario para un campo de fecha: servidor, sucursal (si `con_sucursal`) y esa fecha, del mes en curso.
@@ -4611,7 +4694,7 @@ async fn evaluar_homologacion_y_nulls(
     let (filas_de_nulls, nulls_completa) =
         homologacion::datos::filas(http, direccion_api, token, clave_del_cubo, &slugs_de_nulls, desde, hasta).await?;
     avisar_si_incompleta("nulos", nulls_completa);
-    let mut criterio_nulls = imprimir_nulls(&filas_de_nulls, desde, dms_de);
+    let mut criterio_nulls = imprimir_nulls(&filas_de_nulls, desde, dms_de, &[]);
     if !nulls_completa {
         salida::marcar_lectura_incompleta(&mut criterio_nulls, "nulos");
     }
@@ -4627,13 +4710,71 @@ fn avisar_si_incompleta(criterio: &str, completa: bool) {
     }
 }
 
-/// Imprime y arma el criterio de nulos, NA o vacíos a partir de filas ya leídas.
+/// Textos de las notas de Nulls en Venta Autos y Venta Servicio y Refacciones, que además tienen valores permitidos.
+const TEXTOS_CON_VALORES_PERMITIDOS: (&str, &str) = ("nulos, *NA, vacíos o valores no permitidos", "nulos, *NA ni vacíos");
+
+/// Lo que leyeron Formato de datos (fechas) e Información negativa o positiva (tipo de movimiento) de Venta Autos, para
+/// sumarlo a Nulls. La bandera dice si lo que el cubo trae llegó completo.
+fn lo_leido_por_otros_criterios_de_venta(
+    almacen: &almacen_temporal::AlmacenTemporal,
+    hay_tipo_de_movimiento: bool,
+) -> (Vec<inventario_autos::nulos::CampoAdicional>, bool) {
+    #[derive(serde::Deserialize)]
+    struct Formato {
+        observaciones: Vec<venta_autos::formato_datos::Observacion>,
+        incompletos: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Movimientos {
+        filas: Vec<venta_autos::informacion_negativa_positiva::FilaDeMovimiento>,
+        completa: bool,
+    }
+
+    let mut leido = Vec::new();
+    let mut completo = true;
+    let json_de = |nombre: &str| almacen.leer_json(nombre).ok().filter(|ds| ds.extra.is_none()).map(|ds| ds.json);
+    match json_de("formato").and_then(|json| serde_json::from_str::<Formato>(&json).ok()) {
+        Some(formato) => {
+            completo &= formato.incompletos.is_empty();
+            for observacion in &formato.observaciones {
+                inventario_autos::nulos::anotar(&mut leido, &observacion.campo.nombre, Some(&observacion.servidor), observacion.valor.as_deref(), 0.0);
+            }
+        }
+        None => completo = false,
+    }
+    match json_de("negativa_positiva").and_then(|json| serde_json::from_str::<Movimientos>(&json).ok()) {
+        Some(movimientos) => {
+            completo &= movimientos.completa;
+            for fila in movimientos.filas.iter().filter(|fila| fila.unidades.abs() > 1e-9) {
+                inventario_autos::nulos::anotar(&mut leido, "Tipo de movimiento", fila.servidor.as_deref(), fila.tipo_de_movimiento.as_deref(), fila.unidades);
+            }
+        }
+        None => completo &= !hay_tipo_de_movimiento,
+    }
+    (leido, completo)
+}
+
+/// Imprime y arma el criterio de nulos, NA o vacíos a partir de filas ya leídas. `otros` es lo que leyeron los demás
+/// criterios: el de Nulls abarca todo lo que se usa en la evaluación.
 fn imprimir_nulls(
     filas: &[Vec<Option<String>>],
     desde: NaiveDate,
     dms_de: &BTreeMap<String, String>,
+    otros: &[inventario_autos::nulos::CampoAdicional],
 ) -> CriterioDelArchivo {
-    let veredicto = venta_autos::nulls_na_vacios::nulls_na_vacios(filas, dms_de);
+    let mut veredicto = venta_autos::nulls_na_vacios::nulls_na_vacios(filas, dms_de);
+    // El VIN lo usan Homologación e Información duplicada; aquí llega como contexto en las mismas filas.
+    let columna_vin = venta_autos::nulls_na_vacios::DIMENSIONES.len() + 1;
+    let columna_unidades = columna_vin + venta_autos::nulls_na_vacios::CONTEXTO.len();
+    let mut leido = Vec::new();
+    for fila in filas {
+        let unidades = venta_autos::homologacion::unidades_de_fila(fila, columna_unidades).unwrap_or(0.0);
+        let servidor = venta_autos::homologacion::celda(fila, 0);
+        let vin = venta_autos::homologacion::celda(fila, columna_vin);
+        inventario_autos::nulos::anotar(&mut leido, "VIN", servidor, vin, unidades);
+    }
+    leido.extend_from_slice(otros);
+    inventario_autos::nulos::sumar_campos(&mut veredicto, &leido, dms_de, TEXTOS_CON_VALORES_PERMITIDOS);
     println!("  Venta Autos › Nulls, NA o vacíos ({} filas, desde {}):", filas.len(), desde);
     for dms in &veredicto.dms {
         println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
