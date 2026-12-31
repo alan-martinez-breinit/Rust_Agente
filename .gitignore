@@ -1,6 +1,24 @@
 target/
 
+# Salida generada por la evaluación (JSON por cliente). No versionar.
+evaluaciones/
+
 # Variables de entorno (credenciales) — NUNCA versionar
 .env
 .env.*
 !.env.example
+
+# Caché en disco (DMS por servidor, claves de Clientes). No versionar.
+cache/
+
+# Bases SQLite temporales de cada corrida. No versionar.
+temp/
+
+# Logs de correr_paralelo.ps1. No versionar.
+logs/
+
+# Traza de tiempos por cliente y cubo (traza.rs). No versionar.
+trazas/
+
+# Instalador generado por crear_instalador.ps1.
+dist/
