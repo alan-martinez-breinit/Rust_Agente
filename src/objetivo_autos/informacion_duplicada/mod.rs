@@ -8,7 +8,7 @@
 //! (identificador, venta neta con signo y tope de 9 con duplicados).
 
 /// Motivo del «No aplica», tal como lo pide la skill del cubo.
-pub const MOTIVO: &str = "el cubo «Objetivos Autos» no trae VIN ni Unidades Vendidas";
+pub const MOTIVO: &str = "Objetivos Autos no trae número de serie (VIN) ni unidades vendidas, así que no hay cómo saber si algo está repetido";
 
 /// Regla del criterio, en una frase (va en el criterio del JSON).
 pub const REGLA_TEXTO: &str = "Ningún VIN tiene un valor mayor a 1 en Unidades Vendidas (venta neta: factura +1, cancelación −1; excluye Intercambio). Este cubo no trae VIN ni Unidades Vendidas.";

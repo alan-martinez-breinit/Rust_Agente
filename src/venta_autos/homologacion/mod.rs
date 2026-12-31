@@ -317,7 +317,7 @@ fn nota_del_servidor(servidor: &str, calificacion: f64, items: &[ItemDeHomologac
 
 /// El texto «NA» (o «N/A»): lo que Artus pone cuando no pudo homologar. Un valor nulo, vacío,
 /// «NULL» o `*NA` no es de este criterio.
-fn es_na(valor: Option<&str>) -> bool {
+pub fn es_na(valor: Option<&str>) -> bool {
     valor.is_some_and(|texto| matches!(texto.trim().to_uppercase().as_str(), "NA" | "N/A"))
 }
 

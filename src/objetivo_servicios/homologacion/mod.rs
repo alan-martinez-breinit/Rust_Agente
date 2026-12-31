@@ -1,5 +1,5 @@
-//! Criterio de homologación del cubo «Objetivos Servicio» (skill `Objetivos_Servicio/2-homologacion` y la global
-//! `Global/2-homologacion`).
+//! Examen de homologación por DMS de Compañía y Sucursal llenas. Lo usan Lealtad Predictivo, Finanzas, CxC y Venta vs
+//! inventario; Objetivos Servicio ya no (su Homologación es por servidor, `objetivo_autos::reglas`).
 //!
 //! Es un examen de 1 pregunta y 10 puntos **por DMS**: cada DMS es una evaluación aparte y el cubo promedia sus DMS.
 //! - **2.1 Compañía y Sucursal llenas con sus subatributos** (10 puntos, 5 cada una): cada campo gana su mitad si ninguna
@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::NaiveDate;
 use reqwest::Client;
 
-use crate::artus::INDICADOR_DE_OBJETIVO_SERVICIO;
 use crate::salida::Nota;
 use crate::inventario_autos::homologacion::{Regla, incumple};
 use crate::objetivo_autos::homologacion::{DmsObjetivo, Examen, Pregunta, ServidorObjetivo, Veredicto, dms_de_servidor, mostrar, promedio};
@@ -99,33 +98,8 @@ pub struct Fila {
     pub sucursal: Option<String>,
 }
 
-/// Filas del cubo «Objetivos Servicio» del periodo, con servidor, Compañía y Sucursal. Devuelve también si la lectura
-/// quedó completa.
-pub async fn filas(
-    http: &Client,
-    direccion_api: &str,
-    token: &str,
-    clave_del_cubo: i64,
-    dimension_de_servidor: &str,
-    presentes: Presentes,
-    desde: NaiveDate,
-    hasta: NaiveDate,
-) -> Result<(Vec<Fila>, bool), String> {
-    filas_con_indicador(
-        http,
-        direccion_api,
-        token,
-        clave_del_cubo,
-        INDICADOR_DE_OBJETIVO_SERVICIO,
-        dimension_de_servidor,
-        presentes,
-        desde,
-        hasta,
-    )
-    .await
-}
-
-/// Igual que [`filas`] con el indicador que se indique: Lealtad Predictivo usa el mismo examen con `cantidad-de-vins`.
+/// Filas del periodo con servidor, Compañía y Sucursal y el indicador que se indique (Lealtad Predictivo usa
+/// `cantidad-de-vins`). Devuelve también si la lectura quedó completa.
 #[allow(clippy::too_many_arguments)]
 pub async fn filas_con_indicador(
     http: &Client,

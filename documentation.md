@@ -703,3 +703,26 @@ Cada proceso se registra con: fecha y hora, quién lo hizo (usuario de GitHub co
 - Se reutiliza lo que los demás criterios ya leyeron (`inventario_autos::nulos::sumar_campos`); la única lectura nueva es FechaFinOP en Lealtad. Lo que lee Formato de datos cuenta aunque la fila no tenga existencia ni venta; lo de duplicados, negativa o positiva y homologación, solo con unidades distintas de 0. Si una de esas lecturas llega incompleta, «Nulls» se marca incompleto.
 - Las skills `nulls-o-na` del evaluador de Claude Code (fuera de este repositorio) quedaron con la misma regla.
 - Las calificaciones de «Nulls» bajan donde había huecos sin revisar. Lo ya enviado al backend conserva la regla anterior hasta que se vuelva a enviar.
+
+## 61. Objetivos Autos y Objetivos Servicio: criterios nuevos, iguales para los dos
+
+- **Fecha:** 2026-12-30 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- **Sustituye**, solo en estos dos cubos, a las secciones 44, 46, 48, 50 y 54.
+- **Paso 1:** el periodo (del 1 del mes de ayer hasta ayer) se lee una vez con todas las dimensiones del cubo y se guarda en la BD temporal; de ahí salen los criterios. No entran las del calendario de Artus (Día, Mes, Año, Semana, Mes GM…): `dia` llega como AAAA/MM/DD, y los Calendarios y `mes-gm` pueden no traer valores (juntarlos deja la consulta sin filas; a CAJEME `mes-gm` le daba 0 filas en Autos). Como seguro, si la consulta ancha trae menos que la de solo servidor, ese cliente no se califica y sale como error (cuesta una petición más por cliente y cubo).
+- **Información actualizada:** solo FechaFinOP, para todos los DMS (ya no se usa Fecha Entrada Inventario con SIA, QUITER e INTEGRAL). Hoy = 10; día hábil anterior y el servidor corre antes de medianoche = 10; cualquier otro caso = 5. Cubo sin `fec-finop`: «No aplica», sin nota. El día 1 de cada mes se consultan además las filas de hoy, porque la FechaFinOP del mes cerrado ya no cambia.
+- **Homologación:** por servidor, Compañía, Sucursal, Marca Sucursal, Nuevo / Usado y Tipo de venta sin «NA» (o «N/A»). El `*NA` y los vacíos son de Nulls. Ya no hay examen por DMS, ni Flotilla o Menudeo, ni exclusión de Intercambio.
+- **Nulls o *NA:** todas las dimensiones leídas, sin NULL, vacíos, espacios, «NULL» ni `*NA`, incluidas las filas con meta en 0.
+- **Formato de datos:** solo los campos de fecha (nombre con «Fecha» o «Fec_»): AAAA-MM-DD o 1900-01-01. Cubo sin campos de fecha: «No aplica». Ya no revisa «vacío = NA» ni Tipo de venta obligatorio.
+- **Calificación:** cada servidor vale 10 o 5 y cada criterio es la suma de sus servidores entre cuántos se calificaron (`salida::promediar_por_servidor`), no el promedio de los DMS.
+- **Notas de lo que no se evalúa** (`reglas::explicar_lo_no_evaluado`): cada servidor sin calificación dice en su nota por qué, en lenguaje sencillo (no tiene datos en el periodo, sus datos no traen la fecha de carga o ninguna fecha, su fecha de carga es posterior a hoy, o no se pudo consultar), y el motivo del criterio los nombra («Sin evaluar: …»). Cuando un criterio no puede evaluar a nadie, también se listan los servidores, sin calificación.
+- **Información duplicada** sigue como «No aplica». «Información negativa o positiva» no se evalúa en estos cubos.
+- **Código:** `objetivo_autos::reglas` y `main::evaluar_objetivos` (una sola función para los dos cubos). Se borraron `formateo_default`, `nulos` y `formato_datos` de los dos cubos.
+- Las skills del evaluador de Claude Code (`ProyectoIADCA/.claude/agent_breinit_dca`, fuera de este repositorio) no se tocaron.
+
+## 62. Versión 1.0.1: el instalador se llama Rust_Evaluador_v1.0.1.exe
+
+- **Fecha:** 2026-12-30 (hora de México, UTC−6)
+- **Quién lo hizo:** alan-martinez-breinit (con Claude)
+- La versión está en `Cargo.toml` (y en `instalador/Cargo.toml`); `crear_instalador.ps1` la usa para nombrar el instalador. El agente y el instalador la muestran al arrancar.
+- Lleva los cambios de la sección 61. El agente instalado conserva el nombre `rust_agente.exe`, así que la tarea programada no cambia.

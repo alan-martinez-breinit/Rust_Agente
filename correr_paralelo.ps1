@@ -36,7 +36,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-# Instalado (lo deja Instalar_RustAgente.exe) trae el .exe al lado y no hay nada que compilar.
+# Instalado (lo deja Rust_Evaluador_v1.0.1.exe) trae el .exe al lado y no hay nada que compilar.
 if (Test-Path (Join-Path $PSScriptRoot 'Cargo.toml')) {
     # Una sola compilación antes de lanzar: así los procesos no pelean por el bloqueo de cargo ni por el .exe.
     cargo build

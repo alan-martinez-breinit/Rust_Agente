@@ -30,7 +30,7 @@ $env:SOLO_CLIENTES="CONTINENTAL"; cargo run
 .\crear_instalador.ps1
 ```
 
-Genera la carpeta `dist\RustAgente_Portable\` (`Instalar_RustAgente.exe`, `.env` y `LEEME.txt`), que sirve para instalar en este equipo o en otro. La carpeta **contiene las contraseñas**: compártela solo por un medio seguro.
+Genera la carpeta `dist\RustAgente_Portable\` (`Rust_Evaluador_v1.0.1.exe`, `.env` y `LEEME.txt`), que sirve para instalar en este equipo o en otro. La carpeta **contiene las contraseñas**: compártela solo por un medio seguro.
 
 Al dar doble clic el instalador copia el agente a `%LOCALAPPDATA%\RustAgente`, crea en el Programador de tareas «Agente_Rust_Evaluacion_de_Cargas» (los 10 cubos en paralelo a las 7:00) y conecta Claude Code: si falta pregunta si lo instala, si no hay sesión abre el inicio de sesión, y hace una llamada de prueba.
 
@@ -40,7 +40,7 @@ Al dar doble clic el instalador copia el agente a `%LOCALAPPDATA%\RustAgente`, c
 - Las notas se redactan con el Claude Code del usuario (instalación nativa, PATH, npm o winget; `CLAUDE_EJECUTABLE` fuerza otra ruta); si falla, quedan los textos fijos.
 - Resultados y registros quedan en `%LOCALAPPDATA%\RustAgente` (`evaluaciones\`, `logs\<fecha>\resumen.txt`).
 - Después de cambiar el código o el `.env`, vuelve a generar el instalador y a darle doble clic.
-- Quitar la tarea: `Instalar_RustAgente.exe --desinstalar`.
+- Quitar la tarea: `Rust_Evaluador_v1.0.1.exe --desinstalar`.
 
 ## Resultado
 

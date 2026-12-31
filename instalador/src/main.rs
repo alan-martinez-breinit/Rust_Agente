@@ -206,6 +206,7 @@ fn desinstalar(opciones: &Opciones, destino: &Path) -> Result<(), String> {
 }
 
 fn main() {
+    println!("Rust_Evaluador v{} - instalador", env!("CARGO_PKG_VERSION"));
     let (resultado, sin_pausa) = match leer_opciones(env::args().skip(1)) {
         Ok(opciones) => {
             let destino = opciones

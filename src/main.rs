@@ -30,7 +30,7 @@ mod venta_vs_inventario;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use dotenvy::dotenv;
 use reqwest::Client;
 
@@ -69,6 +69,7 @@ const VIGENCIA_DE_DMS: std::time::Duration = std::time::Duration::from_secs(7 * 
 #[tokio::main]
 async fn main() {
     dotenv().ok();
+    println!("Rust_Evaluador v{}", env!("CARGO_PKG_VERSION"));
 
     // Sin tiempo límite una conexión que se cae deja el proceso esperando para siempre (el 21/12 una corrida perdió horas
     // así). Con esto la petición falla y `pedir` la reintenta.
@@ -1707,8 +1708,17 @@ async fn evaluar_inventario_refacciones(
     Ok(())
 }
 
-/// Evalúa el cubo «Objetivos Autos» de un cliente. Por ahora solo tiene conectada la homologación (ver
-/// `objetivo_autos::homologacion`): Compañía y Sucursal llenas, y Tipo de venta solo Flotilla o Menudeo.
+/// Lo que distingue a Objetivos Autos de Objetivos Servicio; las reglas son las mismas (`objetivo_autos::reglas`).
+struct CuboDeObjetivos {
+    /// El nombre que usa el frontend para contar los cubos que se califican.
+    nombre: &'static str,
+    slug: &'static str,
+    indicador: &'static str,
+    /// (regla, motivo) del «No aplica» de Información duplicada.
+    duplicada: (&'static str, &'static str),
+    carpeta: &'static [&'static str; 2],
+}
+
 async fn evaluar_objetivo_autos(
     http: &Client,
     backend: Option<&SesionDelBackend>,
@@ -1716,226 +1726,196 @@ async fn evaluar_objetivo_autos(
     hoy: NaiveDate,
     fecha_esperada: NaiveDate,
 ) -> Result<(), String> {
+    let cubo = CuboDeObjetivos {
+        nombre: "Objetivos Autos",
+        slug: artus::SLUG_DEL_CUBO_DE_OBJETIVO_AUTOS,
+        indicador: artus::INDICADOR_DE_OBJETIVO_UDS,
+        duplicada: (objetivo_autos::informacion_duplicada::REGLA_TEXTO, objetivo_autos::informacion_duplicada::MOTIVO),
+        carpeta: &salida::CARPETA_DE_OBJETIVO_AUTOS,
+    };
+    evaluar_objetivos(http, backend, cliente, hoy, fecha_esperada, &cubo).await
+}
+
+async fn evaluar_objetivo_servicio(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> Result<(), String> {
+    let cubo = CuboDeObjetivos {
+        nombre: "Objetivos Servicio",
+        slug: artus::SLUG_DEL_CUBO_DE_OBJETIVO_SERVICIO,
+        indicador: artus::INDICADOR_DE_OBJETIVO_SERVICIO,
+        duplicada: (objetivo_servicios::informacion_duplicada::REGLA_TEXTO, objetivo_servicios::informacion_duplicada::MOTIVO),
+        carpeta: &salida::CARPETA_DE_OBJETIVO_SERVICIO,
+    };
+    evaluar_objetivos(http, backend, cliente, hoy, fecha_esperada, &cubo).await
+}
+
+/// Evalúa un cubo de Objetivos de un cliente: lee el periodo una vez con todas las dimensiones (BD temporal) y de ahí
+/// salen Información actualizada, Homologación, Nulls o *NA y Formato de datos (ver `objetivo_autos::reglas`).
+/// Información duplicada va como «No aplica».
+async fn evaluar_objetivos(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    cliente: &Credenciales,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+    objetivos: &CuboDeObjetivos,
+) -> Result<(), String> {
+    use objetivo_autos::reglas;
+
+    let CuboDeObjetivos { nombre, slug, indicador, duplicada, carpeta } = *objetivos;
     let inicio = std::time::Instant::now();
     artus::fijar_compania_del_cliente(&cliente.identificador);
     let token = cliente.iniciar_sesion(http).await?;
     let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
-    let cubos = artus::extraer_cubos(&catalogo);
-    if !cubos.iter().any(|cubo| cubo.slug == artus::SLUG_DEL_CUBO_DE_OBJETIVO_AUTOS) {
-        println!("  No tiene el cubo \"Objetivos Autos\"; no hay nada que evaluar ahí.");
+    if !artus::extraer_cubos(&catalogo).iter().any(|cubo| cubo.slug == slug) {
+        println!("  No tiene el cubo \"{nombre}\"; no hay nada que evaluar ahí.");
         return Ok(());
     }
-    println!("  Objetivos Autos:");
-    let Some(esquema) =
-        artus::esquema_del_cubo(http, &cliente.direccion_api, &token, artus::SLUG_DEL_CUBO_DE_OBJETIVO_AUTOS).await?
-    else {
-        return Err("el catálogo trae \"Objetivos Autos\" pero el esquema no responde con el cubo".into());
+    println!("  {nombre}:");
+    let Some(esquema) = artus::esquema_del_cubo(http, &cliente.direccion_api, &token, slug).await? else {
+        return Err(format!("el catálogo trae \"{nombre}\" pero el esquema no responde con el cubo"));
     };
     let dimension = esquema
         .dimension_de_servidor()
-        .ok_or("el cubo de Objetivos Autos no tiene una dimensión de servidor (servidor/company/servidores)")?
+        .ok_or_else(|| format!("el cubo de {nombre} no tiene una dimensión de servidor (servidor/company/servidores)"))?
         .to_string();
-    // Primero las dimensiones del cubo de ESTE cliente: `dimensiones_que_faltan` traduce «companias» a «compania» o
-    // «razon-social» con ellas; si no, usa las del cliente anterior (o ninguna en el primero).
+    // Antes que nada las dimensiones del cubo de ESTE cliente: `slug_en_cubo` traduce «companias» a «compania» o
+    // «razon-social» con ellas; si no, usa las del cliente anterior.
     artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
-    // Lo que el cliente no trae (p. ej. Tipo de venta) se ignora: no se lee ni se califica, y el examen se reescala a 10.
-    let presentes = objetivo_autos::homologacion::Presentes::del_cubo(&esquema.dimensiones);
-    let indicador = artus::INDICADOR_DE_OBJETIVO_UDS;
     if !esquema.indicadores.iter().any(|i| i == indicador) && !esquema.dimensiones.iter().any(|d| d == indicador) {
-        return Err(format!("al cubo de Objetivos Autos le falta el indicador \"{indicador}\""));
+        return Err(format!("al cubo de {nombre} le falta el indicador \"{indicador}\""));
     }
-    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
 
     let peticiones_al_inicio = red::peticiones();
     let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
-    let (desde_mes, hasta_mes) = calendario::periodo_evaluado(hoy);
+    let (desde, hasta) = calendario::periodo_evaluado(hoy);
 
-    // Todo lo que piden los criterios se lee una sola vez del mes; de esa lectura salen FechaFinOP, homologación,
-    // Nulls y Formato (el almacén se conserva hasta el final para que la base temporal siga existiendo).
-    let por_leer = objetivo_autos::nulos::dimensiones_a_revisar(&esquema.nombres_de_dimensiones, &dimension);
+    // Paso 1: la consulta del periodo con todas las dimensiones queda en la BD temporal y todos los criterios salen de ahí.
+    // El almacén se conserva hasta el final para que la base siga existiendo.
+    let por_leer = reglas::dimensiones_a_revisar(&esquema.nombres_de_dimensiones, &dimension);
     let _almacen = activar_lectura_unica_del_mes(
-        http,
-        cliente,
-        &token,
-        &esquema,
-        &dimension,
-        indicador,
-        &por_leer,
-        &objetivo_autos::homologacion::DIMENSIONES,
-        desde_mes,
-        hasta_mes,
-        "Objetivos Autos",
+        http, cliente, &token, &esquema, &dimension, indicador, &por_leer, &[], desde, hasta, nombre,
     )
     .await;
 
-    let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
-    if let Some(criterio) = criterio_del_diagrama(
-        http,
-        backend,
-        cliente,
-        &token,
-        "Objetivos Autos",
-        esquema.clave,
-        esquema.dimensiones.iter().any(|d| d == artus::DIMENSION_DE_FIN_DE_OP),
-        indicador,
-        &dimension,
-        &dms_de,
-        hoy,
-        fecha_esperada,
-    )
-    .await
-    {
-        criterios.push(criterio);
-    }
-    if !presentes.faltantes().is_empty() {
-        println!(
-            "  Homologación (Objetivos Autos): el cubo no trae {}; se ignora y el examen se hace con lo que sí trae.",
-            presentes.faltantes().join(", ")
-        );
-    }
-    let lectura_de_homologacion = if presentes.alguna() {
-        let _lectura = traza::paso("Criterio Homologación · lectura de Artus");
-        Some(
-            objetivo_autos::homologacion::filas(
-                http,
-                &cliente.direccion_api,
-                &token,
-                esquema.clave,
-                &dimension,
-                presentes,
-                calendario::inicio_del_periodo(hoy),
-                calendario::fin_del_periodo(hoy),
-            )
-            .await,
+    // Antes de calificar, la lectura ancha debe traer por servidor lo mismo que la de solo servidor.
+    if let Some(ancha) = lectura::leer_de_la_base(esquema.clave, &[dimension.as_str()], indicador, desde, hasta) {
+        let solo = lectura::leer_completa_multi(
+            http, &cliente.direccion_api, &token, esquema.clave, &[indicador], &[], &[dimension.as_str()], desde, hasta,
         )
-    } else {
-        None
-    };
-    match lectura_de_homologacion {
-        None => {}
-        Some(Ok((filas, completa))) => {
-            let _calculo = traza::paso("Criterio Homologación · cálculo");
-            let veredicto = objetivo_autos::homologacion::homologacion_con(&filas, &dms_de, presentes);
-            println!(
-                "  Homologación (Objetivos Autos, {} filas): {}",
-                filas.len(),
-                nota_o_sin_nota(veredicto.calificacion)
-            );
-            println!("  {}", veredicto.motivo);
-            for dms in &veredicto.dms {
-                println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.examen.as_ref().map(|e| e.calificacion)));
-                if let Some(examen) = &dms.examen {
-                    println!("      {}", examen.motivo);
-                }
-                for servidor in &dms.servidores {
-                    println!(
-                        "      - {}: {}",
-                        servidor.servidor,
-                        nota_o_sin_nota(servidor.examen.as_ref().map(|e| e.calificacion))
-                    );
-                }
-            }
-            let mut criterio = salida::criterio_de_homologacion_de_objetivo(&veredicto);
-            if !completa {
-                salida::marcar_lectura_incompleta(&mut criterio, "homologación");
-            }
-            criterios.push(criterio);
+        .await?;
+        let cortos = reglas::servidores_con_filas_perdidas(&solo.filas, &ancha.filas);
+        if ancha.completa && solo.completa && !cortos.is_empty() {
+            lectura::desactivar_base();
+            return Err(format!(
+                "la consulta de {nombre} con todas las dimensiones pierde filas en {}: alguna dimensión no tiene valor en ellas, así que no se califica",
+                cortos.join(", ")
+            ));
         }
-        Some(Err(error)) => println!("  Homologación (Objetivos Autos): {error}"),
     }
 
-    // Nulls o *NA y Formateo de datos default: leen las mismas dimensiones (todas las del cubo menos el servidor y las de
-    // tiempo), una sola vez, y las dos calificaciones se arman sobre esa lectura (ver objetivo_autos::nulos y
-    // objetivo_autos::formateo_default).
-    let peticiones_antes = red::peticiones();
-    let mut lectura_de_dimensiones = traza::paso("Criterio Nulls + Formato · lectura de Artus (una petición por dimensión)");
-    lectura_de_dimensiones.detalle(format!("{} dimensiones, periodo {desde_mes} → {hasta_mes}", por_leer.len()));
-    let mut dimensiones_completas = true;
-    let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
-    for (slug, nombre) in &por_leer {
-        match inventario_autos::nulos::leer_campo_con_indicador(
+    let mut lectura_de_dimensiones = traza::paso("Criterios · lectura de las dimensiones");
+    lectura_de_dimensiones.detalle(format!("{} dimensiones, periodo {desde} → {hasta}", por_leer.len()));
+    let mut completas = true;
+    let mut dimensiones: Vec<reglas::Dimension> = Vec::new();
+    for (slug_de_dimension, nombre_de_dimension) in &por_leer {
+        match reglas::leer_dimension(
             http,
             &cliente.direccion_api,
             &token,
             esquema.clave,
-            artus::INDICADOR_DE_OBJETIVO_UDS,
+            indicador,
             &dimension,
-            slug,
-            nombre,
-            desde_mes,
-            hasta_mes,
+            slug_de_dimension,
+            nombre_de_dimension,
+            desde,
+            hasta,
         )
         .await
         {
-            Ok((campo, completo)) => {
-                if !completo {
-                    dimensiones_completas = false;
-                }
-                campos.push(campo);
+            Ok((leida, completa)) => {
+                completas &= completa;
+                dimensiones.push(leida);
             }
             Err(error) => {
-                dimensiones_completas = false;
-                println!("  Nulls/Formateo (Objetivos Autos): no se pudo leer «{nombre}»: {error}");
+                completas = false;
+                println!("  {nombre}: no se pudo leer «{nombre_de_dimension}»: {error}");
             }
         }
     }
     lectura_de_dimensiones.fin();
-    println!(
-        "  Objetivos Autos › {} dimensiones leídas de {} ({} peticiones, desde {desde_mes}).",
-        campos.len(),
-        por_leer.len(),
-        red::peticiones() - peticiones_antes
-    );
 
-    let calculo_de_nulos = traza::paso("Criterio Nulls o *NA · cálculo");
-    let veredicto_nulos = objetivo_autos::nulos::nulos(&campos, &dms_de);
-    calculo_de_nulos.fin();
-    println!("  Nulls o *NA (Objetivos Autos): {:.2} / 10 · {}", Nota(veredicto_nulos.calificacion), veredicto_nulos.motivo);
-    for dms in &veredicto_nulos.dms {
-        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
-        for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
+    let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
+
+    // Información actualizada.
+    let mut posteriores = BTreeMap::new();
+    match dimensiones.iter().find(|d| d.slug == artus::DIMENSION_DE_FIN_DE_OP) {
+        Some(fin_de_op) => {
+            let mut filas = fin_de_op.campo.filas.clone();
+            // El día 1 el periodo es el mes que terminó, y su FechaFinOP ya no se mueve: la carga de hoy está en el mes
+            // nuevo, así que también se consulta.
+            if hoy.day() == 1 {
+                match reglas::leer_dimension(
+                    http,
+                    &cliente.direccion_api,
+                    &token,
+                    esquema.clave,
+                    indicador,
+                    &dimension,
+                    artus::DIMENSION_DE_FIN_DE_OP,
+                    "Fec_finOP",
+                    hoy,
+                    hoy,
+                )
+                .await
+                {
+                    Ok((del_mes_nuevo, _)) => filas.extend(del_mes_nuevo.campo.filas),
+                    Err(error) => println!("  Información actualizada ({nombre}): sin las cargas de hoy: {error}"),
+                }
+            }
+            posteriores = reglas::fechas_posteriores(&filas, hoy);
+            let mut criterio =
+                informacion_de_objetivos(http, backend, &cliente.identificador, nombre, &filas, &dms_de, hoy, fecha_esperada)
+                    .await;
+            if !completas {
+                salida::marcar_lectura_incompleta(&mut criterio, "FechaFinOP");
+            }
+            criterios.push(criterio);
+        }
+        None => {
+            let motivo = format!("el cubo de este cliente no trae FechaFinOP ({})", artus::DIMENSION_DE_FIN_DE_OP);
+            println!("  Información actualizada ({nombre}): {motivo}; sin nota.");
+            criterios.push(salida::criterio_no_aplica("Información actualizada", reglas::REGLA_DE_INFORMACION, &motivo));
         }
     }
-    let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
-    criterio_nulos.regla = objetivo_autos::nulos::REGLA_TEXTO.to_string();
-    if !dimensiones_completas {
-        salida::marcar_lectura_incompleta(&mut criterio_nulos, "nulls");
-    }
-    criterios.push(criterio_nulos);
 
-    let roles: BTreeMap<String, objetivo_autos::formateo_default::Rol> = por_leer
-        .iter()
-        .map(|(slug, nombre)| (nombre.clone(), objetivo_autos::formateo_default::rol_de(slug, nombre)))
-        .collect();
-    let calculo_de_formato = traza::paso("Criterio Formato de datos · cálculo");
-    let veredicto_formato = objetivo_autos::formateo_default::formateo(&campos, &roles, &dms_de);
-    calculo_de_formato.fin();
-    println!(
-        "  Formateo de datos (Objetivos Autos): {:.2} / 10 · {}",
-        Nota(veredicto_formato.calificacion), veredicto_formato.motivo
-    );
-    for dms in &veredicto_formato.dms {
-        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
-        for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
+    let mut homologacion = salida::criterio_de_nulls(&reglas::homologacion(nombre, &dimensiones, &dms_de));
+    homologacion.criterio = "Homologación".to_string();
+    homologacion.regla = reglas::REGLA_DE_HOMOLOGACION.to_string();
+    let mut nulos = salida::criterio_de_nulls(&reglas::nulos(nombre, &dimensiones, &dms_de));
+    nulos.regla = reglas::REGLA_DE_NULOS.to_string();
+    // Un cubo sin campos de fecha no tiene qué revisar en Formato: se declara «No aplica» en vez de calificarlo con 0.
+    let formato = if por_leer.iter().any(|(slug, nombre)| reglas::es_de_fecha(slug, nombre)) {
+        let mut formato = salida::criterio_de_formato(&reglas::formato(nombre, &dimensiones, &dms_de));
+        formato.regla = reglas::REGLA_DE_FORMATO.to_string();
+        formato
+    } else {
+        let motivo = "el cubo de este cliente no trae campos de fecha";
+        salida::criterio_no_aplica("Formato de datos", reglas::REGLA_DE_FORMATO, motivo)
+    };
+    for (mut criterio, lectura) in [(homologacion, "homologación"), (nulos, "nulls"), (formato, "formato de datos")] {
+        if !completas {
+            salida::marcar_lectura_incompleta(&mut criterio, lectura);
         }
+        criterios.push(criterio);
     }
-    let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
-    criterio_formato.criterio = "Formato de datos".to_string();
-    criterio_formato.regla = objetivo_autos::formateo_default::REGLA_TEXTO.to_string();
-    if !dimensiones_completas {
-        salida::marcar_lectura_incompleta(&mut criterio_formato, "formateo de datos");
-    }
-    criterios.push(criterio_formato);
 
-    // Información duplicada: el cubo no trae VIN ni Unidades Vendidas, así que no aplica (ver objetivo_autos::informacion_duplicada).
-    println!("  Información duplicada (Objetivos Autos): no aplica; {}.", objetivo_autos::informacion_duplicada::MOTIVO);
-    criterios.push(salida::criterio_no_aplica(
-        "Información duplicada",
-        objetivo_autos::informacion_duplicada::REGLA_TEXTO,
-        objetivo_autos::informacion_duplicada::MOTIVO,
-    ));
+    // Información duplicada: el cubo no trae VIN ni Unidades Vendidas, así que no aplica.
+    criterios.push(salida::criterio_no_aplica("Información duplicada", duplicada.0, duplicada.1));
 
     let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (servidor, dms) in &dms_de {
@@ -1945,16 +1925,32 @@ async fn evaluar_objetivo_autos(
     if agregados > 0 {
         println!("  Sin registros en el mes: {agregados} servidor(es) quedan sin nota en sus criterios (no cuentan en los promedios).");
     }
+    salida::promediar_por_servidor(&mut criterios);
+    reglas::explicar_lo_no_evaluado(&mut criterios, nombre, desde, hasta, &universo, &posteriores, completas);
 
-    // El nombre del cubo es el que usa el frontend para contar los cubos que se califican («Objetivos Autos», en plural).
+    for criterio in &criterios {
+        println!("  {} ({nombre}): {} · {}", criterio.criterio, nota_o_sin_nota(criterio.calificacion), criterio.motivo);
+        for dms in &criterio.dms {
+            println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.calificacion));
+            for servidor in &dms.servidores {
+                println!(
+                    "      - {}: {} · {}",
+                    servidor.servidor,
+                    nota_o_sin_nota(servidor.calificacion),
+                    servidor.nota.as_deref().unwrap_or("sin registros en el periodo")
+                );
+            }
+        }
+    }
+
     lectura::desactivar_base();
-    let cubo = salida::cubo("Objetivos Autos", hoy, fecha_esperada, criterios);
+    let cubo = salida::cubo(nombre, hoy, fecha_esperada, criterios);
     let archivo = salida::ArchivoDelCliente {
         cliente: cliente.identificador.clone(),
         tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
         cubo,
     };
-    let ruta_del_archivo = salida::guardar_en(&salida::CARPETA_DE_OBJETIVO_AUTOS, &cliente.identificador, &archivo)?;
+    let ruta_del_archivo = salida::guardar_en(carpeta, &cliente.identificador, &archivo)?;
     println!(
         "  Archivo guardado: {} ({} peticiones)",
         ruta_del_archivo.display(),
@@ -1962,6 +1958,66 @@ async fn evaluar_objetivo_autos(
     );
     enviar_al_backend(http, backend, &archivo).await;
     Ok(())
+}
+
+/// «Información actualizada» de un cubo de Objetivos: la FechaFinOP de cada servidor (hoy = 10; día hábil anterior = 10
+/// solo si corre antes de medianoche). `filas` son las de la dimensión `fec-finop`.
+#[allow(clippy::too_many_arguments)]
+async fn informacion_de_objetivos(
+    http: &Client,
+    backend: Option<&SesionDelBackend>,
+    identificador: &str,
+    nombre_del_cubo: &str,
+    filas: &[inventario_autos::nulos::FilaDeCampo],
+    dms_de: &BTreeMap<String, String>,
+    hoy: NaiveDate,
+    fecha_esperada: NaiveDate,
+) -> CriterioDelArchivo {
+    use inventario_autos::informacion_actualizada::{
+        FilaDeInventario, Ruta, SinInformacion, informacion_actualizada, observar,
+    };
+
+    let de_fecha = |fecha: &str, servidor: &str| FilaDeInventario {
+        servidor: servidor.to_string(),
+        sucursal: None,
+        fecha: fecha.to_string(),
+        unidades: 1.0,
+    };
+    let servidor_de = |fila: &inventario_autos::nulos::FilaDeCampo| {
+        fila.servidor.clone().unwrap_or_else(|| "(sin servidor)".to_string())
+    };
+    // Todos los servidores de la consulta, tengan o no una fecha válida.
+    let marcas: Vec<FilaDeInventario> =
+        filas.iter().map(|fila| de_fecha(&calendario::formato_iso(hoy), &servidor_de(fila))).collect();
+    // Las posteriores a hoy (cierres de mes, cargas a futuro) no cuentan.
+    let fechadas: Vec<FilaDeInventario> = filas
+        .iter()
+        .filter_map(|fila| {
+            let valor = fila.valor.as_deref()?;
+            calendario::leer_fecha(valor).filter(|fecha| *fecha <= hoy)?;
+            Some(de_fecha(valor, &servidor_de(fila)))
+        })
+        .collect();
+    let observados = observar(&fechadas, dms_de);
+    let con_dato: BTreeSet<String> = observados.iter().map(|s| s.servidor.clone()).collect();
+    let sin_dato: Vec<SinInformacion> = observar(&marcas, dms_de)
+        .into_iter()
+        .filter(|s| !con_dato.contains(&s.servidor))
+        .map(|s| SinInformacion { servidor: s.servidor, dms: s.dms })
+        .collect();
+
+    let servidores: Vec<&str> = observados.iter().map(|s| s.servidor.as_str()).collect();
+    let programacion = if servidores.is_empty() {
+        BTreeMap::new()
+    } else {
+        programacion_de_medianoche(http, backend, identificador, &servidores).await
+    };
+
+    let _calculo = traza::paso("Criterio Información actualizada · cálculo");
+    let veredicto =
+        informacion_actualizada(&observados, &sin_dato, fecha_esperada, hoy, &programacion, |_, _| Ruta::FechaFinOp);
+    println!("  Información actualizada ({nombre_del_cubo}): {} servidores con FechaFinOP.", observados.len());
+    salida::criterio_de_informacion_de_objetivo(&veredicto)
 }
 
 /// Una sola lectura del mes a Artus con todas las dimensiones que usan los criterios del cubo (servidor, las de
@@ -2024,211 +2080,6 @@ async fn activar_lectura_unica_del_mes(
         Err(error) => println!("  Aviso: falló la lectura única del mes ({error}); cada criterio consulta a Artus."),
     }
     Some(almacen)
-}
-
-/// «Información actualizada» de **Objetivos Autos y Objetivos Servicio**, con la regla del diagrama por DMS. SIA, QUITER e
-/// INTEGRAL, y los cubos sin `fec-finop`, se miden con la Fecha Entrada Inventario del cubo Inventario Autos (ruta B); los
-/// demás con la FechaFinOP del propio cubo (ruta A: hoy, o el día hábil anterior si el servidor corre antes de medianoche).
-/// El día hábil anterior es el del calendario. Un servidor sin la fecha de su ruta queda «SIN DATO», sin nota.
-#[allow(clippy::too_many_arguments)]
-async fn criterio_del_diagrama(
-    http: &Client,
-    backend: Option<&SesionDelBackend>,
-    cliente: &Credenciales,
-    token: &str,
-    nombre_del_cubo: &str,
-    clave_del_cubo: i64,
-    tiene_fin_op: bool,
-    indicador: &str,
-    dimension_de_servidor: &str,
-    dms_de: &BTreeMap<String, String>,
-    hoy: NaiveDate,
-    fecha_esperada: NaiveDate,
-) -> Option<CriterioDelArchivo> {
-    use inventario_autos::informacion_actualizada::{
-        FilaDeInventario, Ruta, SinInformacion, informacion_actualizada, observar, ruta_del_servidor,
-    };
-
-    let peticiones_antes = red::peticiones();
-    let lectura_de_fin_op = traza::paso("Criterio Información actualizada · lectura de Artus");
-    // Sin `fec-finop` solo se leen los servidores del cubo: su fecha sale del inventario.
-    let filas_del_cubo: Result<Vec<FilaDeInventario>, String> = if tiene_fin_op {
-        informacion_fin_op::leer(http, &cliente.direccion_api, token, clave_del_cubo, indicador, dimension_de_servidor, hoy)
-            .await
-            .map(|(filas, completa)| {
-                avisar_si_incompleta("FechaFinOP", completa);
-                filas
-                    .into_iter()
-                    .map(|fila| FilaDeInventario { servidor: fila.servidor, sucursal: None, fecha: fila.fecha, unidades: 1.0 })
-                    .collect()
-            })
-    } else {
-        lectura::leer_completa_con_indicador(
-            http,
-            &cliente.direccion_api,
-            token,
-            clave_del_cubo,
-            indicador,
-            &[dimension_de_servidor],
-            calendario::inicio_de_la_revision(hoy),
-            hoy,
-        )
-        .await
-        .map(|lectura| {
-            lectura
-                .filas
-                .iter()
-                .filter_map(|fila| {
-                    Some(FilaDeInventario {
-                        servidor: fila.valores.first()?.clone()?,
-                        sucursal: None,
-                        // Solo para que el servidor aparezca; sin `fec-finop` nunca se califica con esta fecha.
-                        fecha: calendario::formato_iso(hoy),
-                        unidades: 1.0,
-                    })
-                })
-                .collect()
-        })
-    };
-    let filas_del_cubo = match filas_del_cubo {
-        Ok(filas) => filas,
-        Err(error) => {
-            println!("  Información actualizada ({nombre_del_cubo}): no se pudo leer: {error}");
-            return None;
-        }
-    };
-    // Todos los servidores que trae el cubo, tengan o no una fecha válida.
-    let todos: Vec<SinInformacion> = {
-        let marcas: Vec<FilaDeInventario> = filas_del_cubo
-            .iter()
-            .map(|fila| FilaDeInventario { fecha: calendario::formato_iso(hoy), ..fila.clone() })
-            .collect();
-        observar(&marcas, dms_de).into_iter().map(|s| SinInformacion { servidor: s.servidor, dms: s.dms }).collect()
-    };
-    let ruta_por_dms = |dms: &str| ruta_del_servidor(dms, tiene_fin_op, None);
-    let por_inventario: BTreeSet<String> = todos
-        .iter()
-        .filter(|s| ruta_por_dms(&s.dms) == Ruta::FechaEntradaInv)
-        .map(|s| backend::normalizar(&s.servidor))
-        .collect();
-
-    // Ruta A: las FechaFinOP hasta hoy; las posteriores (cierres de mes) no cuentan.
-    let de_fin_op: Vec<FilaDeInventario> = filas_del_cubo
-        .iter()
-        .filter(|fila| {
-            !por_inventario.contains(&backend::normalizar(&fila.servidor))
-                && calendario::leer_fecha(&fila.fecha).is_some_and(|fecha| fecha <= hoy)
-        })
-        .cloned()
-        .collect();
-    let mut observados = if tiene_fin_op { observar(&de_fin_op, dms_de) } else { Vec::new() };
-
-    // Ruta B: las fechas de inventario solo se piden si hay servidores que las usan.
-    if !por_inventario.is_empty() {
-        match entradas_de_inventario(http, cliente, token, hoy).await {
-            Ok(filas) => {
-                // El nombre se toma como lo escribe este cubo, no como lo escribe el de inventario.
-                let nombres: BTreeMap<String, &str> =
-                    todos.iter().map(|s| (backend::normalizar(&s.servidor), s.servidor.as_str())).collect();
-                let propias: Vec<FilaDeInventario> = filas
-                    .into_iter()
-                    .filter_map(|mut fila| {
-                        let clave = backend::normalizar(&fila.servidor);
-                        if !por_inventario.contains(&clave) {
-                            return None;
-                        }
-                        fila.servidor = nombres.get(&clave)?.to_string();
-                        Some(fila)
-                    })
-                    .collect();
-                observados.extend(observar(&propias, dms_de));
-            }
-            Err(error) => {
-                println!("  Información actualizada ({nombre_del_cubo}): sin Fecha Entrada Inventario: {error}");
-                return None;
-            }
-        }
-    }
-    lectura_de_fin_op.fin();
-    let con_dato: BTreeSet<String> = observados.iter().map(|s| s.servidor.clone()).collect();
-    let sin_dato: Vec<SinInformacion> = todos.into_iter().filter(|s| !con_dato.contains(&s.servidor)).collect();
-
-    let con_fin_op: Vec<&str> = observados
-        .iter()
-        .filter(|s| !por_inventario.contains(&backend::normalizar(&s.servidor)))
-        .map(|s| s.servidor.as_str())
-        .collect();
-    let programacion = if con_fin_op.is_empty() {
-        BTreeMap::new()
-    } else {
-        programacion_de_medianoche(http, backend, &cliente.identificador, &con_fin_op).await
-    };
-
-    let _calculo_de_fin_op = traza::paso("Criterio Información actualizada · cálculo");
-    let mut veredicto =
-        informacion_actualizada(&observados, &sin_dato, fecha_esperada, hoy, &programacion, |servidor, _| {
-            if por_inventario.contains(&backend::normalizar(servidor)) { Ruta::FechaEntradaInv } else { Ruta::FechaFinOp }
-        });
-    for servidor in veredicto.dms.iter_mut().flat_map(|dms| dms.servidores.iter_mut()) {
-        if servidor.calificacion.is_none() {
-            servidor.nota = Some(format!("SIN DATO: no tiene {} que evaluar; no se califica.", servidor.ruta.campo()));
-        }
-    }
-    veredicto.motivo =
-        veredicto.motivo.replace("sin movimientos en el mes en curso no se califican", "SIN DATO no se califican");
-    println!(
-        "  Información actualizada ({nombre_del_cubo}, {} peticiones): {} · {}",
-        red::peticiones() - peticiones_antes,
-        Nota(veredicto.calificacion),
-        veredicto.motivo
-    );
-    println!("    | Servidor | DMS | Campo usado | Fecha evaluada | Resultado | Regla aplicada |");
-    for dms in &veredicto.dms {
-        for servidor in &dms.servidores {
-            let resultado = match (servidor.ruta, servidor.calificacion) {
-                (_, None) => "SIN DATO".to_string(),
-                (Ruta::FechaEntradaInv, Some(nota)) => format!("OK = {nota:.0}"),
-                (Ruta::FechaFinOp, Some(nota)) if nota >= 10.0 => "OK".to_string(),
-                (Ruta::FechaFinOp, Some(_)) => "MAL".to_string(),
-            };
-            println!(
-                "    | {} | {} | {} | {} | {resultado} | {} |",
-                servidor.servidor,
-                dms.dms,
-                servidor.ruta.campo(),
-                servidor.ultimo_dia.map(calendario::formato_dia).unwrap_or_else(|| "-".to_string()),
-                servidor.escalon.map(|escalon| escalon.descripcion_corta()).unwrap_or("-"),
-            );
-        }
-    }
-    Some(salida::criterio_de_informacion_por_diagrama(&veredicto))
-}
-
-/// Las filas de Fecha Entrada Inventario del cubo «Inventario Autos» del cliente (existencia distinta de 0).
-async fn entradas_de_inventario(
-    http: &Client,
-    cliente: &Credenciales,
-    token: &str,
-    hoy: NaiveDate,
-) -> Result<Vec<inventario_autos::informacion_actualizada::FilaDeInventario>, String> {
-    let esquema = artus::esquema_del_cubo(http, &cliente.direccion_api, token, artus::SLUG_DEL_CUBO_DE_INVENTARIO)
-        .await?
-        .ok_or("el cliente no tiene el cubo \"Inventario Autos\"")?;
-    let dimension = esquema.dimension_de_servidor().ok_or("el cubo de inventario no tiene dimensión de servidor")?.to_string();
-    if !esquema.dimensiones.iter().any(|d| d == artus::DIMENSION_DE_ENTRADA_DE_INVENTARIO) {
-        return Err(format!("el cubo de inventario no trae {}", artus::DIMENSION_DE_ENTRADA_DE_INVENTARIO));
-    }
-    leer_filas_de_inventario(
-        http,
-        cliente,
-        token,
-        esquema.clave,
-        &dimension,
-        artus::DIMENSION_DE_ENTRADA_DE_INVENTARIO,
-        false,
-        hoy,
-    )
-    .await
 }
 
 /// «Información actualizada» de un cubo de Objetivos o de Lealtad Predictivo: la FechaFinOP (`fec-finop`) de cada servidor
@@ -2295,255 +2146,6 @@ async fn criterio_de_fin_op(
         salida::marcar_lectura_incompleta(&mut criterio, "FechaFinOP");
     }
     Some(criterio)
-}
-
-/// Evalúa el cubo «Objetivos Servicio» de un cliente: Información actualizada (FechaFinOP de hoy), Homologación
-/// (Compañía y Sucursal llenas), Nulls o *NA y Formato de datos sobre todas las dimensiones de texto, e Información
-/// duplicada como «No aplica» (ver `objetivo_servicios`).
-async fn evaluar_objetivo_servicio(
-    http: &Client,
-    backend: Option<&SesionDelBackend>,
-    cliente: &Credenciales,
-    hoy: NaiveDate,
-    fecha_esperada: NaiveDate,
-) -> Result<(), String> {
-    let inicio = std::time::Instant::now();
-    artus::fijar_compania_del_cliente(&cliente.identificador);
-    let token = cliente.iniciar_sesion(http).await?;
-    let catalogo = artus::catalogo(http, &cliente.direccion_api, &token).await?;
-    let cubos = artus::extraer_cubos(&catalogo);
-    if !cubos.iter().any(|cubo| cubo.slug == artus::SLUG_DEL_CUBO_DE_OBJETIVO_SERVICIO) {
-        println!("  No tiene el cubo \"Objetivos Servicio\"; no hay nada que evaluar ahí.");
-        return Ok(());
-    }
-    println!("  Objetivos Servicio:");
-    let Some(esquema) =
-        artus::esquema_del_cubo(http, &cliente.direccion_api, &token, artus::SLUG_DEL_CUBO_DE_OBJETIVO_SERVICIO).await?
-    else {
-        return Err("el catálogo trae \"Objetivos Servicio\" pero el esquema no responde con el cubo".into());
-    };
-    let dimension = esquema
-        .dimension_de_servidor()
-        .ok_or("el cubo de Objetivos Servicio no tiene una dimensión de servidor (servidor/company/servidores)")?
-        .to_string();
-    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
-    // Lo que el cliente no trae (p. ej. Sucursal) se ignora: no se lee ni se califica, y el examen vale los 10 puntos.
-    let presentes = objetivo_servicios::homologacion::Presentes::del_cubo(&esquema.dimensiones);
-    if !presentes.faltantes().is_empty() {
-        println!("  Homologación (Objetivos Servicio): el cubo no trae {}; se ignora y el examen se hace con lo que sí trae.", presentes.faltantes().join(", "));
-    }
-    let indicador = artus::INDICADOR_DE_OBJETIVO_SERVICIO;
-    if !esquema.indicadores.iter().any(|i| i == indicador) && !esquema.dimensiones.iter().any(|d| d == indicador) {
-        return Err(format!("al cubo de Objetivos Servicio le falta el indicador \"{indicador}\""));
-    }
-    artus::fijar_dimensiones_del_cubo(&esquema.nombres_de_dimensiones);
-
-    let peticiones_al_inicio = red::peticiones();
-    let dms_de = dms_de_cada_servidor(http, backend, &cliente.identificador).await;
-    let (desde_mes, hasta_mes) = calendario::periodo_evaluado(hoy);
-
-    // Todo lo que piden los criterios se lee una sola vez del mes; de esa lectura salen FechaFinOP, homologación,
-    // Nulls y Formato (el almacén se conserva hasta el final para que la base temporal siga existiendo).
-    let por_leer = objetivo_servicios::nulos::dimensiones_a_revisar(&esquema.nombres_de_dimensiones, &dimension);
-    let _almacen = activar_lectura_unica_del_mes(
-        http,
-        cliente,
-        &token,
-        &esquema,
-        &dimension,
-        artus::INDICADOR_DE_OBJETIVO_SERVICIO,
-        &por_leer,
-        &objetivo_servicios::homologacion::DIMENSIONES,
-        desde_mes,
-        hasta_mes,
-        "Objetivos Servicio",
-    )
-    .await;
-
-    let mut criterios: Vec<CriterioDelArchivo> = Vec::new();
-    if let Some(criterio) = criterio_del_diagrama(
-        http,
-        backend,
-        cliente,
-        &token,
-        "Objetivos Servicio",
-        esquema.clave,
-        esquema.dimensiones.iter().any(|d| d == artus::DIMENSION_DE_FIN_DE_OP),
-        indicador,
-        &dimension,
-        &dms_de,
-        hoy,
-        fecha_esperada,
-    )
-    .await
-    {
-        criterios.push(criterio);
-    }
-    let lectura_de_homologacion = {
-        let _lectura = traza::paso("Criterio Homologación · lectura de Artus");
-        objetivo_servicios::homologacion::filas(
-            http,
-            &cliente.direccion_api,
-            &token,
-            esquema.clave,
-            &dimension,
-            presentes,
-            desde_mes,
-            hasta_mes,
-        )
-        .await
-    };
-    match lectura_de_homologacion {
-        Ok((filas, completa)) => {
-            let _calculo = traza::paso("Criterio Homologación · cálculo");
-            let veredicto = objetivo_servicios::homologacion::homologacion_de("Objetivos Servicio", &filas, &dms_de, presentes);
-            println!(
-                "  Homologación (Objetivos Servicio, {} filas): {}",
-                filas.len(),
-                nota_o_sin_nota(veredicto.calificacion)
-            );
-            println!("  {}", veredicto.motivo);
-            for dms in &veredicto.dms {
-                println!("    DMS {} · {}", dms.dms, nota_o_sin_nota(dms.examen.as_ref().map(|e| e.calificacion)));
-                if let Some(examen) = &dms.examen {
-                    println!("      {}", examen.motivo);
-                }
-                for servidor in &dms.servidores {
-                    println!(
-                        "      - {}: {}",
-                        servidor.servidor,
-                        nota_o_sin_nota(servidor.examen.as_ref().map(|e| e.calificacion))
-                    );
-                }
-            }
-            let mut criterio = salida::criterio_de_homologacion_de_objetivo(&veredicto);
-            criterio.regla = objetivo_servicios::homologacion::REGLA_TEXTO.to_string();
-            if !completa {
-                salida::marcar_lectura_incompleta(&mut criterio, "homologación");
-            }
-            criterios.push(criterio);
-        }
-        Err(error) => println!("  Homologación (Objetivos Servicio): {error}"),
-    }
-
-    // Nulls o *NA y Formateo de datos default: leen las mismas dimensiones (todas las del cubo menos el servidor y las de
-    // tiempo), una sola vez, y las dos calificaciones se arman sobre esa lectura (ver objetivo_servicios::nulos y
-    // objetivo_servicios::formateo_default).
-    let peticiones_antes = red::peticiones();
-    let mut lectura_de_dimensiones = traza::paso("Criterio Nulls + Formato · lectura de Artus (una petición por dimensión)");
-    lectura_de_dimensiones.detalle(format!("{} dimensiones, periodo {desde_mes} → {hasta_mes}", por_leer.len()));
-    let mut dimensiones_completas = true;
-    let mut campos: Vec<inventario_autos::nulos::CampoAdicional> = Vec::new();
-    for (slug, nombre) in &por_leer {
-        match inventario_autos::nulos::leer_campo_con_indicador(
-            http,
-            &cliente.direccion_api,
-            &token,
-            esquema.clave,
-            artus::INDICADOR_DE_OBJETIVO_SERVICIO,
-            &dimension,
-            slug,
-            nombre,
-            desde_mes,
-            hasta_mes,
-        )
-        .await
-        {
-            Ok((campo, completo)) => {
-                if !completo {
-                    dimensiones_completas = false;
-                }
-                campos.push(campo);
-            }
-            Err(error) => {
-                dimensiones_completas = false;
-                println!("  Nulls/Formateo (Objetivos Servicio): no se pudo leer «{nombre}»: {error}");
-            }
-        }
-    }
-    lectura_de_dimensiones.fin();
-    println!(
-        "  Objetivos Servicio › {} dimensiones leídas de {} ({} peticiones, desde {desde_mes}).",
-        campos.len(),
-        por_leer.len(),
-        red::peticiones() - peticiones_antes
-    );
-
-    let calculo_de_nulos = traza::paso("Criterio Nulls o *NA · cálculo");
-    let veredicto_nulos = objetivo_servicios::nulos::nulos(&campos, &dms_de);
-    calculo_de_nulos.fin();
-    println!("  Nulls o *NA (Objetivos Servicio): {:.2} / 10 · {}", Nota(veredicto_nulos.calificacion), veredicto_nulos.motivo);
-    for dms in &veredicto_nulos.dms {
-        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
-        for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
-        }
-    }
-    let mut criterio_nulos = salida::criterio_de_nulls(&veredicto_nulos);
-    criterio_nulos.regla = objetivo_servicios::nulos::REGLA_TEXTO.to_string();
-    if !dimensiones_completas {
-        salida::marcar_lectura_incompleta(&mut criterio_nulos, "nulls");
-    }
-    criterios.push(criterio_nulos);
-
-    let roles: BTreeMap<String, objetivo_servicios::formateo_default::Rol> = por_leer
-        .iter()
-        .map(|(slug, nombre)| (nombre.clone(), objetivo_servicios::formateo_default::rol_de(slug, nombre)))
-        .collect();
-    let calculo_de_formato = traza::paso("Criterio Formato de datos · cálculo");
-    let veredicto_formato = objetivo_servicios::formateo_default::formateo(&campos, &roles, &dms_de);
-    calculo_de_formato.fin();
-    println!(
-        "  Formateo de datos (Objetivos Servicio): {:.2} / 10 · {}",
-        Nota(veredicto_formato.calificacion), veredicto_formato.motivo
-    );
-    for dms in &veredicto_formato.dms {
-        println!("    DMS {} · {:.2}", dms.dms, Nota(dms.calificacion));
-        for servidor in &dms.servidores {
-            println!("      - {}: {:.2} · {}", servidor.servidor, Nota(servidor.calificacion), servidor.nota);
-        }
-    }
-    let mut criterio_formato = salida::criterio_de_nulls(&veredicto_formato);
-    criterio_formato.criterio = "Formato de datos".to_string();
-    criterio_formato.regla = objetivo_servicios::formateo_default::REGLA_TEXTO.to_string();
-    if !dimensiones_completas {
-        salida::marcar_lectura_incompleta(&mut criterio_formato, "formateo de datos");
-    }
-    criterios.push(criterio_formato);
-
-    // Información duplicada: el cubo no trae VIN ni Unidades Vendidas, así que no aplica (ver objetivo_servicios::informacion_duplicada).
-    println!("  Información duplicada (Objetivos Servicio): no aplica; {}.", objetivo_servicios::informacion_duplicada::MOTIVO);
-    criterios.push(salida::criterio_no_aplica(
-        "Información duplicada",
-        objetivo_servicios::informacion_duplicada::REGLA_TEXTO,
-        objetivo_servicios::informacion_duplicada::MOTIVO,
-    ));
-
-    let mut universo: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (servidor, dms) in &dms_de {
-        universo.entry(dms.clone()).or_default().push(servidor.clone());
-    }
-    let agregados = salida::completar_servidores_sin_registros(&mut criterios, &universo);
-    if agregados > 0 {
-        println!("  Sin registros en el mes: {agregados} servidor(es) quedan sin nota en sus criterios (no cuentan en los promedios).");
-    }
-
-    // El nombre del cubo es el que usa el frontend para contar los cubos que se califican («Objetivos Servicio»).
-    lectura::desactivar_base();
-    let cubo = salida::cubo("Objetivos Servicio", hoy, fecha_esperada, criterios);
-    let archivo = salida::ArchivoDelCliente {
-        cliente: cliente.identificador.clone(),
-        tiempo_de_evaluacion: salida::formato_de_tiempo(inicio.elapsed()),
-        cubo,
-    };
-    let ruta_del_archivo = salida::guardar_en(&salida::CARPETA_DE_OBJETIVO_SERVICIO, &cliente.identificador, &archivo)?;
-    println!(
-        "  Archivo guardado: {} ({} peticiones)",
-        ruta_del_archivo.display(),
-        red::peticiones() - peticiones_al_inicio
-    );
-    enviar_al_backend(http, backend, &archivo).await;
-    Ok(())
 }
 
 /// Evalúa el cubo «Lealtad Predictivo» de un cliente: Homologación (Compañía y Sucursal llenas), Nulls o *NA (Compañía,

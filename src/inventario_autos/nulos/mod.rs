@@ -186,7 +186,7 @@ pub fn nulos_de(
 
 /// Igual que [`nulos_de`], pero con la regla de qué valor falla: `problema_de(nombre del campo, valor)` devuelve el valor
 /// que incumple o `None` si cumple. `textos` son las frases de las notas: (lo que falla, lo que no tiene el que cumple).
-/// Objetivos Autos la usa para su Formateo de datos (todo o nada por servidor).
+/// Objetivos la usa para su Homologación (todo o nada por servidor).
 pub fn nulos_de_con_regla(
     filas: &[Vec<Option<String>>],
     dimensiones: &[(&str, &str)],
@@ -258,7 +258,8 @@ pub fn nulos_de_con_regla(
                 .iter()
                 .filter_map(|fila| {
                     let valor = problema_de(&campo.nombre, fila.valor.as_deref())?;
-                    Some(Hallazgo { valor, contexto: String::new(), unidades: Some(fila.unidades) })
+                    let unidades = (fila.unidades.abs() > 1e-9).then_some(fila.unidades);
+                    Some(Hallazgo { valor, contexto: String::new(), unidades })
                 })
                 .collect();
             items.push(ItemDeHomologacion::desde_problemas(&campo.nombre, &problemas, del_servidor.len() as i64));

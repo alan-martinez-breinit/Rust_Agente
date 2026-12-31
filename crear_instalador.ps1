@@ -3,6 +3,9 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
+# El instalador se llama Rust_Evaluador_v<version>.exe, con la version de Cargo.toml.
+$version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+
 # Con la biblioteca de C dentro del .exe: no hay que instalar nada en el equipo destino.
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
 cargo build --release
@@ -13,7 +16,7 @@ Remove-Item Env:RUSTFLAGS
 
 $portable = 'dist\RustAgente_Portable'
 New-Item -ItemType Directory -Force $portable | Out-Null
-Copy-Item instalador\target\release\instalar_agente.exe "$portable\Instalar_RustAgente.exe" -Force
+Copy-Item instalador\target\release\instalar_agente.exe "$portable\Rust_Evaluador_v$version.exe" -Force
 Copy-Item instalador\LEEME.txt $portable -Force
 if (Test-Path .env) {
     Copy-Item .env $portable -Force

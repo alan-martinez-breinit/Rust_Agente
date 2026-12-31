@@ -93,7 +93,8 @@ fn del_servidor(cubo: &str, criterio: &str, servidor: &ServidorDelArchivo) -> (V
     let actualizada = criterio == INFORMACION_ACTUALIZADA;
     if servidor.sin_registros == Some(true) {
         let linea = if actualizada { SIN_INFORMACION_EN_LA_VENTANA } else { SIN_REGISTROS_DEL_MES };
-        return (vec![linea.to_string()], String::new());
+        // Si la nota ya dice por qué (Objetivos), se repite esa en vez de la frase general.
+        return (vec![servidor.nota.clone().unwrap_or_else(|| linea.to_string())], String::new());
     }
 
     // Información actualizada: la nota ya dice la fecha y la regla que se le aplicó; sin ella, al menos la fecha.

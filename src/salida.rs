@@ -318,6 +318,22 @@ mod pruebas {
 
     use super::*;
 
+    #[test]
+    fn el_criterio_promedia_servidores_y_no_dms() {
+        // DMS X: 10, 10 y 10. DMS Y: 5. Por DMS sería 7.5; por servidor, 35 / 4 = 8.75. El que no tiene nota no cuenta.
+        let dms = |nombre: &str, notas: &[Option<f64>]| DmsDelArchivo {
+            dms: nombre.to_string(),
+            calificacion: None,
+            servidores: notas.iter().map(|nota| ServidorDelArchivo::con_nota("s", *nota)).collect(),
+        };
+        let mut criterios = vec![criterio_no_aplica("Homologación", "r", "m")];
+        promediar_por_servidor(&mut criterios);
+        assert_eq!(criterios[0].calificacion, None);
+        criterios[0].dms = vec![dms("X", &[Some(10.0), Some(10.0), Some(10.0), None]), dms("Y", &[Some(5.0)])];
+        promediar_por_servidor(&mut criterios);
+        assert_eq!(criterios[0].calificacion, Some(8.75));
+    }
+
     fn servidor(nombre: &str, calificacion: f64) -> ServidorDelArchivo {
         ServidorDelArchivo::basico(nombre, calificacion)
     }
@@ -840,19 +856,35 @@ pub fn criterio_de_informacion_de_inventario(
     }
 }
 
-const REGLA_DEL_DIAGRAMA: &str = "Cada servidor usa la ruta de su DMS. SIA, QUITER e INTEGRAL van por Fecha Entrada Inventario (del cubo Inventario Autos); los demás van por FechaFinOP si el cubo la trae, y por Fecha Entrada Inventario si no. Con FechaFinOP: 10 si es hoy; si es el día hábil anterior, 10 si el servidor corre antes de medianoche y 5 si corre después o no hay dato; cualquier otra fecha, 5. Con Fecha Entrada Inventario (fecha máxima por servidor): 10 si es el día hábil anterior o después; 9 si está dentro de los últimos 7 días hábiles; 8 si es del mes en curso; 7 si es del mes anterior; 5 en otro caso. El día hábil anterior es el del calendario. Un servidor sin la fecha de su ruta queda SIN DATO y no se califica. El DMS y el cubo promedian.";
-
-/// «Información actualizada» de Objetivos Autos y Objetivos Servicio: la regla del diagrama por DMS, con su texto. Sin ningún servidor calificado queda sin nota.
-pub fn criterio_de_informacion_por_diagrama(
+/// «Información actualizada» de Objetivos Autos y Objetivos Servicio (FechaFinOP), con su texto. Sin ningún servidor
+/// calificado queda sin nota.
+pub fn criterio_de_informacion_de_objetivo(
     veredicto: &crate::inventario_autos::informacion_actualizada::Veredicto,
 ) -> CriterioDelArchivo {
     let mut criterio = criterio_de_informacion_de_inventario(veredicto);
-    criterio.regla = REGLA_DEL_DIAGRAMA.to_string();
+    criterio.regla = crate::objetivo_autos::reglas::REGLA_DE_INFORMACION.to_string();
+    let motivo = criterio.motivo.replace(" El DMS y el cubo promedian.", "");
+    // A los que no se califican los nombra, con su porqué, `reglas::explicar_lo_no_evaluado`.
+    criterio.motivo = match motivo.find(" servidor(es) sin movimientos") {
+        Some(hasta) => motivo[..motivo[..hasta].rfind('.').map_or(0, |punto| punto + 1)].to_string(),
+        None => motivo,
+    };
     if veredicto.dms.iter().all(|dms| dms.calificacion.is_none()) {
         criterio.calificacion = None;
-        criterio.motivo = "Sin servidores con filas en el mes en curso: no hay fechas que evaluar.".to_string();
     }
     criterio
+}
+
+/// La calificación de cada criterio es la suma de las notas de todos sus servidores entre cuántos se calificaron (no el
+/// promedio de los DMS). Cada DMS sigue siendo el promedio de sus servidores. Un criterio sin servidores con nota no
+/// cambia.
+pub fn promediar_por_servidor(criterios: &mut [CriterioDelArchivo]) {
+    for criterio in criterios.iter_mut() {
+        let notas = criterio.dms.iter().flat_map(|dms| dms.servidores.iter().map(|servidor| servidor.calificacion));
+        if let Some(promedio) = promedio_de_notas(notas) {
+            criterio.calificacion = Some(promedio);
+        }
+    }
 }
 
 /// Criterio «Información actualizada» de Inventario Refacciones: el peor de los tres campos de fecha de cada servidor,
@@ -918,8 +950,8 @@ pub fn criterio_de_informacion_de_fin_op(veredicto: &crate::informacion_fin_op::
     }
 }
 
-/// Criterio «Homologación» de Objetivos Autos: examen por DMS (2.1 Compañía y Sucursal, 2.2 Tipo de venta). La nota de
-/// cada servidor dice cómo le fue en sus propias filas.
+/// Criterio «Homologación» con examen por DMS (Lealtad, CxC, Finanzas y Venta vs inventario). La nota de cada servidor dice
+/// cómo le fue en sus propias filas.
 pub fn criterio_de_homologacion_de_objetivo(
     veredicto: &crate::objetivo_autos::homologacion::Veredicto,
 ) -> CriterioDelArchivo {
@@ -927,7 +959,8 @@ pub fn criterio_de_homologacion_de_objetivo(
         tiempo_ms: None,
         tiempo_de_evaluacion: None,
         criterio: "Homologación".to_string(),
-        regla: crate::objetivo_autos::homologacion::REGLA_TEXTO.to_string(),
+        // Cada cubo pone su regla.
+        regla: String::new(),
         calificacion: veredicto.calificacion,
         motivo: veredicto.motivo.clone(),
         dms: veredicto
